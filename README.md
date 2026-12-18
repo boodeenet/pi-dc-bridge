@@ -63,6 +63,11 @@ The config file is read from `--config` or `PI_DC_CONFIG`. `config.json` is
 written with mode `0600` and secrets are redacted from `inspect/1` output and
 logs.
 
+The old Node bridge config shape (`dc: {addr, password|backup}`, `allow`,
+`projectCwd`, `piBin`, `piArgs`, `ack`, `maxReplyChars`) is accepted as
+aliases. Flat snake_case keys above take precedence; legacy `piArgs` are extra
+arguments after `--mode rpc`.
+
 | Flag | Env | Config key | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `--addr` | `DC_ADDR` | `addr` | required | Delta Chat email address |

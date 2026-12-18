@@ -43,3 +43,4 @@ erl_crash.dump
 /data/
 /bridge.log
 /rel/pi_dc_bridge/
+/config.json
