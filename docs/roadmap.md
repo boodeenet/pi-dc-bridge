@@ -72,10 +72,35 @@ deployment.
 - Test against a fake Delta Chat server, then smoke-test from another shell
   while the bridge is running.
 
-## Deferred (after M7)
+## M8 — Commands and per-chat routing
 
-- Per-chat routing rules and command allowlist refinement.
+- `/new`: while idle, pi RPC `new_session`; reply `new session started` /
+  `new session cancelled` per `data.cancelled`; refused while running;
+  pi errors reply `pi error (new_session): <error>`.
+- `/model`: no args lists `get_available_models` as `provider/modelId` lines;
+  `/model <provider> <modelId>` calls `set_model`, stores the model per chat
+  (reapplied after pi restart/`/cd`), replies `model: <provider>/<id>`;
+  wrong arity shows usage; pi errors are surfaced.
+- `/status`: chat id, cwd, mode, pi status, current model (or `unset`), queue
+  length, and `sessionId`/`sessionFile`/`sessionName`/`messageCount` from
+  pi `get_state` (timeout ≤ 2s); on pi unavailability still replies locally
+  with `session: unavailable (<reason>)`.
+- `/help`: lists exactly the commands supported for that chat, one line per
+  command with a short description.
+- Command gating: supported commands = per-chat `chats.<key>.commands` if set,
+  else global `commands`, validated as a subset of global `commands`;
+  unknown vs known-but-disallowed commands get distinct replies. Sender
+  allowlist unchanged.
+- Config: optional global `commands` and per-chat `chats` map (numeric chat
+  id or address keys; `cwd`/`mode`/`commands` values). Precedence: numeric
+  chat-id entry > lowercased address entry > defaults. Existing keys and
+  legacy Node aliases keep working.
+- PiClient: synchronous request/response API for `new_session`, `get_state`,
+  `set_model`, `get_available_models`; async command/event behavior unchanged.
+
+## Deferred (after M8)
+
 - Attachments and images in both directions.
-- Extra commands: `/new` session, `/model`, `/status`, `/help`.
 - Optional LiveDashboard or Prometheus endpoint for telemetry.
-- Type annotations once Elixir 1.20+ lands in the jail packages.
+- Type annotations once Elixir 1.20+ lands in the jail packages (deferred for
+  Elixir 1.20+).

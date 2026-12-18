@@ -39,6 +39,32 @@ defmodule PiDcBridge.PiClient do
   def abort(client), do: command(client, "abort", %{})
   def clear_queue(client), do: command(client, "clear_queue", %{})
 
+  def new_session(client, timeout \\ @default_timeout),
+    do: request(client, "new_session", %{}, timeout)
+
+  def get_state(client, timeout \\ @default_timeout),
+    do: request(client, "get_state", %{}, timeout)
+
+  def get_available_models(client, timeout \\ @default_timeout),
+    do: request(client, "get_available_models", %{}, timeout)
+
+  def set_model(client, provider, model_id, timeout \\ @default_timeout) do
+    request(
+      client,
+      "set_model",
+      %{"provider" => to_string(provider), "modelId" => to_string(model_id)},
+      timeout
+    )
+  end
+
+  def request(client, type, payload \\ %{}, timeout \\ @default_timeout) do
+    try do
+      GenServer.call(client, {:request, type, payload, timeout}, timeout + 1_000)
+    catch
+      :exit, reason -> {:error, reason}
+    end
+  end
+
   def command(client, type, payload \\ %{}, timeout \\ @default_timeout) do
     GenServer.call(client, {:command, type, payload}, timeout)
   end
@@ -160,8 +186,34 @@ defmodule PiDcBridge.PiClient do
 
     case safe_port_command(state.port, Json.encode!(command) <> "\n") do
       :ok ->
-        state = %{state | pending: Map.put(state.pending, id, %{type: type})}
+        state = %{state | pending: Map.put(state.pending, id, %{type: type, reply_to: :owner})}
         {:reply, :ok, state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  def handle_call({:request, type, payload, timeout}, from, state) do
+    id = "req_#{state.next_id}"
+    state = %{state | next_id: state.next_id + 1}
+
+    command =
+      payload
+      |> Map.new(fn {k, v} -> {to_string(k), v} end)
+      |> Map.put("type", type)
+      |> Map.put("id", id)
+
+    case safe_port_command(state.port, Json.encode!(command) <> "\n") do
+      :ok ->
+        Process.send_after(self(), {:request_timeout, id}, timeout)
+
+        state = %{
+          state
+          | pending: Map.put(state.pending, id, %{type: type, reply_to: {:from, from}})
+        }
+
+        {:noreply, state}
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -182,6 +234,20 @@ defmodule PiDcBridge.PiClient do
       end)
 
     {:noreply, state}
+  end
+
+  def handle_info({:request_timeout, id}, state) do
+    case Map.pop(state.pending, id) do
+      {nil, _pending} ->
+        {:noreply, state}
+
+      {%{reply_to: {:from, from}}, pending} ->
+        GenServer.reply(from, {:error, :timeout})
+        {:noreply, %{state | pending: pending}}
+
+      {_entry, _pending} ->
+        {:noreply, state}
+    end
   end
 
   def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
@@ -232,14 +298,24 @@ defmodule PiDcBridge.PiClient do
       {nil, _pending} ->
         state
 
-      {%{type: type}, pending} ->
+      {%{type: type} = entry, pending} ->
         state = %{state | pending: pending}
 
-        if message["success"] == false do
-          error = message["error"] || "pi command failed"
-          send(state.owner, {:pi_error, type, error})
-        else
-          send(state.owner, {:pi_response, type, message["data"]})
+        case Map.get(entry, :reply_to, :owner) do
+          {:from, from} ->
+            if message["success"] == false do
+              GenServer.reply(from, {:error, message["error"] || "pi command failed"})
+            else
+              GenServer.reply(from, {:ok, message["data"]})
+            end
+
+          _ ->
+            if message["success"] == false do
+              error = message["error"] || "pi command failed"
+              send(state.owner, {:pi_error, type, error})
+            else
+              send(state.owner, {:pi_response, type, message["data"]})
+            end
         end
 
         state

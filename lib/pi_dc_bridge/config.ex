@@ -8,6 +8,10 @@ defmodule PiDcBridge.Config do
 
   alias PiDcBridge.Json
 
+  @all_commands ~w(/cd /pwd /abort /stop /mode /new /model /status /help)
+
+  def all_commands, do: @all_commands
+
   defstruct addr: nil,
             password: nil,
             backup: nil,
@@ -26,6 +30,8 @@ defmodule PiDcBridge.Config do
             send_control_token: nil,
             log_level: "info",
             ack_enabled: true,
+            commands: @all_commands,
+            chats: %{},
             config_file: nil
 
   @type t :: %__MODULE__{}
@@ -84,6 +90,18 @@ defmodule PiDcBridge.Config do
           get.("send_control_token", "send-control-token", "SEND_CONTROL_TOKEN", nil),
         log_level: get.("log_level", "log-level", "LOG_LEVEL", "info"),
         ack_enabled: get.("ack_enabled", "ack", "ACK_ENABLED", true),
+        commands:
+          first_present_including_empty([
+            Map.get(flags, "commands"),
+            Map.get(env, "COMMANDS"),
+            Map.get(file_cfg, "commands")
+          ]),
+        chats:
+          first_present_including_empty([
+            Map.get(flags, "chats"),
+            Map.get(env, "CHATS"),
+            Map.get(file_cfg, "chats")
+          ]),
         config_file: flags["config"] || env["PI_DC_CONFIG"]
       }
 
@@ -191,6 +209,101 @@ defmodule PiDcBridge.Config do
 
   def allowlisted_chat_id?(_cfg, _chat_id), do: false
 
+  @spec chat_settings(t(), integer() | String.t() | nil, String.t() | nil) :: %{
+          cwd: String.t(),
+          mode: String.t(),
+          commands: [String.t()]
+        }
+  def chat_settings(%__MODULE__{} = cfg, chat_id, address) do
+    defaults = %{
+      cwd: cfg.default_cwd,
+      mode: cfg.steer_mode,
+      commands: cfg.commands || @all_commands
+    }
+
+    addr_key =
+      if is_binary(address),
+        do: address |> String.trim() |> String.downcase(),
+        else: nil
+
+    id_key = if is_nil(chat_id), do: nil, else: to_string(chat_id)
+
+    defaults
+    |> apply_chat_entry(lookup_chat(cfg.chats, addr_key))
+    |> apply_chat_entry(lookup_chat(cfg.chats, id_key))
+  end
+
+  defp lookup_chat(_chats, nil), do: nil
+  defp lookup_chat(chats, _key) when not is_map(chats), do: nil
+
+  defp lookup_chat(chats, key) do
+    cond do
+      Map.has_key?(chats, key) ->
+        Map.get(chats, key)
+
+      match?(n when is_integer(n), parse_digits(key)) ->
+        Map.get(chats, parse_digits(key)) || Map.get(chats, String.to_atom(key))
+
+      true ->
+        nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp parse_digits(key) do
+    case Integer.parse(to_string(key)) do
+      {n, ""} -> n
+      _ -> nil
+    end
+  end
+
+  defp apply_chat_entry(settings, entry) when is_map(entry) do
+    settings
+    |> put_setting(:cwd, fetch_entry(entry, :cwd), fn v -> Path.expand(to_string(v)) end)
+    |> put_setting(:mode, fetch_entry(entry, :mode), fn v ->
+      v |> to_string() |> String.downcase()
+    end)
+    |> put_setting(:commands, fetch_entry(entry, :commands), &normalize_command_list/1)
+  end
+
+  defp apply_chat_entry(settings, _entry), do: settings
+
+  defp fetch_entry(entry, key) do
+    cond do
+      Map.has_key?(entry, key) -> Map.get(entry, key)
+      Map.has_key?(entry, to_string(key)) -> Map.get(entry, to_string(key))
+      true -> nil
+    end
+  end
+
+  defp put_setting(settings, _key, nil, _fun), do: settings
+  defp put_setting(settings, key, value, fun), do: Map.put(settings, key, fun.(value))
+
+  defp normalize_command_list(value) when is_list(value) do
+    value
+    |> Enum.flat_map(&command_tokens(to_string(&1)))
+    |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+  end
+
+  defp normalize_command_list(value) when is_binary(value) do
+    value
+    |> command_tokens()
+    |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+  end
+
+  defp normalize_command_list(_), do: []
+
+  defp command_tokens(value) do
+    value
+    |> String.split([",", "\n", "\r"], trim: false)
+    |> Enum.flat_map(&String.split(&1, ~r/\s+/, trim: true))
+  end
+
   defp parse_flags(argv), do: parse_flags(argv, %{})
 
   defp parse_flags([], acc), do: {:ok, acc}
@@ -294,6 +407,8 @@ defmodule PiDcBridge.Config do
     Enum.find(values, &(&1 not in [nil, ""]))
   end
 
+  defp first_present_including_empty(values), do: Enum.find(values, &(not is_nil(&1)))
+
   defp normalize_and_validate(cfg) do
     with {:ok, cfg} <- normalize_types(cfg),
          :ok <- validate_addr(cfg),
@@ -301,7 +416,9 @@ defmodule PiDcBridge.Config do
          :ok <- validate_allowlist(cfg),
          :ok <- validate_paths(cfg),
          :ok <- validate_steer_mode(cfg),
-         :ok <- validate_log_level(cfg) do
+         :ok <- validate_log_level(cfg),
+         :ok <- validate_commands(cfg),
+         :ok <- validate_chat_entries(cfg) do
       {:ok, cfg}
     end
   end
@@ -313,7 +430,9 @@ defmodule PiDcBridge.Config do
          {:ok, interval} <- parse_int(cfg.progress_min_interval_ms, "progress min interval"),
          {:ok, max_reply} <- parse_int(cfg.max_reply_chars, "max reply chars"),
          {:ok, port} <- parse_int(cfg.send_control_port, "send control port"),
-         {:ok, ack} <- parse_bool(cfg.ack_enabled) do
+         {:ok, ack} <- parse_bool(cfg.ack_enabled),
+         {:ok, commands} <- parse_commands(cfg.commands),
+         {:ok, chats} <- parse_chats(cfg.chats, commands) do
       cond do
         debounce <= 0 ->
           {:error, "invalid progress debounce: must be greater than 0"}
@@ -338,6 +457,8 @@ defmodule PiDcBridge.Config do
                max_reply_chars: max_reply,
                send_control_port: port,
                ack_enabled: ack,
+               commands: commands,
+               chats: chats,
                data_dir: Path.expand(to_string(cfg.data_dir)),
                default_cwd: Path.expand(to_string(cfg.default_cwd)),
                steer_mode: cfg.steer_mode |> to_string() |> String.downcase(),
@@ -411,6 +532,214 @@ defmodule PiDcBridge.Config do
   end
 
   defp parse_bool(value), do: {:error, "invalid boolean: #{inspect(value)}"}
+
+  defp command_tokens_for_parse(value) when is_binary(value) do
+    value
+    |> String.split([",", "\n", "\r"])
+    |> Enum.flat_map(&String.split(&1, ~r/\s+/, trim: true))
+    |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
+    |> Enum.reject(&(&1 == ""))
+  end
+
+  defp command_tokens_for_parse(value) when is_list(value) do
+    Enum.flat_map(value, fn item -> command_tokens_for_parse(to_string(item)) end)
+  end
+
+  defp parse_commands(nil), do: {:ok, @all_commands}
+
+  defp parse_commands(value) do
+    tokens =
+      cond do
+        is_binary(value) -> command_tokens_for_parse(value)
+        is_list(value) -> command_tokens_for_parse(value)
+        true -> nil
+      end
+
+    cond do
+      is_nil(tokens) ->
+        {:error,
+         "invalid command: #{inspect(value)} (expected one of #{Enum.join(@all_commands, ", ")})"}
+
+      tokens == [] ->
+        {:error, "invalid command: empty (expected one of #{Enum.join(@all_commands, ", ")})"}
+
+      true ->
+        invalid = Enum.find(tokens, &(&1 not in @all_commands))
+
+        if invalid do
+          {:error,
+           "invalid command: #{invalid} (expected one of #{Enum.join(@all_commands, ", ")})"}
+        else
+          {:ok, Enum.uniq(tokens)}
+        end
+    end
+  end
+
+  defp parse_chats(nil, _global), do: {:ok, %{}}
+
+  defp parse_chats(value, global) when is_binary(value) do
+    case Json.decode(value) do
+      map when is_map(map) -> parse_chats(map, global)
+      _ -> {:error, "invalid chats: expected an object"}
+    end
+  rescue
+    _ -> {:error, "invalid chats: expected an object"}
+  end
+
+  defp parse_chats(value, _global) when not is_map(value),
+    do: {:error, "invalid chats: expected an object"}
+
+  defp parse_chats(map, global) do
+    Enum.reduce_while(map, {:ok, %{}}, fn {key, entry}, {:ok, acc} ->
+      case parse_chat_entry(key, entry, global) do
+        {:ok, normalized_key, normalized_entry} ->
+          {:cont, {:ok, Map.put(acc, normalized_key, normalized_entry)}}
+
+        {:error, _} = error ->
+          {:halt, error}
+      end
+    end)
+  end
+
+  defp parse_chat_entry(key, entry, global) do
+    key_str = key |> to_string() |> String.trim()
+
+    normalized_key =
+      if Regex.match?(~r/^\d+$/, key_str), do: key_str, else: String.downcase(key_str)
+
+    valid_key? = Regex.match?(~r/^\d+$/, key_str) or String.contains?(normalized_key, "@")
+
+    cond do
+      not valid_key? ->
+        {:error, "invalid chat key: #{key_str} (expected numeric chat id or address)"}
+
+      not is_map(entry) ->
+        {:error, "invalid chat config for #{normalized_key}: expected an object"}
+
+      true ->
+        unknown = Enum.find(Map.keys(entry), &(to_string(&1) not in ~w(cwd mode commands)))
+
+        if unknown do
+          {:error, "invalid chat config for #{normalized_key}: unknown key #{unknown}"}
+        else
+          parse_chat_fields(normalized_key, entry, global)
+        end
+    end
+  end
+
+  defp parse_chat_fields(key, entry, global) do
+    with {:ok, cwd} <- parse_chat_cwd(key, fetch_entry(entry, :cwd)),
+         {:ok, mode} <- parse_chat_mode(key, fetch_entry(entry, :mode)),
+         {:ok, commands} <- parse_chat_commands(key, fetch_entry(entry, :commands), global) do
+      normalized =
+        %{}
+        |> put_present(:cwd, cwd)
+        |> put_present(:mode, mode)
+        |> put_present(:commands, commands)
+
+      {:ok, key, normalized}
+    end
+  end
+
+  defp put_present(map, _key, nil), do: map
+  defp put_present(map, key, value), do: Map.put(map, key, value)
+
+  defp parse_chat_cwd(_key, nil), do: {:ok, nil}
+
+  defp parse_chat_cwd(key, value) do
+    raw = to_string(value)
+    path = Path.expand(raw)
+
+    if String.trim(raw) != "" and File.dir?(path) do
+      {:ok, path}
+    else
+      {:error, "bad path: chat #{key} cwd is not a directory: #{path}"}
+    end
+  end
+
+  defp parse_chat_mode(_key, nil), do: {:ok, nil}
+
+  defp parse_chat_mode(key, value) do
+    mode = value |> to_string() |> String.trim() |> String.downcase()
+
+    if mode in @steer_modes do
+      {:ok, mode}
+    else
+      {:error,
+       "invalid chat #{key} mode: #{inspect(mode)} (expected one of #{Enum.join(@steer_modes, ", ")})"}
+    end
+  end
+
+  defp parse_chat_commands(_key, nil, _global), do: {:ok, nil}
+
+  defp parse_chat_commands(key, value, global) do
+    tokens =
+      cond do
+        is_binary(value) -> command_tokens_for_parse(value)
+        is_list(value) -> command_tokens_for_parse(value)
+        true -> nil
+      end
+
+    cond do
+      is_nil(tokens) ->
+        {:error,
+         "invalid chat #{key} command: #{inspect(value)} is not allowed by global commands"}
+
+      tokens == [] ->
+        {:error, "invalid chat #{key} command: empty is not allowed by global commands"}
+
+      true ->
+        invalid = Enum.find(tokens, &(&1 not in global))
+
+        if invalid do
+          {:error, "invalid chat #{key} command: #{invalid} is not allowed by global commands"}
+        else
+          {:ok, Enum.uniq(tokens)}
+        end
+    end
+  end
+
+  defp validate_commands(%__MODULE__{commands: commands})
+       when is_list(commands) and commands != [] do
+    invalid = Enum.find(commands, &(&1 not in @all_commands))
+
+    if invalid,
+      do:
+        {:error,
+         "invalid command: #{invalid} (expected one of #{Enum.join(@all_commands, ", ")})"},
+      else: :ok
+  end
+
+  defp validate_commands(_cfg),
+    do: {:error, "invalid command: empty (expected one of #{Enum.join(@all_commands, ", ")})"}
+
+  defp validate_chat_entries(%__MODULE__{chats: chats, commands: global}) when is_map(chats) do
+    Enum.reduce_while(chats, :ok, fn {key, entry}, :ok ->
+      cond do
+        not is_map(entry) ->
+          {:halt, {:error, "invalid chat config for #{key}: expected an object"}}
+
+        Map.has_key?(entry, :cwd) and not File.dir?(to_string(entry.cwd)) ->
+          {:halt, {:error, "bad path: chat #{key} cwd is not a directory: #{entry.cwd}"}}
+
+        Map.has_key?(entry, :mode) and entry.mode not in @steer_modes ->
+          {:halt,
+           {:error,
+            "invalid chat #{key} mode: #{inspect(entry.mode)} (expected one of #{Enum.join(@steer_modes, ", ")})"}}
+
+        Map.has_key?(entry, :commands) and
+            not (is_list(entry.commands) and Enum.all?(entry.commands, &(&1 in global))) ->
+          {:halt,
+           {:error,
+            "invalid chat #{key} command: #{inspect(entry.commands)} is not allowed by global commands"}}
+
+        true ->
+          {:cont, :ok}
+      end
+    end)
+  end
+
+  defp validate_chat_entries(_cfg), do: {:error, "invalid chats: expected an object"}
 
   defp validate_addr(%__MODULE__{addr: addr}) when addr in [nil, ""],
     do: {:error, "missing addr: set --addr or DC_ADDR"}

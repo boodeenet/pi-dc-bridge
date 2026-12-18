@@ -22,7 +22,13 @@ defmodule FakePi do
     state = %{
       writer: writer,
       log: System.get_env("FAKE_PI_LOG"),
-      delay: parse_int(System.get_env("FAKE_PI_DELAY_MS"), 20)
+      delay: parse_int(System.get_env("FAKE_PI_DELAY_MS"), 20),
+      model: %{"provider" => "test", "id" => "m1", "name" => "Test Model"},
+      session_counter: 1,
+      session_id: "fake-session-1",
+      session_file: "fake-session-1.jsonl",
+      session_name: "Fake Session",
+      message_count: 0
     }
 
     loop(state)
@@ -62,7 +68,7 @@ defmodule FakePi do
   defp loop(state) do
     receive do
       {:line, line} ->
-        handle_line(String.trim(line), state)
+        state = handle_line(String.trim(line), state)
         loop(state)
 
       :stdin_eof ->
@@ -73,7 +79,7 @@ defmodule FakePi do
     end
   end
 
-  defp handle_line("", _state), do: :ok
+  defp handle_line("", state), do: state
 
   defp handle_line(line, state) do
     command =
@@ -89,23 +95,84 @@ defmodule FakePi do
         handle_command(type, command, state)
 
       _ ->
-        :ok
+        state
     end
+  end
+
+  defp models do
+    [
+      %{"provider" => "test", "id" => "m1", "name" => "Test Model"},
+      %{"provider" => "test", "id" => "m2", "name" => "Test Model 2"}
+    ]
   end
 
   defp handle_command("prompt", %{"id" => id, "message" => message}, state) do
     respond(state, id, "prompt", %{"disposition" => "started"})
     spawn(fn -> run_prompt(message, state.writer, state.delay) end)
+    %{state | message_count: state.message_count + 1}
+  end
+
+  defp handle_command("new_session", %{"id" => id}, state) do
+    respond(state, id, "new_session", %{"cancelled" => false})
+    counter = state.session_counter + 1
+
+    %{
+      state
+      | session_counter: counter,
+        session_id: "fake-session-#{counter}",
+        session_file: "fake-session-#{counter}.jsonl",
+        message_count: 0
+    }
+  end
+
+  defp handle_command("get_state", %{"id" => id}, state) do
+    respond(state, id, "get_state", %{
+      "model" => state.model,
+      "sessionId" => state.session_id,
+      "sessionFile" => state.session_file,
+      "sessionName" => state.session_name,
+      "messageCount" => state.message_count,
+      "isStreaming" => false,
+      "steeringMode" => "steer",
+      "followUpMode" => "follow_up"
+    })
+
+    state
+  end
+
+  defp handle_command("get_available_models", %{"id" => id}, state) do
+    respond(state, id, "get_available_models", %{"models" => models()})
+    state
+  end
+
+  defp handle_command(
+         "set_model",
+         %{"id" => id, "provider" => provider, "modelId" => model_id},
+         state
+       ) do
+    if model_id == "missing" do
+      respond(state, id, "set_model", nil, false, "model not found")
+      state
+    else
+      name =
+        Enum.find_value(models(), &(&1["id"] == model_id and &1["name"])) || "Model #{model_id}"
+
+      model = %{"provider" => provider, "id" => model_id, "name" => name}
+      respond(state, id, "set_model", model)
+      %{state | model: model}
+    end
   end
 
   defp handle_command("steer", %{"id" => id, "message" => message}, state) do
     respond(state, id, "steer", %{"disposition" => "steered"})
     emit(state.writer, %{"type" => "steer_ack", "message" => message})
+    state
   end
 
   defp handle_command("follow_up", %{"id" => id, "message" => message}, state) do
     respond(state, id, "follow_up", %{"disposition" => "queued"})
     emit(state.writer, %{"type" => "follow_up_ack", "message" => message})
+    state
   end
 
   defp handle_command("abort", %{"id" => id}, state) do
@@ -122,14 +189,17 @@ defmodule FakePi do
     })
 
     emit(state.writer, %{"type" => "agent_settled", "aborted" => true})
+    state
   end
 
   defp handle_command("clear_queue", %{"id" => id}, state) do
     respond(state, id, "clear_queue", [])
+    state
   end
 
   defp handle_command(type, %{"id" => id}, state) do
     respond(state, id, type, nil, false, "unknown command #{type}")
+    state
   end
 
   defp run_prompt("crash" <> _, _writer, _delay) do
