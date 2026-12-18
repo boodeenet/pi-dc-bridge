@@ -1,0 +1,122 @@
+defmodule PiDcBridge.PiClientTest do
+  use ExUnit.Case, async: false
+
+  alias PiDcBridge.{PiClient, TestHelpers}
+
+  setup do
+    Process.flag(:trap_exit, true)
+    tmp = TestHelpers.tmp_dir("pi")
+    on_exit(fn -> File.rm_rf(tmp) end)
+    log = Path.join(tmp, "pi.log")
+    TestHelpers.put_env(%{"FAKE_PI_LOG" => log, "FAKE_PI_DELAY_MS" => "5"})
+    {:ok, tmp: tmp, log: log}
+  end
+
+  defp start_pi(tmp) do
+    cwd = TestHelpers.work_dir(tmp)
+
+    {:ok, pid} =
+      PiClient.start_link(
+        bin: TestHelpers.fake_pi_path(),
+        args: ["--mode", "rpc"],
+        cwd: cwd,
+        owner: self()
+      )
+
+    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    pid
+  end
+
+  defp collect_until_settled(timeout \\ 2_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    do_collect([], deadline)
+  end
+
+  defp do_collect(events, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      Enum.reverse(events)
+    else
+      receive do
+        {:pi_event, %{"type" => "agent_settled"} = event} ->
+          Enum.reverse([event | events])
+
+        {:pi_event, event} ->
+          do_collect([event | events], deadline)
+
+        {:pi_response, _type, _data} ->
+          do_collect(events, deadline)
+      after
+        remaining -> Enum.reverse(events)
+      end
+    end
+  end
+
+  test "streams text deltas, message_end, and agent_settled", %{tmp: tmp} do
+    pid = start_pi(tmp)
+    assert :ok = PiClient.prompt(pid, "hello")
+
+    events = collect_until_settled()
+    assert Enum.any?(events, &(&1["type"] == "message_update"))
+    assert Enum.any?(events, &(&1["type"] == "message_end"))
+    assert List.last(events)["type"] == "agent_settled"
+
+    deltas =
+      events
+      |> Enum.filter(&(&1["type"] == "message_update"))
+      |> Enum.map(&(PiClient.event_text_delta(&1) || ""))
+      |> Enum.join()
+
+    assert deltas == "Echo: hello"
+
+    end_event = Enum.find(events, &(&1["type"] == "message_end"))
+    assert PiClient.event_final_text(end_event) == "Echo: hello"
+  end
+
+  test "sends steer, follow_up, abort, and clear_queue commands", %{tmp: tmp, log: log} do
+    pid = start_pi(tmp)
+    assert :ok = PiClient.steer(pid, "steer me")
+    assert :ok = PiClient.follow_up(pid, "follow me")
+    assert :ok = PiClient.clear_queue(pid)
+    assert :ok = PiClient.abort(pid)
+
+    TestHelpers.wait_for_log(log, fn entries ->
+      types = Enum.map(entries, & &1["type"])
+      "steer" in types and "follow_up" in types and "abort" in types and "clear_queue" in types
+    end)
+
+    entries = TestHelpers.log_entries(log)
+    steer = Enum.find(entries, &(&1["type"] == "steer"))
+    assert steer["message"] == "steer me"
+    follow = Enum.find(entries, &(&1["type"] == "follow_up"))
+    assert follow["message"] == "follow me"
+    assert Enum.any?(entries, &(&1["type"] == "clear_queue"))
+    assert Enum.any?(entries, &(&1["type"] == "abort"))
+  end
+
+  test "surfaces stopReason and errorMessage", %{tmp: tmp} do
+    pid = start_pi(tmp)
+    assert :ok = PiClient.prompt(pid, "error")
+
+    events = collect_until_settled()
+    end_event = Enum.find(events, &(&1["type"] == "message_end"))
+    assert PiClient.event_stop_reason(end_event) == "error"
+    assert PiClient.event_error_message(end_event) == "boom: fake failure"
+    assert PiClient.event_final_text(end_event) == nil
+  end
+
+  test "unknown command surfaces pi error", %{tmp: tmp} do
+    pid = start_pi(tmp)
+    assert :ok = PiClient.command(pid, "bogus", %{})
+    assert_receive {:pi_error, "bogus", message}, 2_000
+    assert message =~ "unknown command"
+  end
+
+  test "crash notifies owner with pi_exit", %{tmp: tmp} do
+    pid = start_pi(tmp)
+    assert :ok = PiClient.prompt(pid, "crash")
+    assert_receive {:pi_exit, 1}, 2_000
+    TestHelpers.wait_until!(fn -> not Process.alive?(pid) end)
+  end
+end

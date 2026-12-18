@@ -1,0 +1,204 @@
+defmodule PiDcBridge.SendControlTest do
+  use ExUnit.Case, async: false
+
+  alias PiDcBridge.{Json, SendControl, Telemetry, TestHelpers}
+
+  setup do
+    tmp = TestHelpers.tmp_dir("send-control")
+    on_exit(fn -> File.rm_rf(tmp) end)
+
+    dc_log = Path.join(tmp, "dc.log")
+    incoming = Path.join(tmp, "incoming")
+    preload = Path.join(tmp, "preload.json")
+
+    preload_data = %{
+      "contacts" => [
+        %{"id" => 55, "address" => "alice@example.org", "name" => "Alice"},
+        %{"id" => 77, "address" => "bob@example.org", "name" => "Bob"}
+      ],
+      "chat_contacts" => %{"10" => [1, 55], "20" => [1, 55, 77]}
+    }
+
+    File.write!(preload, Json.encode!(preload_data))
+
+    TestHelpers.put_env(%{
+      "FAKE_DC_LOG" => dc_log,
+      "FAKE_DC_INCOMING_DIR" => incoming,
+      "FAKE_DC_PRELOAD" => preload
+    })
+
+    {:ok, tmp: tmp, dc_log: dc_log, incoming: incoming}
+  end
+
+  defp start_control(ctx, overrides \\ %{}) do
+    port = TestHelpers.free_port()
+
+    env_overrides =
+      Map.merge(
+        %{
+          "SEND_CONTROL_PORT" => to_string(port),
+          "DC_ALLOWLIST" => "alice@example.org"
+        },
+        overrides
+      )
+
+    cfg = TestHelpers.make_config(ctx.tmp, env_overrides)
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+    {:ok, control} = SendControl.start_link(config: cfg, dc: dc, name: nil)
+
+    on_exit(fn ->
+      if Process.alive?(control), do: GenServer.stop(control)
+      if Process.alive?(dc), do: GenServer.stop(dc)
+    end)
+
+    %{cfg: cfg, dc: dc, control: control, port: port}
+  end
+
+  defp post_send(port, payload, headers \\ []) do
+    body = if is_binary(payload), do: payload, else: Json.encode!(payload)
+    {status, response_body} = TestHelpers.http_request(port, "POST", "/send", body, headers)
+    {status, Json.decode(response_body)}
+  end
+
+  defp send_msgs(dc_log) do
+    dc_log
+    |> TestHelpers.log_entries()
+    |> Enum.filter(&(&1["method"] == "send_msg"))
+    |> Enum.map(& &1["params"])
+  end
+
+  test "sends to allowlisted single chat and allowlisted address", ctx do
+    s = start_control(ctx)
+
+    {status, response} = post_send(s.port, %{"chat_id" => 10, "text" => "hello control"})
+    assert status == 200
+    assert response["ok"] == true
+    assert response["chat_id"] == 10
+    assert is_integer(response["message_id"])
+
+    {status, response2} =
+      post_send(s.port, %{"address" => "alice@example.org", "text" => "via address"})
+
+    assert status == 200
+    assert response2["ok"] == true
+    assert response2["chat_id"] == 10
+
+    TestHelpers.wait_until!(fn -> length(send_msgs(ctx.dc_log)) >= 2 end)
+
+    assert send_msgs(ctx.dc_log) == [
+             [1, 10, %{"text" => "hello control"}],
+             [1, 10, %{"text" => "via address"}]
+           ]
+  end
+
+  test "rejects groups, non-allowlisted addresses, and unknown contacts", ctx do
+    s =
+      start_control(ctx, %{
+        "DC_ALLOWLIST" => "alice@example.org,carol@example.org"
+      })
+
+    {status, response} = post_send(s.port, %{"chat_id" => 20, "text" => "group"})
+    assert status == 403
+    assert response["ok"] == false
+
+    {status, _} = post_send(s.port, %{"address" => "bob@example.org", "text" => "bob"})
+    assert status == 403
+
+    {status, _} = post_send(s.port, %{"chat_id" => 30, "text" => "unknown"})
+    assert status == 403
+
+    {status, response} = post_send(s.port, %{"address" => "carol@example.org", "text" => "carol"})
+    assert status == 404
+    assert response["error"] =~ "unknown contact"
+
+    assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "numeric allowlist entry permits that chat id directly", ctx do
+    s = start_control(ctx, %{"DC_ALLOWLIST" => "20"})
+
+    {status, response} = post_send(s.port, %{"chat_id" => 20, "text" => "allowed group"})
+    assert status == 200
+    assert response["chat_id"] == 20
+
+    TestHelpers.wait_until!(fn ->
+      send_msgs(ctx.dc_log) == [[1, 20, %{"text" => "allowed group"}]]
+    end)
+  end
+
+  test "token authentication is enforced when configured", ctx do
+    s = start_control(ctx, %{"SEND_CONTROL_TOKEN" => "sekret-token"})
+
+    {status, _} = post_send(s.port, %{"chat_id" => 10, "text" => "no auth"})
+    assert status == 401
+
+    {status, _} =
+      post_send(s.port, %{"chat_id" => 10, "text" => "bad auth"}, [
+        {"authorization", "Bearer wrong"}
+      ])
+
+    assert status == 401
+
+    {status, response} =
+      post_send(s.port, %{"chat_id" => 10, "text" => "header auth"}, [
+        {"x-bridge-token", "sekret-token"}
+      ])
+
+    assert status == 200
+    refute Json.encode!(response) =~ "sekret-token"
+
+    {status, _} =
+      post_send(s.port, %{"chat_id" => 10, "text" => "bearer auth"}, [
+        {"authorization", "Bearer sekret-token"}
+      ])
+
+    assert status == 200
+    refute File.read!(ctx.dc_log) =~ "sekret-token"
+  end
+
+  test "validates requests and exposes health", ctx do
+    s = start_control(ctx)
+
+    {status, body} = TestHelpers.http_request(s.port, "GET", "/health", "", [])
+    assert status == 200
+    assert Json.decode(body)["ok"] == true
+
+    {status, _} = post_send(s.port, "{not json")
+    assert status == 400
+
+    {status, _} = post_send(s.port, %{"chat_id" => 10})
+    assert status == 400
+
+    {status, _} = post_send(s.port, %{"text" => "hello"})
+    assert status == 400
+
+    {status, _} = post_send(s.port, %{"chat_id" => "abc", "text" => "hello"})
+    assert status == 400
+
+    {status, _} = TestHelpers.http_request(s.port, "GET", "/nope", "", [])
+    assert status == 404
+  end
+
+  test "emits outbound telemetry without secrets", ctx do
+    s = start_control(ctx, %{"SEND_CONTROL_TOKEN" => "topsecret"})
+    test_pid = self()
+    id = "send-test-#{System.unique_integer([:positive])}"
+
+    :ok =
+      Telemetry.attach(id, fn event, measurements, metadata ->
+        send(test_pid, {:telemetry, event, measurements, metadata})
+      end)
+
+    on_exit(fn -> Telemetry.detach(id) end)
+
+    {200, _} =
+      post_send(s.port, %{"chat_id" => 10, "text" => "hello"}, [
+        {"x-bridge-token", "topsecret"}
+      ])
+
+    assert_receive {:telemetry, [:pi_dc_bridge, :send, :outbound], %{chars: 5}, metadata}, 2_000
+    assert metadata.chat_id == 10
+    assert metadata.source == :send_control
+    refute inspect(metadata) =~ "topsecret"
+  end
+end

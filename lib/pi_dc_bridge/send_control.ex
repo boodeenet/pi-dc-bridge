@@ -1,0 +1,407 @@
+defmodule PiDcBridge.SendControl do
+  @moduledoc """
+  Local outbound send control path.
+
+  A tiny HTTP server bound to loopback by default. It reuses the running
+  Delta Chat connection through `DCClient`, validates the target against the
+  allowlist, and never accepts arbitrary recipients.
+  """
+
+  use GenServer
+  require Logger
+
+  alias PiDcBridge.{Config, DCClient, Json, Telemetry}
+
+  @max_request_bytes 64 * 1024
+
+  def start_link(opts \\ []) do
+    name = Keyword.get(opts, :name)
+
+    if name,
+      do: GenServer.start_link(__MODULE__, opts, name: name),
+      else: GenServer.start_link(__MODULE__, opts)
+  end
+
+  def port(server \\ __MODULE__), do: GenServer.call(server, :port)
+
+  @impl true
+  def init(opts) do
+    config = Keyword.fetch!(opts, :config)
+    dc = Keyword.get(opts, :dc, DCClient)
+
+    state = %{config: config, dc: dc, lsock: nil, port: nil}
+
+    if config.send_control_port <= 0 do
+      {:ok, state}
+    else
+      case listen(config) do
+        {:ok, lsock, port} ->
+          spawn_link(fn -> accept_loop(lsock, dc, config) end)
+          {:ok, %{state | lsock: lsock, port: port}}
+
+        {:error, reason} ->
+          {:stop, {:send_control_listen_failed, reason}}
+      end
+    end
+  end
+
+  @impl true
+  def handle_call(:port, _from, state), do: {:reply, state.port, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    if state.lsock do
+      try do
+        :gen_tcp.close(state.lsock)
+      rescue
+        _ -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  # Listener ------------------------------------------------------------------
+
+  defp listen(config) do
+    with {:ok, ip} <- parse_bind(config.send_control_bind) do
+      opts = [
+        :binary,
+        packet: :raw,
+        active: false,
+        reuseaddr: true,
+        ip: ip,
+        backlog: 32
+      ]
+
+      case :gen_tcp.listen(config.send_control_port, opts) do
+        {:ok, lsock} ->
+          {:ok, port} = :inet.port(lsock)
+          {:ok, lsock, port}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  defp parse_bind(bind) do
+    case :inet.parse_address(String.to_charlist(bind)) do
+      {:ok, ip} -> {:ok, ip}
+      {:error, _} -> {:error, {:bad_bind_address, bind}}
+    end
+  end
+
+  defp accept_loop(lsock, dc, config) do
+    case :gen_tcp.accept(lsock) do
+      {:ok, sock} ->
+        spawn(fn -> handle_connection(sock, dc, config) end)
+        accept_loop(lsock, dc, config)
+
+      {:error, :closed} ->
+        :ok
+
+      {:error, _reason} ->
+        accept_loop(lsock, dc, config)
+    end
+  end
+
+  # HTTP ----------------------------------------------------------------------
+
+  defp handle_connection(sock, dc, config) do
+    try do
+      case read_request(sock) do
+        {:ok, method, path, headers, body} ->
+          {status, response} = dispatch(method, path, headers, body, dc, config)
+          send_response(sock, status, response)
+
+        {:error, status, message} ->
+          send_response(sock, status, %{"ok" => false, "error" => message})
+      end
+    catch
+      _kind, _reason ->
+        try do
+          send_response(sock, 500, %{"ok" => false, "error" => "internal error"})
+        catch
+          _, _ -> :ok
+        end
+    after
+      :gen_tcp.close(sock)
+    end
+  end
+
+  defp read_request(sock) do
+    with {:ok, data} <- read_until_headers(sock, "") do
+      [header_part, body_part] = String.split(data, "\r\n\r\n", parts: 2)
+      [request_line | header_lines] = String.split(header_part, "\r\n")
+
+      case String.split(request_line, " ", parts: 3) do
+        [method, path, _version] ->
+          headers = parse_headers(header_lines)
+          content_length = parse_content_length(headers)
+
+          with {:ok, body} <- read_body(sock, body_part, content_length) do
+            {:ok, method, path, headers, body}
+          end
+
+        _ ->
+          {:error, 400, "malformed request line"}
+      end
+    end
+  end
+
+  defp read_until_headers(sock, acc) do
+    if byte_size(acc) > @max_request_bytes do
+      {:error, 413, "request too large"}
+    else
+      case :gen_tcp.recv(sock, 0, 5_000) do
+        {:ok, data} ->
+          next = acc <> data
+
+          if String.contains?(next, "\r\n\r\n") do
+            {:ok, next}
+          else
+            read_until_headers(sock, next)
+          end
+
+        {:error, _reason} ->
+          {:error, 400, "incomplete request"}
+      end
+    end
+  end
+
+  defp parse_headers(lines) do
+    Enum.reduce(lines, %{}, fn line, acc ->
+      case String.split(line, ":", parts: 2) do
+        [key, value] ->
+          Map.put(acc, key |> String.trim() |> String.downcase(), String.trim(value))
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
+  defp parse_content_length(headers) do
+    case Integer.parse(headers["content-length"] || "0") do
+      {n, _} when n >= 0 and n <= @max_request_bytes -> n
+      _ -> 0
+    end
+  end
+
+  defp read_body(_sock, body, length) when byte_size(body) >= length do
+    {:ok, binary_part(body, 0, length)}
+  end
+
+  defp read_body(sock, body, length) do
+    case :gen_tcp.recv(sock, length - byte_size(body), 5_000) do
+      {:ok, data} -> read_body(sock, body <> data, length)
+      {:error, _} -> {:error, 400, "incomplete body"}
+    end
+  end
+
+  defp send_response(sock, status, body_map) do
+    body = Json.encode!(body_map)
+    reason = reason_phrase(status)
+
+    response =
+      "HTTP/1.1 #{status} #{reason}\r\n" <>
+        "content-type: application/json\r\n" <>
+        "content-length: #{byte_size(body)}\r\n" <>
+        "connection: close\r\n\r\n" <>
+        body
+
+    :gen_tcp.send(sock, response)
+  end
+
+  defp reason_phrase(200), do: "OK"
+  defp reason_phrase(400), do: "Bad Request"
+  defp reason_phrase(401), do: "Unauthorized"
+  defp reason_phrase(403), do: "Forbidden"
+  defp reason_phrase(404), do: "Not Found"
+  defp reason_phrase(413), do: "Payload Too Large"
+  defp reason_phrase(500), do: "Internal Server Error"
+  defp reason_phrase(_), do: "Error"
+
+  # Dispatch ------------------------------------------------------------------
+
+  defp dispatch("GET", "/health", _headers, _body, _dc, _config) do
+    {200, %{"ok" => true}}
+  end
+
+  defp dispatch("POST", "/send", headers, body, dc, config) do
+    with :ok <- authorize(headers, config),
+         {:ok, payload} <- decode_payload(body),
+         {:ok, text} <- validate_text(payload),
+         {:ok, chat_id} <- resolve_target(payload, dc, config),
+         {:ok, msg_id} <- send_message(dc, chat_id, text, config) do
+      {200, %{"ok" => true, "chat_id" => chat_id, "message_id" => msg_id}}
+    else
+      {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
+    end
+  end
+
+  defp dispatch(_method, _path, _headers, _body, _dc, _config) do
+    {404, %{"ok" => false, "error" => "not found"}}
+  end
+
+  defp authorize(headers, %Config{send_control_token: token})
+       when token in [nil, ""] do
+    _ = headers
+    :ok
+  end
+
+  defp authorize(headers, %Config{send_control_token: token}) do
+    auth = headers["authorization"] || ""
+    header_token = headers["x-bridge-token"] || ""
+
+    cond do
+      auth == "Bearer #{token}" -> :ok
+      secure_compare(header_token, token) -> :ok
+      true -> {:error, 401, "unauthorized"}
+    end
+  end
+
+  defp secure_compare(a, b)
+       when is_binary(a) and is_binary(b) and byte_size(a) == byte_size(b) do
+    :crypto.hash_equals(a, b)
+  end
+
+  defp secure_compare(_, _), do: false
+
+  defp decode_payload(body) do
+    case Json.decode(body) do
+      map when is_map(map) -> {:ok, map}
+      _ -> {:error, 400, "expected a JSON object"}
+    end
+  rescue
+    _ -> {:error, 400, "invalid JSON"}
+  end
+
+  defp validate_text(payload) do
+    case payload["text"] do
+      text when is_binary(text) ->
+        if String.trim(text) != "", do: {:ok, text}, else: {:error, 400, "missing text"}
+
+      _ ->
+        {:error, 400, "missing text"}
+    end
+  end
+
+  defp resolve_target(payload, dc, config) do
+    cond do
+      not is_nil(payload["chat_id"]) ->
+        resolve_chat_id(payload["chat_id"], dc, config)
+
+      is_binary(payload["address"]) ->
+        resolve_address(payload["address"], dc, config)
+
+      true ->
+        {:error, 400, "missing chat_id or address"}
+    end
+  end
+
+  defp resolve_chat_id(chat_id, dc, config) when is_integer(chat_id) do
+    allowed =
+      Config.allowlisted_chat_id?(config, chat_id) or
+        single_chat_address_allowlisted?(dc, chat_id, config)
+
+    if allowed do
+      {:ok, chat_id}
+    else
+      {:error, 403, "target chat is not allowlisted"}
+    end
+  end
+
+  defp resolve_chat_id(chat_id, dc, config) when is_binary(chat_id) do
+    case Integer.parse(String.trim(chat_id)) do
+      {id, ""} -> resolve_chat_id(id, dc, config)
+      _ -> {:error, 400, "invalid chat_id"}
+    end
+  end
+
+  defp resolve_chat_id(_chat_id, _dc, _config), do: {:error, 400, "invalid chat_id"}
+
+  defp resolve_address(address, dc, config) when is_binary(address) do
+    addr = String.downcase(String.trim(address))
+
+    cond do
+      addr == "" ->
+        {:error, 400, "invalid address"}
+
+      not Config.allowlisted?(config, addr) ->
+        {:error, 403, "target address is not allowlisted"}
+
+      true ->
+        with {:ok, account_id} <- current_account(dc),
+             {:ok, contact_id} <- lookup_contact(dc, account_id, addr),
+             {:ok, chat_id} <- contact_chat_id(dc, account_id, contact_id) do
+          {:ok, chat_id}
+        end
+    end
+  end
+
+  defp resolve_address(_address, _dc, _config), do: {:error, 400, "invalid address"}
+
+  defp single_chat_address_allowlisted?(dc, chat_id, config) do
+    with {:ok, account_id} <- current_account(dc),
+         {:ok, contact_ids} <- DCClient.get_chat_contacts(dc, account_id, chat_id),
+         ids when is_list(ids) <- contact_ids,
+         [contact_id] <- Enum.reject(ids, &(&1 == 1)),
+         {:ok, %{"address" => address}} <- DCClient.get_contact(dc, account_id, contact_id) do
+      Config.allowlisted?(config, address)
+    else
+      _ -> false
+    end
+  end
+
+  defp current_account(dc) do
+    case DCClient.account_id(dc) do
+      id when is_integer(id) -> {:ok, id}
+      _ -> {:error, 500, "deltachat account not ready"}
+    end
+  end
+
+  defp lookup_contact(dc, account_id, addr) do
+    case DCClient.lookup_contact_id_by_addr(dc, account_id, addr) do
+      {:ok, id} when is_integer(id) and id > 0 -> {:ok, id}
+      _ -> {:error, 404, "unknown contact address"}
+    end
+  end
+
+  defp contact_chat_id(dc, account_id, contact_id) do
+    case DCClient.get_chat_id_by_contact_id(dc, account_id, contact_id) do
+      {:ok, id} when is_integer(id) and id > 0 ->
+        {:ok, id}
+
+      _ ->
+        case DCClient.call(dc, "create_chat_by_contact_id", [account_id, contact_id]) do
+          {:ok, id} when is_integer(id) -> {:ok, id}
+          _ -> {:error, 404, "no chat for contact address"}
+        end
+    end
+  end
+
+  defp send_message(dc, chat_id, text, _config) do
+    with {:ok, account_id} <- current_account(dc) do
+      case DCClient.send_message(dc, account_id, chat_id, text) do
+        {:ok, msg_id} ->
+          Logger.info(
+            "outbound send control chat_id=#{chat_id} message_id=#{msg_id} chars=#{String.length(text)}"
+          )
+
+          Telemetry.execute(
+            [:pi_dc_bridge, :send, :outbound],
+            %{chars: String.length(text)},
+            %{chat_id: chat_id, message_id: msg_id, source: :send_control}
+          )
+
+          {:ok, msg_id}
+
+        {:error, reason} ->
+          Logger.warning("outbound send control failed chat_id=#{chat_id}: #{inspect(reason)}")
+          {:error, 500, "send failed"}
+      end
+    end
+  end
+end

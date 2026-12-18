@@ -25,3 +25,21 @@ go.work.sum
 # env file
 .env
 
+
+# ---> Elixir
+/_build/
+/cover/
+/deps/
+/doc/
+/.fetch
+erl_crash.dump
+*.ez
+*.beam
+/config/*.secret.exs
+.elixir_ls/
+
+# runtime/local data
+/accounts/
+/data/
+/bridge.log
+/rel/pi_dc_bridge/
