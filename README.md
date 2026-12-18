@@ -14,6 +14,48 @@ connection.
 - `deltachat-rpc-server` on `PATH` or set `--dc-server` / `DC_SERVER`
 - `pi` (the pi coding agent) on `PATH` or set `--pi` / `PI_BIN`
 
+## Getting started
+
+From the repository root, create a config file outside the repo:
+
+```sh
+cat > ~/pi-dc-bridge-config.json <<'JSON'
+{
+  "addr": "bridge@example.org",
+  "password": "secret",
+  "allowlist": "alice@example.org",
+  "default_cwd": "/path/to/your/project",
+  "send_control_port": 4567,
+  "send_control_token": "change-me"
+}
+JSON
+chmod 600 ~/pi-dc-bridge-config.json
+```
+
+Use `"backup": "/path/to/profile.backup"` instead of `"password"` for
+chatmail profiles. Then start the bridge:
+
+```sh
+mix run --no-halt -- --config ~/pi-dc-bridge-config.json
+```
+
+On first start the bridge creates a Delta Chat account (or imports the backup),
+persists the account id under `data_dir`, and logs
+`deltachat rpc server ready account_id=...`. Check the local control endpoint:
+
+```sh
+curl -sS http://127.0.0.1:4567/health
+```
+
+Send a Delta Chat message to `bridge@example.org` from an allowlisted address
+and the bridge replies in the same chat. The bot only answers allowlisted
+addresses or numeric chat ids.
+
+Keep the directory you start the bridge from stable: `deltachat-rpc-server`
+stores its account database in `accounts/` under the process current
+directory. `data_dir` stores `account.id`; it does not move the Delta Chat
+account database. `accounts/` is ignored by git.
+
 ## Configuration
 
 Precedence: CLI flags > environment variables > JSON config file > defaults.
@@ -51,11 +93,11 @@ Example `config.json` (keep it mode `0600`; it may contain the password):
   "addr": "bridge@example.org",
   "password": "secret",
   "allowlist": "alice@example.org,42",
-  "data_dir": "/var/db/pi_dc_bridge",
-  "dc_server": "/usr/local/bin/deltachat-rpc-server",
-  "pi_bin": "/usr/local/bin/pi",
+  "data_dir": "./data",
+  "dc_server": "deltachat-rpc-server",
+  "pi_bin": "pi",
   "pi_args": ["--mode", "rpc"],
-  "default_cwd": "/home/djinn/work",
+  "default_cwd": "/path/to/your/project",
   "steer_mode": "steer",
   "progress_debounce_ms": 2000,
   "progress_min_interval_ms": 1000,
@@ -73,12 +115,6 @@ allowlist. On first run the bridge creates an account, calls
 `add_or_update_transport`, optionally imports a backup, and calls `start_io`.
 The account id is persisted in `data_dir/account.id` (`0600`) and reused on
 restart.
-
-Run locally:
-
-```sh
-mix run --no-halt -- --addr bridge@example.org --password '...' --allowlist alice@example.org
-```
 
 ## Chat behavior
 
@@ -100,49 +136,32 @@ mix run --no-halt -- --addr bridge@example.org --password '...' --allowlist alic
   their own pi processes and state. Crash and error messages are surfaced in
   the chat.
 
-## Release and service
+## Release
 
-Build the release in the jail:
+Build the release:
 
 ```sh
 MIX_ENV=prod mix release pi_dc_bridge
 ```
 
-The release includes `bin/pi_dc_bridge`, `rel/env.sh.eex` defaults for a named
-node and `RELEASE_COOKIE`, and the rc.d script at
-`_build/prod/rel/pi_dc_bridge/etc/rc.d/pi_dc_bridge` (overlay source:
-`rel/overlays/etc/rc.d/pi_dc_bridge`). Install the release (for example under
-`/usr/local/pi_dc_bridge`), copy the rc.d script to `/usr/local/etc/rc.d/`,
-create the config and cookie files, and enable it:
+Start it with the same kind of environment the service uses:
 
 ```sh
-mkdir -p /usr/local/etc/pi_dc_bridge /var/log/pi_dc_bridge
-install -m 600 config.json /usr/local/etc/pi_dc_bridge/config.json
-# cookie used for distributed Erlang remote access
-openssl rand -hex 32 > /usr/local/etc/pi_dc_bridge/cookie
-chmod 600 /usr/local/etc/pi_dc_bridge/cookie
-
-cp _build/prod/rel/pi_dc_bridge/etc/rc.d/pi_dc_bridge /usr/local/etc/rc.d/
-sysrc pi_dc_bridge_enable=YES
-sysrc pi_dc_bridge_dir=/usr/local/pi_dc_bridge
-sysrc pi_dc_bridge_config=/usr/local/etc/pi_dc_bridge/config.json
-sysrc pi_dc_bridge_cookie_file=/usr/local/etc/pi_dc_bridge/cookie
-sysrc pi_dc_bridge_log=/var/log/pi_dc_bridge/bridge.log
-service pi_dc_bridge start
+cd /path/to/pi-dc-bridge-run
+RELEASE_COOKIE="$(cat /path/to/cookie)" \
+PI_DC_CONFIG=/path/to/config.json \
+LOG_FILE=/path/to/bridge.log \
+/path/to/pi_dc_bridge/bin/pi_dc_bridge start
 ```
 
-The rc.d script runs `bin/pi_dc_bridge start` in the foreground under
-`daemon(8)`, exports `RELEASE_COOKIE` from the cookie file, and sets
-`LOG_FILE` so Logger writes `bridge.log`. Without the rc.d script, the
-equivalent manual command is:
+The release includes `bin/pi_dc_bridge` and `rel/env.sh.eex` defaults for a
+named node and `RELEASE_COOKIE`. Stop it with `bin/pi_dc_bridge stop` using the
+same `RELEASE_COOKIE` and node name. Keep the release working directory stable
+for the same reason as above: `accounts/` is created relative to it.
 
-```sh
-cd /usr/local/pi_dc_bridge
-RELEASE_COOKIE="$(cat /usr/local/etc/pi_dc_bridge/cookie)" \
-PI_DC_CONFIG=/usr/local/etc/pi_dc_bridge/config.json \
-LOG_FILE=/var/log/pi_dc_bridge/bridge.log \
-bin/pi_dc_bridge start
-```
+Platform-specific service instructions are in
+[docs/freebsd.md](docs/freebsd.md) for the bundled FreeBSD rc.d script and
+`daemon(8)`.
 
 ### Introspection
 
