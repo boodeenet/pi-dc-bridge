@@ -29,6 +29,8 @@ defmodule PiDcBridge.Config do
             send_control_port: 4567,
             send_control_bind: "127.0.0.1",
             send_control_token: nil,
+            metrics_port: 0,
+            metrics_bind: "127.0.0.1",
             log_level: "info",
             ack_enabled: true,
             commands: @all_commands,
@@ -96,6 +98,8 @@ defmodule PiDcBridge.Config do
           get.("send_control_bind", "send-control-bind", "SEND_CONTROL_BIND", "127.0.0.1"),
         send_control_token:
           get.("send_control_token", "send-control-token", "SEND_CONTROL_TOKEN", nil),
+        metrics_port: get.("metrics_port", "metrics-port", "METRICS_PORT", 0),
+        metrics_bind: get.("metrics_bind", "metrics-bind", "METRICS_BIND", "127.0.0.1"),
         log_level: get.("log_level", "log-level", "LOG_LEVEL", "info"),
         ack_enabled: get.("ack_enabled", "ack", "ACK_ENABLED", true),
         commands:
@@ -440,6 +444,8 @@ defmodule PiDcBridge.Config do
          {:ok, max_reply} <- parse_int(cfg.max_reply_chars, "max reply chars"),
          {:ok, max_attachment} <- parse_int(cfg.max_attachment_bytes, "max attachment bytes"),
          {:ok, port} <- parse_int(cfg.send_control_port, "send control port"),
+         {:ok, metrics_port} <- parse_int(cfg.metrics_port, "metrics port"),
+         {:ok, metrics_bind} <- normalize_metrics_bind(cfg.metrics_bind),
          {:ok, ack} <- parse_bool(cfg.ack_enabled),
          {:ok, commands} <- parse_commands(cfg.commands),
          {:ok, chats} <- parse_chats(cfg.chats, commands) do
@@ -459,6 +465,9 @@ defmodule PiDcBridge.Config do
         port < 0 or port > 65535 ->
           {:error, "invalid send control port: #{port} is outside 0..65535"}
 
+        metrics_port < 0 or metrics_port > 65535 ->
+          {:error, "invalid metrics port: #{metrics_port} is outside 0..65535"}
+
         true ->
           {:ok,
            %{
@@ -470,6 +479,8 @@ defmodule PiDcBridge.Config do
                max_reply_chars: max_reply,
                max_attachment_bytes: max_attachment,
                send_control_port: port,
+               metrics_port: metrics_port,
+               metrics_bind: metrics_bind,
                ack_enabled: ack,
                commands: commands,
                chats: chats,
@@ -534,6 +545,17 @@ defmodule PiDcBridge.Config do
 
   defp parse_int(value, label),
     do: {:error, "invalid #{label}: #{inspect(value)} is not an integer"}
+
+  defp normalize_metrics_bind(value) do
+    bind = value |> to_string() |> String.trim()
+
+    case :inet.parse_address(String.to_charlist(bind)) do
+      {:ok, _ip} -> {:ok, bind}
+      _ -> {:error, "invalid metrics bind: #{inspect(bind)} is not an IP address"}
+    end
+  rescue
+    _ -> {:error, "invalid metrics bind: #{inspect(value)} is not an IP address"}
+  end
 
   defp parse_bool(value) when is_boolean(value), do: {:ok, value}
 
