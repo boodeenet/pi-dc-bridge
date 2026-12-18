@@ -1,0 +1,78 @@
+# FreeBSD deployment
+
+Platform-specific notes for running `pi_dc_bridge` on FreeBSD with the bundled
+rc.d script and `daemon(8)`. See [README.md](../README.md) for general setup,
+configuration and usage.
+
+## Release
+
+Build the release:
+
+```sh
+MIX_ENV=prod mix release pi_dc_bridge
+```
+
+The release includes `bin/pi_dc_bridge`, `rel/env.sh.eex` defaults for a named
+node and `RELEASE_COOKIE`, and the rc.d script at
+`_build/prod/rel/pi_dc_bridge/etc/rc.d/pi_dc_bridge` (overlay source:
+`rel/overlays/etc/rc.d/pi_dc_bridge`).
+
+Install the release and enable the service:
+
+```sh
+mkdir -p /usr/local/pi_dc_bridge /usr/local/etc/pi_dc_bridge /var/log/pi_dc_bridge
+cp -a _build/prod/rel/pi_dc_bridge/. /usr/local/pi_dc_bridge/
+
+install -m 600 config.json /usr/local/etc/pi_dc_bridge/config.json
+openssl rand -hex 32 > /usr/local/etc/pi_dc_bridge/cookie
+chmod 600 /usr/local/etc/pi_dc_bridge/cookie
+
+cp /usr/local/pi_dc_bridge/etc/rc.d/pi_dc_bridge /usr/local/etc/rc.d/
+sysrc pi_dc_bridge_enable=YES
+sysrc pi_dc_bridge_dir=/usr/local/pi_dc_bridge
+sysrc pi_dc_bridge_config=/usr/local/etc/pi_dc_bridge/config.json
+sysrc pi_dc_bridge_cookie_file=/usr/local/etc/pi_dc_bridge/cookie
+sysrc pi_dc_bridge_log=/var/log/pi_dc_bridge/bridge.log
+service pi_dc_bridge start
+```
+
+The rc.d script runs `bin/pi_dc_bridge start` in the foreground under
+`daemon(8)`, exports `RELEASE_COOKIE` from the cookie file, and sets
+`PI_DC_CONFIG` and `LOG_FILE` so Logger writes `bridge.log`. It changes
+directory to `pi_dc_bridge_dir`; `deltachat-rpc-server` stores its account
+database in `accounts/` under that directory, so keep it stable.
+
+rc.d variables:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `pi_dc_bridge_enable` | | Set to `YES` to enable |
+| `pi_dc_bridge_user` | `svc_user` | User to run the bridge as |
+| `pi_dc_bridge_dir` | `/usr/local/pi_dc_bridge` | Release directory |
+| `pi_dc_bridge_config` | `/usr/local/etc/pi_dc_bridge/config.json` | Bridge config file |
+| `pi_dc_bridge_cookie_file` | `/usr/local/etc/pi_dc_bridge/cookie` | `RELEASE_COOKIE` file |
+| `pi_dc_bridge_log` | `/var/log/pi_dc_bridge/bridge.log` | Logger output file |
+| `pi_dc_bridge_env` | empty | Extra `KEY=VALUE` pairs passed to the release |
+
+Without the rc.d script, the equivalent manual command is:
+
+```sh
+cd /usr/local/pi_dc_bridge
+RELEASE_COOKIE="$(cat /usr/local/etc/pi_dc_bridge/cookie)" \
+PI_DC_CONFIG=/usr/local/etc/pi_dc_bridge/config.json \
+LOG_FILE=/var/log/pi_dc_bridge/bridge.log \
+bin/pi_dc_bridge start
+```
+
+## Erlang distribution and epmd
+
+The release defaults to a named Erlang node (`RELEASE_DISTRIBUTION=name`,
+`RELEASE_NODE=pi_dc_bridge@127.0.0.1`). Starting the release therefore starts
+`epmd` (the Erlang Port Mapper Daemon, TCP port 4369). It is used by
+`bin/pi_dc_bridge remote`, `bin/pi_dc_bridge stop`, `bin/pi_dc_bridge pid`, and
+remote `:observer`. `epmd` stays running after the bridge stops; it does not
+mean the bridge is running.
+
+If remote introspection and RPC-based stop are not needed, set
+`RELEASE_DISTRIBUTION=none` to avoid starting `epmd`; then use the PID file or
+`daemon(8)` to stop the bridge.
