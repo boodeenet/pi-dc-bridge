@@ -163,6 +163,21 @@ defmodule FakePi do
     emit(writer, %{"type" => "agent_settled", "aborted" => false})
   end
 
+  defp run_prompt("tooluse", writer, _delay) do
+    emit(writer, %{
+      "type" => "message_update",
+      "assistantMessageEvent" => %{"type" => "thinking_delta", "delta" => "SECRET THINKING"}
+    })
+
+    emit_delta(writer, "intermediate ")
+    emit_tooluse_end(writer)
+    Process.sleep(20)
+    emit(writer, %{"type" => "tool_execution_start", "toolName" => "bash"})
+    emit_delta(writer, "final")
+    emit_message_end(writer, "final", "stop", nil)
+    emit(writer, %{"type" => "agent_settled", "aborted" => false})
+  end
+
   defp run_prompt("error", writer, _delay) do
     emit_message_end(writer, "", "error", "boom: fake failure")
     emit(writer, %{"type" => "agent_settled", "aborted" => false})
@@ -193,6 +208,22 @@ defmodule FakePi do
       "message" => %{
         "role" => "assistant",
         "content" => [%{"type" => "text", "text" => delta}]
+      }
+    })
+  end
+
+  defp emit_tooluse_end(writer) do
+    emit(writer, %{
+      "type" => "message_end",
+      "message" => %{
+        "role" => "assistant",
+        "content" => [
+          %{"type" => "thinking", "thinking" => "SECRET THINKING"},
+          %{"type" => "text", "text" => "intermediate "},
+          %{"type" => "toolCall", "name" => "bash"}
+        ],
+        "stopReason" => "toolUse",
+        "errorMessage" => nil
       }
     })
   end

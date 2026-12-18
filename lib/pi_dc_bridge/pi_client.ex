@@ -53,13 +53,8 @@ defmodule PiDcBridge.PiClient do
       when is_binary(delta) ->
         delta
 
-      %{"assistantMessageEvent" => %{"delta" => delta}} when is_binary(delta) ->
-        delta
-
-      %{"delta" => delta} when is_binary(delta) ->
-        delta
-
       _ ->
+        # Some fake/older streams include the whole message instead of a delta.
         message_text(event["message"])
     end
   end

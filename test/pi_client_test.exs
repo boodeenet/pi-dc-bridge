@@ -74,6 +74,25 @@ defmodule PiDcBridge.PiClientTest do
     assert PiClient.event_final_text(end_event) == "Echo: hello"
   end
 
+  test "ignores thinking and toolcall deltas", %{tmp: tmp} do
+    _pid = start_pi(tmp)
+
+    assert PiClient.event_text_delta(%{
+             "type" => "message_update",
+             "assistantMessageEvent" => %{"type" => "text_delta", "delta" => "hi"}
+           }) == "hi"
+
+    assert PiClient.event_text_delta(%{
+             "type" => "message_update",
+             "assistantMessageEvent" => %{"type" => "thinking_delta", "delta" => "secret"}
+           }) in [nil, ""]
+
+    assert PiClient.event_text_delta(%{
+             "type" => "message_update",
+             "assistantMessageEvent" => %{"type" => "toolcall_delta", "delta" => "{}"}
+           }) in [nil, ""]
+  end
+
   test "sends steer, follow_up, abort, and clear_queue commands", %{tmp: tmp, log: log} do
     pid = start_pi(tmp)
     assert :ok = PiClient.steer(pid, "steer me")
