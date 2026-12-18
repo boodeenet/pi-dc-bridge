@@ -132,6 +132,51 @@ defmodule PiDcBridge.PiClientTest do
     assert message =~ "unknown command"
   end
 
+  test "synchronous requests: new_session, get_state, set_model, get_available_models", %{
+    tmp: tmp,
+    log: log
+  } do
+    pid = start_pi(tmp)
+    assert {:ok, %{"models" => models}} = PiClient.get_available_models(pid)
+    assert Enum.map(models, & &1["id"]) == ["m1", "m2"]
+
+    assert {:ok, state} = PiClient.get_state(pid)
+    assert state["sessionId"]
+    assert state["model"]["id"] == "m1"
+
+    assert {:ok, model} = PiClient.set_model(pid, "test", "m2")
+    assert model["provider"] == "test"
+    assert model["id"] == "m2"
+
+    assert {:ok, state2} = PiClient.get_state(pid)
+    assert state2["model"]["id"] == "m2"
+
+    assert {:ok, %{"cancelled" => false}} = PiClient.new_session(pid)
+
+    # no owner pi_response/pi_error for synchronous requests
+    refute_receive {:pi_response, _, _}, 100
+    refute_receive {:pi_error, _, _}, 100
+
+    TestHelpers.wait_until!(fn ->
+      entries = TestHelpers.log_entries(log)
+
+      Enum.any?(
+        entries,
+        &(&1["type"] == "set_model" and &1["provider"] == "test" and &1["modelId"] == "m2")
+      ) and
+        Enum.any?(entries, &(&1["type"] == "new_session")) and
+        Enum.any?(entries, &(&1["type"] == "get_state")) and
+        Enum.any?(entries, &(&1["type"] == "get_available_models"))
+    end)
+  end
+
+  test "set_model error surfaces without owner pi_error", %{tmp: tmp} do
+    pid = start_pi(tmp)
+    assert {:error, error} = PiClient.set_model(pid, "test", "missing")
+    assert to_string(error) =~ "model not found"
+    refute_receive {:pi_error, _, _}, 150
+  end
+
   test "crash notifies owner with pi_exit", %{tmp: tmp} do
     pid = start_pi(tmp)
     assert :ok = PiClient.prompt(pid, "crash")

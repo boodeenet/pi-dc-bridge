@@ -191,6 +191,204 @@ defmodule PiDcBridge.ConfigTest do
     assert cfg.pi_args == ["--no-tools"]
   end
 
+  test "parses commands and chats and resolves precedence", %{tmp: tmp} do
+    work = TestHelpers.work_dir(tmp)
+    group = Path.join(tmp, "group")
+    alice_work = Path.join(tmp, "alice-work")
+    File.mkdir_p!(group)
+    File.mkdir_p!(alice_work)
+    config_path = Path.join(tmp, "m8.json")
+
+    file_cfg = %{
+      "addr" => "bridge@example.org",
+      "password" => "secret",
+      "allowlist" => "alice@example.org",
+      "default_cwd" => work,
+      "steer_mode" => "steer",
+      "commands" => [
+        "/cd",
+        "/pwd",
+        "/abort",
+        "/stop",
+        "/mode",
+        "/new",
+        "/model",
+        "/status",
+        "/help"
+      ],
+      "chats" => %{
+        "42" => %{
+          "cwd" => group,
+          "mode" => "queue",
+          "commands" => ["/pwd", "/mode", "/abort", "/stop", "/help"]
+        },
+        "Alice@Example.ORG" => %{"cwd" => alice_work, "mode" => "follow_up"}
+      }
+    }
+
+    assert :ok = Config.write_file(config_path, file_cfg)
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD", "STEER_MODE"])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+
+    assert cfg.commands == [
+             "/cd",
+             "/pwd",
+             "/abort",
+             "/stop",
+             "/mode",
+             "/new",
+             "/model",
+             "/status",
+             "/help"
+           ]
+
+    assert cfg.chats["42"].cwd == group
+    assert cfg.chats["42"].mode == "queue"
+    assert cfg.chats["42"].commands == ["/pwd", "/mode", "/abort", "/stop", "/help"]
+    assert cfg.chats["alice@example.org"].cwd == alice_work
+
+    # numeric id wins over address
+    s = Config.chat_settings(cfg, 42, "alice@example.org")
+    assert s.cwd == group
+    assert s.mode == "queue"
+    assert s.commands == ["/pwd", "/mode", "/abort", "/stop", "/help"]
+
+    # address entry, commands fall back to global
+    s2 = Config.chat_settings(cfg, 7, "ALICE@example.org")
+    assert s2.cwd == alice_work
+    assert s2.mode == "follow_up"
+    assert s2.commands == cfg.commands
+
+    # defaults
+    s3 = Config.chat_settings(cfg, 99, "bob@example.org")
+    assert s3.cwd == work
+    assert s3.mode == "steer"
+    assert s3.commands == cfg.commands
+
+    inspected = inspect(cfg)
+    refute inspected =~ "secret"
+  end
+
+  test "defaults commands to all and chats to empty", %{tmp: tmp} do
+    assert {:ok, cfg} = Config.load([], TestHelpers.base_env(tmp))
+
+    assert cfg.commands == [
+             "/cd",
+             "/pwd",
+             "/abort",
+             "/stop",
+             "/mode",
+             "/new",
+             "/model",
+             "/status",
+             "/help"
+           ]
+
+    assert cfg.chats == %{}
+  end
+
+  test "commands accept comma string and deduplicate", %{tmp: tmp} do
+    config_path = Path.join(tmp, "cmds.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "commands" => "/PWD, /help\n/pwd , /HELP"
+             })
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD"])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.commands == ["/pwd", "/help"]
+  end
+
+  test "rejects invalid commands and chats", %{tmp: tmp} do
+    work = TestHelpers.work_dir(tmp)
+
+    base_file = %{
+      "addr" => "bridge@example.org",
+      "password" => "x",
+      "allowlist" => "alice@example.org",
+      "default_cwd" => work
+    }
+
+    config_path = Path.join(tmp, "bad.json")
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD"])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    check = fn extra, needle ->
+      assert :ok = Config.write_file(config_path, Map.merge(base_file, extra))
+      assert {:error, msg} = Config.load([], env)
+      assert msg =~ needle, "expected #{inspect(needle)} in #{inspect(msg)}"
+    end
+
+    check.(%{"commands" => ["bogus"]}, "invalid command: bogus")
+    check.(%{"commands" => ["/bogus"]}, "invalid command: /bogus")
+    check.(%{"commands" => ["/cd", "bogus"]}, "expected one of")
+    check.(%{"commands" => ""}, "invalid command: empty")
+    check.(%{"commands" => []}, "invalid command: empty")
+    check.(%{"chats" => ["42"]}, "invalid chats: expected an object")
+    check.(%{"chats" => %{"not-a-key" => %{"mode" => "queue"}}}, "invalid chat key: not-a-key")
+
+    check.(
+      %{"chats" => %{"42" => %{"cwd" => Path.join(tmp, "missing-dir")}}},
+      "bad path: chat 42 cwd is not a directory"
+    )
+
+    check.(%{"chats" => %{"42" => %{"mode" => "bogus"}}}, "invalid chat 42 mode:")
+
+    check.(
+      %{"commands" => ["/pwd"], "chats" => %{"42" => %{"commands" => ["/new"]}}},
+      "invalid chat 42 command: /new is not allowed by global commands"
+    )
+
+    check.(
+      %{"chats" => %{"42" => %{"bogus" => 1}}},
+      "invalid chat config for 42: unknown key bogus"
+    )
+
+    check.(%{"chats" => %{"42" => "nope"}}, "invalid chat config for 42")
+  end
+
+  test "legacy shape still loads with M8 defaults", %{tmp: tmp} do
+    work = TestHelpers.work_dir(tmp)
+    config_path = Path.join(tmp, "legacy2.json")
+
+    legacy = %{
+      "dc" => %{"addr" => "legacy@example.org", "password" => "pw"},
+      "allow" => ["alice@example.org"],
+      "projectCwd" => work,
+      "piBin" => TestHelpers.fake_pi_path(),
+      "runTimeoutMs" => 0
+    }
+
+    assert :ok = Config.write_file(config_path, legacy)
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD", "PI_BIN"])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.commands == Config.all_commands()
+    assert cfg.chats == %{}
+  end
+
   test "backup satisfies credentials without password", %{tmp: tmp} do
     backup = Path.join(tmp, "backup.tar")
     File.write!(backup, "backup")

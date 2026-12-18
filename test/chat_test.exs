@@ -1,7 +1,7 @@
 defmodule PiDcBridge.ChatTest do
   use ExUnit.Case, async: false
 
-  alias PiDcBridge.{Chat, Telemetry, TestHelpers}
+  alias PiDcBridge.{Chat, Config, Telemetry, TestHelpers}
 
   setup do
     tmp = TestHelpers.tmp_dir("chat")
@@ -21,7 +21,22 @@ defmodule PiDcBridge.ChatTest do
     {:ok, tmp: tmp, dc_log: dc_log, pi_log: pi_log, incoming: incoming}
   end
 
-  defp start_stack(tmp, overrides \\ %{}) do
+  defp start_stack(tmp, overrides \\ %{})
+
+  defp start_stack(_tmp, %Config{} = cfg) do
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+    {:ok, router} = TestHelpers.start_router(cfg, dc)
+
+    on_exit(fn ->
+      TestHelpers.stop_all_chats()
+      if Process.alive?(router), do: GenServer.stop(router)
+      if Process.alive?(dc), do: GenServer.stop(dc)
+    end)
+
+    %{cfg: cfg, dc: dc, router: router}
+  end
+
+  defp start_stack(tmp, overrides) do
     cfg = TestHelpers.make_config(tmp, overrides)
     {:ok, dc} = TestHelpers.start_dc(cfg)
     {:ok, router} = TestHelpers.start_router(cfg, dc)
@@ -525,5 +540,215 @@ defmodule PiDcBridge.ChatTest do
 
     assert_receive {:telemetry, [:pi_dc_bridge, :run, :failure], _m, metadata}, 3_000
     assert metadata.chat_id == 10
+  end
+
+  test "/help, /new, /model, /status and gating", ctx do
+    start_stack(ctx.tmp, %{"PROGRESS_DEBOUNCE_MS" => "2000"})
+
+    inject(ctx, 10, 2001, "/help")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} ->
+        c == 10 and t =~ "/new" and t =~ "/model" and t =~ "/status" and t =~ "/help" and
+          t =~ "/cd"
+      end)
+    end)
+
+    help =
+      Enum.find(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t =~ "/help -" end) |> elem(1)
+
+    assert help =~ "/cd"
+
+    inject(ctx, 10, 2002, "/bogus")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} ->
+        c == 10 and t =~ "unknown command: /bogus" and t =~ "supported:"
+      end)
+    end)
+
+    inject(ctx, 10, 2003, "/new")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t == "new session started" end)
+    end)
+
+    TestHelpers.wait_for_log(ctx.pi_log, fn es ->
+      Enum.any?(es, &(&1["type"] == "new_session"))
+    end)
+
+    inject(ctx, 10, 2004, "/model")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} ->
+        c == 10 and t =~ "test/m1" and t =~ "test/m2"
+      end)
+    end)
+
+    inject(ctx, 10, 2005, "/model test")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} ->
+        c == 10 and t == "usage: /model [<provider> <modelId>]"
+      end)
+    end)
+
+    inject(ctx, 10, 2006, "/model test missing")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} ->
+        c == 10 and t =~ "pi error (set_model):" and t =~ "model not found"
+      end)
+    end)
+
+    inject(ctx, 10, 2007, "/model test m2")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t == "model: test/m2" end)
+    end)
+
+    TestHelpers.wait_for_log(ctx.pi_log, fn es ->
+      Enum.any?(
+        es,
+        &(&1["type"] == "set_model" and &1["provider"] == "test" and &1["modelId"] == "m2")
+      )
+    end)
+
+    # per-chat: chat 20 unset
+    inject(ctx, 20, 2008, "/status")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 20 and t =~ "model: unset" end)
+    end)
+
+    inject(ctx, 10, 2009, "/status")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} ->
+        c == 10 and t =~ "chat_id: 10" and t =~ "cwd:" and t =~ "mode:" and t =~ "status:" and
+          t =~ "model: test/m2" and t =~ "queue_len:" and t =~ "sessionId:" and
+          t =~ "sessionFile:" and
+          t =~ "messageCount:"
+      end)
+    end)
+  end
+
+  test "/new refused while running", ctx do
+    start_stack(ctx.tmp, %{"PROGRESS_DEBOUNCE_MS" => "2000"})
+    inject(ctx, 10, 2101, "slow:600:first")
+    TestHelpers.wait_for_log(ctx.pi_log, fn es -> Enum.any?(es, &(&1["type"] == "prompt")) end)
+    inject(ctx, 10, 2102, "/new")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} ->
+        c == 10 and t == "cannot /new while running"
+      end)
+    end)
+
+    refute Enum.any?(TestHelpers.log_entries(ctx.pi_log), &(&1["type"] == "new_session"))
+    wait_chat_idle(10, 5_000)
+  end
+
+  test "per-chat routing via Router and model reapplied after /cd", ctx do
+    work = TestHelpers.work_dir(ctx.tmp)
+    group = Path.join(ctx.tmp, "group")
+    File.mkdir_p!(group)
+    alice_work = Path.join(ctx.tmp, "alice-work")
+    File.mkdir_p!(alice_work)
+    sub = Path.join(work, "sub")
+    File.mkdir_p!(sub)
+
+    cfg0 =
+      TestHelpers.make_config(ctx.tmp, %{"DC_ALLOWLIST" => "alice@example.org,bob@example.org"})
+
+    cfg = %{
+      cfg0
+      | chats: %{
+          "10" => %{
+            cwd: group,
+            mode: "queue",
+            commands: ["/pwd", "/mode", "/abort", "/stop", "/help", "/cd", "/model", "/status"]
+          },
+          "alice@example.org" => %{cwd: alice_work, mode: "follow_up"}
+        }
+    }
+
+    start_stack(ctx.tmp, cfg)
+
+    # chat 10: numeric wins over address; /new not in its list
+    inject(ctx, 10, 2201, "/pwd")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t == "cwd: #{group}" end)
+    end)
+
+    info10 = Chat.info(chat_pid(10))
+    assert info10.mode == "queue"
+
+    assert info10.commands == [
+             "/pwd",
+             "/mode",
+             "/abort",
+             "/stop",
+             "/help",
+             "/cd",
+             "/model",
+             "/status"
+           ]
+
+    inject(ctx, 10, 2202, "/new")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} ->
+        c == 10 and t =~ "command not allowed in this chat: /new"
+      end)
+    end)
+
+    inject(ctx, 10, 2203, "/help")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} ->
+        c == 10 and t =~ "/pwd" and not (t =~ "/new")
+      end)
+    end)
+
+    # chat 20 from alice: address entry
+    inject(ctx, 20, 2204, "/pwd", "alice@example.org")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 20 and t == "cwd: #{alice_work}" end)
+    end)
+
+    assert Chat.info(chat_pid(20)).mode == "follow_up"
+
+    # chat 30 from bob: defaults
+    inject(ctx, 30, 2205, "/pwd", "bob@example.org")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 30 and t == "cwd: #{work}" end)
+    end)
+
+    # model reapplied after /cd (chat 10 cwd is group, cd to sub relative? use absolute sub)
+    inject(ctx, 10, 2206, "/model test m2")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t == "model: test/m2" end)
+    end)
+
+    count_before = Enum.count(TestHelpers.log_entries(ctx.pi_log), &(&1["type"] == "set_model"))
+    inject(ctx, 10, 2207, "/cd #{sub}")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t == "cwd: #{sub}" end)
+    end)
+
+    TestHelpers.wait_until!(fn ->
+      Enum.count(TestHelpers.log_entries(ctx.pi_log), &(&1["type"] == "set_model")) > count_before
+    end)
+
+    # new pi has model applied
+    pi = Chat.info(chat_pid(10)).pi
+    assert {:ok, st} = PiDcBridge.PiClient.get_state(pi)
+    assert st["model"]["id"] == "m2"
   end
 end

@@ -122,8 +122,9 @@ defmodule PiDcBridge.Router do
 
       if allowed do
         DCClient.markseen(state.dc, account_id, [message["id"]])
+        settings = Config.chat_settings(state.config, chat_id, address)
 
-        case ensure_chat(state, account_id, chat_id) do
+        case ensure_chat(state, account_id, chat_id, settings) do
           {:ok, pid} ->
             send(pid, {:incoming_message, Map.put(message, "chatId", chat_id)})
 
@@ -158,7 +159,7 @@ defmodule PiDcBridge.Router do
     end
   end
 
-  defp ensure_chat(state, account_id, chat_id) do
+  defp ensure_chat(state, account_id, chat_id, settings) do
     key = {:chat, chat_id}
 
     case Registry.lookup(state.registry, key) do
@@ -171,7 +172,8 @@ defmodule PiDcBridge.Router do
           account_id: account_id,
           config: state.config,
           dc: state.dc,
-          registry: state.registry
+          registry: state.registry,
+          settings: settings
         ]
 
         case DynamicSupervisor.start_child(state.supervisor, {Chat, opts}) do

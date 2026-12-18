@@ -90,6 +90,8 @@ arguments after `--mode rpc`.
 | `--log-level` | `LOG_LEVEL` | `log_level` | `info` | Logger level |
 | `--ack` / `--no-ack` | `ACK_ENABLED` | `ack_enabled` | `true` | Replies `Queued.` for queued messages |
 | `--config` | `PI_DC_CONFIG` | | | JSON config file path |
+| | | `commands` | all built-ins | Global command allowlist: `/cd`, `/pwd`, `/abort`, `/stop`, `/mode`, `/new`, `/model`, `/status`, `/help` |
+| | | `chats` | `{}` | Per-chat routing map keyed by numeric chat id or sender address; values may set `cwd`, `mode`, `commands` |
 
 Example `config.json` (keep it mode `0600`; it may contain the password):
 
@@ -110,13 +112,27 @@ Example `config.json` (keep it mode `0600`; it may contain the password):
   "send_control_port": 4567,
   "send_control_bind": "127.0.0.1",
   "send_control_token": "change-me",
-  "log_level": "info"
+  "log_level": "info",
+  "commands": ["/cd", "/pwd", "/abort", "/stop", "/mode", "/new", "/model", "/status", "/help"],
+  "chats": {
+    "42": {"cwd": "/path/to/group-work", "mode": "queue", "commands": ["/pwd", "/mode", "/abort", "/stop", "/help"]},
+    "alice@example.org": {"cwd": "/path/to/alice-work", "mode": "follow_up"}
+  }
 }
 ```
 
 Validation fails with specific messages for missing `addr`, missing
 `password`/`backup`, bad executable/backup/cwd/data paths, and an empty
-allowlist. On first run the bridge creates an account, calls
+allowlist. `commands` may be a list or a comma/newline string; each token is
+lowercased, must start with `/`, must be a built-in command, and the list must
+be non-empty. `chats` must be an object keyed by a numeric chat id or an
+address (trimmed/lowercased); each value may only set `cwd` (an existing
+directory), `mode` (`steer`, `follow_up`, or `queue`), and `commands` (a
+subset of the global `commands`). Per-chat precedence is numeric chat-id
+entry, then address entry, then `default_cwd`/`steer_mode`/global `commands`
+(per field). Editing `chats`/`commands` requires a restart. Unknown top-level
+keys are ignored, so the legacy Node config shape (including `runTimeoutMs`)
+still loads unchanged. On first run the bridge creates an account, calls
 `add_or_update_transport`, optionally imports a backup, and calls `start_io`.
 The account id is persisted in `data_dir/account.id` (`0600`) and reused on
 restart.
@@ -130,6 +146,8 @@ restart.
   `follow_up`, or the local queue.
 - `/abort` maps to pi `abort`; `/stop` maps to pi `clear_queue` and clears the
   local queue.
+- `/new` starts a new pi session while idle (refused while running), `/model` lists models or sets one for that chat only (`/model <provider> <modelId>`, reapplied after pi restart/`/cd`), `/status` shows chat id, cwd, mode, status, model, queue length and pi session info, and `/help` lists the commands supported in that chat.
+- Commands are gated per chat: a chat's supported commands are its `chats` entry's `commands` if set, otherwise the global `commands` (validated as a subset). Unknown commands and known-but-disallowed commands get distinct replies listing the supported set. The sender allowlist is unchanged.
 - Messages from addresses (or numeric chat ids) not in the allowlist are
   ignored. Allowed messages are marked seen. Replies are truncated to
   `max_reply_chars`.
