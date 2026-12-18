@@ -40,6 +40,8 @@ defmodule PiDcBridge.Config do
 
     with {:ok, flags} <- parse_flags(argv),
          {:ok, file_cfg} <- load_file_config(flags["config"] || env["PI_DC_CONFIG"]) do
+      file_cfg = normalize_file_config(file_cfg)
+
       get = fn key, flag_name, env_name, default ->
         first_present([
           Map.get(flags, flag_name),
@@ -218,6 +220,62 @@ defmodule PiDcBridge.Config do
   end
 
   defp parse_flags([arg | _rest], _acc), do: {:error, "invalid argument: #{arg}"}
+
+  # Accept the old Node bridge flat/nested config shape as aliases while
+  # keeping the documented flat snake_case keys authoritative.
+  defp normalize_file_config(file) when is_map(file) do
+    dc =
+      case Map.get(file, "dc") do
+        map when is_map(map) -> map
+        _ -> %{}
+      end
+
+    file
+    |> put_alias("addr", Map.get(dc, "addr"))
+    |> put_alias("password", Map.get(dc, "password"))
+    |> put_alias("backup", Map.get(dc, "backup"))
+    |> put_alias("allowlist", Map.get(file, "allow"))
+    |> put_alias("default_cwd", Map.get(file, "projectCwd") || Map.get(file, "project_cwd"))
+    |> put_alias("pi_bin", Map.get(file, "piBin"))
+    |> put_alias("max_reply_chars", Map.get(file, "maxReplyChars"))
+    |> put_alias("ack_enabled", Map.get(file, "ack"))
+    |> put_legacy_pi_args()
+  end
+
+  defp normalize_file_config(_), do: %{}
+
+  defp put_alias(map, key, value) do
+    if Map.get(map, key) in [nil, ""] and value not in [nil, ""] do
+      Map.put(map, key, value)
+    else
+      map
+    end
+  end
+
+  defp put_legacy_pi_args(map) do
+    cond do
+      Map.get(map, "pi_args") not in [nil, ""] ->
+        map
+
+      Map.has_key?(map, "piArgs") ->
+        Map.put(map, "pi_args", legacy_pi_args(Map.get(map, "piArgs")))
+
+      true ->
+        map
+    end
+  end
+
+  defp legacy_pi_args(value) when is_list(value) do
+    args = Enum.map(value, &to_string/1)
+    if "--mode" in args, do: args, else: ["--mode", "rpc" | args]
+  end
+
+  defp legacy_pi_args(value) when is_binary(value) do
+    args = split_args(value)
+    if "--mode" in args, do: args, else: ["--mode", "rpc" | args]
+  end
+
+  defp legacy_pi_args(_), do: ["--mode", "rpc"]
 
   defp load_file_config(nil), do: {:ok, %{}}
   defp load_file_config(""), do: {:ok, %{}}

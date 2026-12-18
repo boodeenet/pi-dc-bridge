@@ -132,6 +132,65 @@ defmodule PiDcBridge.ConfigTest do
     assert inspected =~ "***"
   end
 
+  test "accepts legacy Node bridge config shape as aliases", %{tmp: tmp} do
+    backup = Path.join(tmp, "legacy.backup")
+    File.write!(backup, "backup")
+    work = TestHelpers.work_dir(tmp)
+    config_path = Path.join(tmp, "legacy-config.json")
+
+    legacy = %{
+      "dc" => %{"addr" => "legacy@example.org", "backup" => backup},
+      "allow" => ["alice@example.org"],
+      "projectCwd" => work,
+      "piBin" => TestHelpers.fake_pi_path(),
+      "piArgs" => ["--model", "test/model"],
+      "ack" => false,
+      "maxReplyChars" => 1234,
+      "runTimeoutMs" => 0
+    }
+
+    assert :ok = Config.write_file(config_path, legacy)
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop([
+        "DC_ADDR",
+        "DC_PASSWORD",
+        "DC_BACKUP",
+        "DC_ALLOWLIST",
+        "DEFAULT_CWD",
+        "PI_BIN",
+        "MAX_REPLY_CHARS",
+        "ACK_ENABLED"
+      ])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.addr == "legacy@example.org"
+    assert cfg.password == nil
+    assert cfg.backup == backup
+    assert cfg.allowlist == ["alice@example.org"]
+    assert cfg.default_cwd == work
+    assert cfg.pi_bin == TestHelpers.fake_pi_path()
+    assert cfg.pi_args == ["--mode", "rpc", "--model", "test/model"]
+    assert cfg.ack_enabled == false
+    assert cfg.max_reply_chars == 1234
+
+    # Flat documented keys still win over legacy aliases.
+    flat =
+      Map.merge(legacy, %{
+        "addr" => "flat@example.org",
+        "ack_enabled" => true,
+        "pi_args" => ["--no-tools"]
+      })
+
+    assert :ok = Config.write_file(config_path, flat)
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.addr == "flat@example.org"
+    assert cfg.ack_enabled == true
+    assert cfg.pi_args == ["--no-tools"]
+  end
+
   test "backup satisfies credentials without password", %{tmp: tmp} do
     backup = Path.join(tmp, "backup.tar")
     File.write!(backup, "backup")

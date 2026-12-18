@@ -6,3 +6,4 @@
   loop, steering and progress edits, release/rc.d service, local send control.
 - Gitflow history rewritten: implementation moved to feature/m1-m7, merged to dev.
 - README: added getting started; moved FreeBSD deployment notes to docs/freebsd.md.
+- Config: accept legacy Node bridge config shape as aliases.
