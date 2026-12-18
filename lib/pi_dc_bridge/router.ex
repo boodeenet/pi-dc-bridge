@@ -1,0 +1,188 @@
+defmodule PiDcBridge.Router do
+  @moduledoc """
+  Routes incoming Delta Chat events to per-chat processes.
+
+  One chat process exists per chat id. Chat processes live under a
+  `DynamicSupervisor` and are registered by chat id.
+  """
+
+  use GenServer
+  require Logger
+
+  alias PiDcBridge.{Chat, Config, DCClient}
+
+  def start_link(opts \\ []) do
+    name = Keyword.get(opts, :name)
+
+    if name,
+      do: GenServer.start_link(__MODULE__, opts, name: name),
+      else: GenServer.start_link(__MODULE__, opts)
+  end
+
+  @impl true
+  def init(opts) do
+    config = Keyword.fetch!(opts, :config)
+    dc = Keyword.get(opts, :dc, DCClient)
+    registry = Keyword.get(opts, :registry, PiDcBridge.ChatRegistry)
+    supervisor = Keyword.get(opts, :supervisor, PiDcBridge.ChatSupervisor)
+
+    state = %{
+      config: config,
+      dc: dc,
+      registry: registry,
+      supervisor: supervisor,
+      dc_pid: resolve_pid(dc)
+    }
+
+    state = subscribe(state)
+
+    if state.dc_pid do
+      Process.monitor(state.dc_pid)
+    else
+      Process.send_after(self(), :resubscribe, 200)
+    end
+
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_info({:dc_event, %{"event" => %{"kind" => "IncomingMsg"} = event} = envelope}, state) do
+    account_id = envelope["contextId"] || DCClient.account_id(state.dc)
+    chat_id = event["chatId"]
+    msg_id = event["msgId"]
+
+    handle_incoming(state, account_id, chat_id, msg_id)
+    {:noreply, state}
+  end
+
+  def handle_info({:dc_event, %{"event" => %{"kind" => "Error", "msg" => msg}}}, state) do
+    Logger.warning("deltachat error event: #{msg}")
+    {:noreply, state}
+  end
+
+  def handle_info({:dc_event, _event}, state), do: {:noreply, state}
+
+  def handle_info(:resubscribe, state) do
+    state = %{state | dc_pid: resolve_pid(state.dc)}
+    state = subscribe(state)
+
+    if state.dc_pid do
+      Process.monitor(state.dc_pid)
+    else
+      Process.send_after(self(), :resubscribe, 500)
+    end
+
+    {:noreply, state}
+  end
+
+  def handle_info({:DOWN, _ref, :process, pid, _reason}, %{dc_pid: pid} = state) do
+    Process.send_after(self(), :resubscribe, 100)
+    {:noreply, %{state | dc_pid: nil}}
+  end
+
+  def handle_info(_other, state), do: {:noreply, state}
+
+  defp subscribe(state) do
+    pid = resolve_pid(state.dc)
+
+    if pid do
+      case DCClient.subscribe(pid) do
+        :ok -> %{state | dc_pid: pid}
+        _ -> state
+      end
+    else
+      state
+    end
+  end
+
+  defp handle_incoming(state, account_id, chat_id, msg_id) do
+    case DCClient.get_message(state.dc, account_id, msg_id) do
+      {:ok, message} ->
+        process_message(state, account_id, chat_id, message)
+
+      {:error, reason} ->
+        Logger.warning(
+          "could not fetch incoming message chat_id=#{chat_id} msg_id=#{msg_id}: #{inspect(reason)}"
+        )
+    end
+  end
+
+  defp process_message(state, account_id, chat_id, message) do
+    text = message["text"] || ""
+    is_info = message["isInfo"] == true
+
+    if is_info or String.trim(text) == "" do
+      :ok
+    else
+      address = sender_address(state, account_id, message)
+
+      allowed =
+        Config.allowlisted?(state.config, address) or
+          Config.allowlisted_chat_id?(state.config, chat_id)
+
+      if allowed do
+        DCClient.markseen(state.dc, account_id, [message["id"]])
+
+        case ensure_chat(state, account_id, chat_id) do
+          {:ok, pid} ->
+            send(pid, {:incoming_message, Map.put(message, "chatId", chat_id)})
+
+          {:error, reason} ->
+            Logger.error("could not start chat process chat_id=#{chat_id}: #{inspect(reason)}")
+        end
+      else
+        Logger.info("ignoring message from non-allowlisted sender in chat_id=#{chat_id}")
+      end
+    end
+  end
+
+  defp sender_address(state, account_id, message) do
+    case get_in(message, ["sender", "address"]) do
+      address when is_binary(address) and address != "" ->
+        String.downcase(String.trim(address))
+
+      _ ->
+        from_id = message["fromId"]
+
+        if is_integer(from_id) do
+          case DCClient.get_contact(state.dc, account_id, from_id) do
+            {:ok, %{"address" => address}} when is_binary(address) ->
+              String.downcase(String.trim(address))
+
+            _ ->
+              nil
+          end
+        else
+          nil
+        end
+    end
+  end
+
+  defp ensure_chat(state, account_id, chat_id) do
+    key = {:chat, chat_id}
+
+    case Registry.lookup(state.registry, key) do
+      [{pid, _}] ->
+        {:ok, pid}
+
+      [] ->
+        opts = [
+          chat_id: chat_id,
+          account_id: account_id,
+          config: state.config,
+          dc: state.dc,
+          registry: state.registry
+        ]
+
+        case DynamicSupervisor.start_child(state.supervisor, {Chat, opts}) do
+          {:ok, pid} -> {:ok, pid}
+          {:error, {:already_started, pid}} -> {:ok, pid}
+          {:error, reason} -> {:error, reason}
+        end
+    end
+  end
+
+  defp resolve_pid(pid) when is_pid(pid), do: pid
+  defp resolve_pid(name) when is_atom(name), do: Process.whereis(name)
+  defp resolve_pid(_), do: nil
+end

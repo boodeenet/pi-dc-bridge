@@ -1,0 +1,103 @@
+#!/bin/sh
+# PROVIDE: pi_dc_bridge
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+#
+# FreeBSD rc.d script for the pi_dc_bridge Elixir release.
+#
+# /etc/rc.conf variables:
+#   pi_dc_bridge_enable="YES"
+#   pi_dc_bridge_user="djinn"
+#   pi_dc_bridge_dir="/usr/local/pi_dc_bridge"
+#   pi_dc_bridge_config="/usr/local/etc/pi_dc_bridge/config.json"
+#   pi_dc_bridge_cookie_file="/usr/local/etc/pi_dc_bridge/cookie"
+#   pi_dc_bridge_log="/var/log/pi_dc_bridge/bridge.log"
+#   pi_dc_bridge_env=""          # optional extra KEY=VALUE pairs
+#
+# The release runs `bin/pi_dc_bridge start` in the foreground under daemon(8)
+# so rc.subr can track and stop it. RELEASE_COOKIE is read from the cookie
+# file and passed through to the VM; Logger writes to pi_dc_bridge_log.
+
+. /etc/rc.subr
+
+name="pi_dc_bridge"
+rcvar="pi_dc_bridge_enable"
+desc="Delta Chat to pi bridge"
+
+: ${pi_dc_bridge_user:="djinn"}
+: ${pi_dc_bridge_dir:="/usr/local/pi_dc_bridge"}
+: ${pi_dc_bridge_config:="/usr/local/etc/pi_dc_bridge/config.json"}
+: ${pi_dc_bridge_cookie_file:="/usr/local/etc/pi_dc_bridge/cookie"}
+: ${pi_dc_bridge_log:="/var/log/pi_dc_bridge/bridge.log"}
+: ${pi_dc_bridge_env:=""}
+
+command="/usr/sbin/daemon"
+pidfile="/var/run/${name}.pid"
+start_cmd="${name}_start"
+stop_cmd="${name}_stop"
+status_cmd="${name}_status"
+extra_commands="status"
+
+load_rc_config $name
+
+run_rc_command "$1"
+
+pi_dc_bridge_start()
+{
+	local cookie
+
+	if [ ! -f "${pi_dc_bridge_cookie_file}" ]; then
+		warn "${pi_dc_bridge_cookie_file} is missing; set RELEASE_COOKIE or create the cookie file"
+		return 1
+	fi
+
+	cookie="$(cat "${pi_dc_bridge_cookie_file}")"
+	mkdir -p "$(dirname "${pi_dc_bridge_log}")"
+	touch "${pi_dc_bridge_log}"
+	chown "${pi_dc_bridge_user}" "${pi_dc_bridge_log}" 2>/dev/null || true
+
+	cd "${pi_dc_bridge_dir}" || return 1
+
+	${command} -p "${pidfile}" -u "${pi_dc_bridge_user}" \
+		env \
+		RELEASE_COOKIE="${cookie}" \
+		RELEASE_NODE="${RELEASE_NODE:-pi_dc_bridge@127.0.0.1}" \
+		PI_DC_CONFIG="${pi_dc_bridge_config}" \
+		LOG_FILE="${pi_dc_bridge_log}" \
+		${pi_dc_bridge_env} \
+		"${pi_dc_bridge_dir}/bin/pi_dc_bridge" start
+}
+
+pi_dc_bridge_stop()
+{
+	local cookie
+
+	if [ -f "${pi_dc_bridge_cookie_file}" ]; then
+		cookie="$(cat "${pi_dc_bridge_cookie_file}")"
+	else
+		cookie=""
+	fi
+
+	cd "${pi_dc_bridge_dir}" || return 1
+
+	if [ -n "${cookie}" ]; then
+		RELEASE_COOKIE="${cookie}" \
+		RELEASE_NODE="${RELEASE_NODE:-pi_dc_bridge@127.0.0.1}" \
+		"${pi_dc_bridge_dir}/bin/pi_dc_bridge" stop && return 0
+	fi
+
+	if [ -f "${pidfile}" ]; then
+		kill "$(cat "${pidfile}")" 2>/dev/null || true
+		rm -f "${pidfile}"
+	fi
+}
+
+pi_dc_bridge_status()
+{
+	if [ -f "${pidfile}" ] && kill -0 "$(cat "${pidfile}")" 2>/dev/null; then
+		echo "${name} is running as pid $(cat "${pidfile}")"
+		return 0
+	fi
+	echo "${name} is not running"
+	return 1
+}
