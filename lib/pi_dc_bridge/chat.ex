@@ -389,19 +389,25 @@ defmodule PiDcBridge.Chat do
     run = state.run
     stop_reason = PiClient.event_stop_reason(event)
     error_message = PiClient.event_error_message(event)
-    final_text = PiClient.event_final_text(event)
-    final_text = if is_binary(final_text) and final_text != "", do: final_text, else: run.buffer
 
-    run = %{
-      run
-      | final_text: final_text,
-        stop_reason: stop_reason || run.stop_reason,
-        error_message: error_message || run.error_message
-    }
+    if stop_reason == "toolUse" and is_nil(error_message) do
+      # Intermediate assistant turn: pi is calling tools and the run continues.
+      state
+    else
+      final_text = PiClient.event_final_text(event)
+      final_text = if is_binary(final_text) and final_text != "", do: final_text, else: run.buffer
 
-    state = put_run(state, run)
-    state = finalize_reply(state)
-    %{state | status: :settling}
+      run = %{
+        run
+        | final_text: final_text,
+          stop_reason: stop_reason || run.stop_reason,
+          error_message: error_message || run.error_message
+      }
+
+      state = put_run(state, run)
+      state = finalize_reply(state)
+      %{state | status: :settling}
+    end
   end
 
   defp handle_agent_settled(event, state) do

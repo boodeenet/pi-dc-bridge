@@ -358,6 +358,24 @@ defmodule PiDcBridge.ChatTest do
     )
   end
 
+  test "does not finalize an intermediate toolUse turn", ctx do
+    start_stack(ctx.tmp, %{"PROGRESS_DEBOUNCE_MS" => "2000"})
+    inject(ctx, 10, 1401, "tooluse")
+
+    TestHelpers.wait_until!(
+      fn ->
+        Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t == "final" end)
+      end,
+      5_000
+    )
+
+    wait_chat_idle(10, 5_000)
+
+    chat_messages = sent_messages(ctx.dc_log) |> Enum.filter(fn {c, _} -> c == 10 end)
+    assert chat_messages == [{10, "final"}]
+    assert edits(ctx.dc_log) == []
+  end
+
   test "surfaces pi errors", ctx do
     start_stack(ctx.tmp)
     inject(ctx, 10, 801, "error")
