@@ -24,16 +24,36 @@ defmodule PiDcBridge.PiClient do
       else: GenServer.start_link(__MODULE__, opts)
   end
 
+  # `opts` may include `images: [%{"type" => "image", "data" => base64, "mimeType" => mime}]`,
+  # emitted as the `"images"` field on prompt/steer/follow_up commands.
   def prompt(client, message, opts \\ []) do
-    command(client, "prompt", Map.merge(%{"message" => message}, Map.new(opts)))
+    command(client, "prompt", Map.merge(%{"message" => message}, image_opts(opts)))
   end
 
   def steer(client, message, opts \\ []) do
-    command(client, "steer", Map.merge(%{"message" => message}, Map.new(opts)))
+    command(client, "steer", Map.merge(%{"message" => message}, image_opts(opts)))
   end
 
   def follow_up(client, message, opts \\ []) do
-    command(client, "follow_up", Map.merge(%{"message" => message}, Map.new(opts)))
+    command(client, "follow_up", Map.merge(%{"message" => message}, image_opts(opts)))
+  end
+
+  defp image_opts(opts) do
+    opts
+    |> Map.new(fn {k, v} -> {to_string(k), v} end)
+  end
+
+  @doc "Build pi `images` opts from attachment maps (see `Attachment.image_content/1`)."
+  def image_opts_from_attachments(attachments) when is_list(attachments) do
+    images =
+      Enum.flat_map(attachments, fn att ->
+        case PiDcBridge.Attachment.image_content(att) do
+          {:ok, image} -> [image]
+          _ -> []
+        end
+      end)
+
+    if images == [], do: [], else: [images: images]
   end
 
   def abort(client), do: command(client, "abort", %{})

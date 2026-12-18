@@ -9,7 +9,7 @@ defmodule PiDcBridge.Router do
   use GenServer
   require Logger
 
-  alias PiDcBridge.{Chat, Config, DCClient}
+  alias PiDcBridge.{Attachment, Chat, Config, DCClient}
 
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name)
@@ -110,8 +110,9 @@ defmodule PiDcBridge.Router do
   defp process_message(state, account_id, chat_id, message) do
     text = message["text"] || ""
     is_info = message["isInfo"] == true
+    has_attachment = Attachment.attachment?(message)
 
-    if is_info or String.trim(text) == "" do
+    if is_info or (String.trim(text) == "" and not has_attachment) do
       :ok
     else
       address = sender_address(state, account_id, message)

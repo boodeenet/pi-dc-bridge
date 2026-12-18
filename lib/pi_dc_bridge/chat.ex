@@ -7,7 +7,7 @@ defmodule PiDcBridge.Chat do
   use GenServer
   require Logger
 
-  alias PiDcBridge.{DCClient, PiClient, Telemetry}
+  alias PiDcBridge.{Attachment, DCClient, PiClient, Telemetry}
 
   @commands ~w(/cd /pwd /abort /stop /mode /new /model /status /help)
 
@@ -112,18 +112,25 @@ defmodule PiDcBridge.Chat do
   def handle_info({:incoming_message, message}, state) do
     text = String.trim(message["text"] || "")
 
-    if text == "" do
-      {:noreply, state}
-    else
-      state =
-        if String.starts_with?(text, "/") do
-          handle_command(text, state)
-        else
-          handle_user_text(text, message["id"], state)
-        end
+    state =
+      cond do
+        Attachment.attachment?(message) and String.starts_with?(text, "/") ->
+          reply(state, "commands do not accept attachments")
 
-      {:noreply, state}
-    end
+        Attachment.attachment?(message) ->
+          handle_attachment_message(text, message, state)
+
+        text == "" ->
+          state
+
+        String.starts_with?(text, "/") ->
+          handle_command(text, state)
+
+        true ->
+          handle_user_text(text, message["id"], nil, state)
+      end
+
+    {:noreply, state}
   end
 
   # pi events -----------------------------------------------------------------
@@ -627,35 +634,83 @@ defmodule PiDcBridge.Chat do
     state
   end
 
-  # User text -----------------------------------------------------------------
+  defp handle_attachment_message(text, message, state) do
+    case Attachment.store(state.config, state.dc, state.account_id, state.chat_id, message) do
+      {:ok, attachment} ->
+        handle_user_text(text, message["id"], attachment, state)
 
-  defp handle_user_text(text, _msg_id, %{status: :idle} = state) do
-    start_run(state, text, nil)
+      {:error, {:too_large, bytes, max}} ->
+        reply(state, "attachment too large: #{bytes} bytes (max #{max} bytes)")
+
+      {:error, reason} ->
+        Logger.warning(
+          "attachment download failed chat_id=#{state.chat_id} msg_id=#{message["id"]}: #{inspect(reason)}"
+        )
+
+        reply(state, "attachment download failed: #{format_error(reason)}")
+    end
   end
 
-  defp handle_user_text(text, _msg_id, state) do
-    case state.mode do
-      "queue" ->
-        state = %{state | queue: :queue.in({text, nil}, state.queue)}
-        if state.config.ack_enabled, do: reply(state, "Queued."), else: state
+  # User text -----------------------------------------------------------------
 
-      "follow_up" ->
-        case PiClient.follow_up(state.pi, text) do
-          :ok -> state
-          {:error, reason} -> reply(state, "pi error: #{inspect(reason)}")
-        end
+  defp build_prompt(text, nil), do: {:ok, text, []}
 
-      _steer ->
-        case PiClient.steer(state.pi, text) do
-          :ok -> state
-          {:error, reason} -> reply(state, "pi error: #{inspect(reason)}")
+  defp build_prompt(text, attachment) do
+    effective = Attachment.append_path(text, attachment.path)
+
+    if attachment.image? do
+      case Attachment.image_content(attachment) do
+        {:ok, image} -> {:ok, effective, [images: [image]]}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      {:ok, effective, []}
+    end
+  end
+
+  defp handle_user_text(text, msg_id, attachment, %{status: :idle} = state) do
+    start_run(state, text, msg_id, attachment)
+  end
+
+  defp handle_user_text(text, msg_id, attachment, state) do
+    case build_prompt(text, attachment) do
+      {:error, reason} ->
+        reply(state, "attachment download failed: #{format_error(reason)}")
+
+      {:ok, effective, opts} ->
+        case state.mode do
+          "queue" ->
+            state = %{state | queue: :queue.in({text, msg_id, attachment}, state.queue)}
+            if state.config.ack_enabled, do: reply(state, "Queued."), else: state
+
+          "follow_up" ->
+            case PiClient.follow_up(state.pi, effective, opts) do
+              :ok -> state
+              {:error, reason} -> reply(state, "pi error: #{inspect(reason)}")
+            end
+
+          _steer ->
+            case PiClient.steer(state.pi, effective, opts) do
+              :ok -> state
+              {:error, reason} -> reply(state, "pi error: #{inspect(reason)}")
+            end
         end
     end
   end
 
   # Run lifecycle -------------------------------------------------------------
 
-  defp start_run(state, text, _msg_id) do
+  defp start_run(state, text, msg_id, attachment) do
+    case build_prompt(text, attachment) do
+      {:error, reason} ->
+        reply(state, "attachment download failed: #{format_error(reason)}")
+
+      {:ok, effective_text, prompt_opts} ->
+        do_start_run(state, effective_text, msg_id, prompt_opts)
+    end
+  end
+
+  defp do_start_run(state, text, _msg_id, prompt_opts) do
     state =
       if state.pi == nil do
         restart_pi_or_retry(state)
@@ -688,7 +743,7 @@ defmodule PiDcBridge.Chat do
       Telemetry.execute([:pi_dc_bridge, :run, :start], %{}, %{chat_id: state.chat_id})
       state = %{state | status: :running, run: run}
 
-      case PiClient.prompt(state.pi, text) do
+      case PiClient.prompt(state.pi, text, prompt_opts) do
         :ok ->
           state
 
@@ -843,9 +898,13 @@ defmodule PiDcBridge.Chat do
 
   defp start_next_from_queue(state) do
     case :queue.out(state.queue) do
+      {{:value, {text, msg_id, attachment}}, rest} ->
+        %{state | queue: rest}
+        |> start_run(text, msg_id, attachment)
+
       {{:value, {text, msg_id}}, rest} ->
         %{state | queue: rest}
-        |> start_run(text, msg_id)
+        |> start_run(text, msg_id, nil)
 
       {:empty, _} ->
         state

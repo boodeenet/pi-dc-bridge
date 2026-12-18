@@ -179,6 +179,23 @@ defmodule PiDcBridge.TestHelpers do
       "role" => "user"
     }
 
+    message = put_opt(message, "file", Keyword.get(opts, :file))
+    message = put_opt(message, "filename", Keyword.get(opts, :filename))
+    message = put_opt(message, "fileMime", Keyword.get(opts, :mime))
+    message = put_opt(message, "fileSize", Keyword.get(opts, :file_size))
+
+    message =
+      cond do
+        Keyword.has_key?(opts, :file_content_base64) ->
+          Map.put(message, "fileContentBase64", Keyword.get(opts, :file_content_base64))
+
+        Keyword.has_key?(opts, :file_content) ->
+          Map.put(message, "fileContent", Keyword.get(opts, :file_content))
+
+        true ->
+          message
+      end
+
     %{
       "contextId" => 1,
       "event" => %{"kind" => "IncomingMsg", "chatId" => chat_id, "msgId" => msg_id},
@@ -186,6 +203,9 @@ defmodule PiDcBridge.TestHelpers do
       "contacts" => [sender]
     }
   end
+
+  defp put_opt(map, _key, nil), do: map
+  defp put_opt(map, key, value), do: Map.put(map, key, value)
 
   def free_port do
     {:ok, lsock} =

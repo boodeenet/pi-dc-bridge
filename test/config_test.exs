@@ -389,6 +389,95 @@ defmodule PiDcBridge.ConfigTest do
     assert cfg.chats == %{}
   end
 
+  test "max_attachment_bytes defaults and precedence", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+    assert {:ok, cfg} = Config.load([], base)
+    assert cfg.max_attachment_bytes == 10 * 1024 * 1024
+
+    config_path = Path.join(tmp, "maxatt.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "max_attachment_bytes" => 111,
+               "maxAttachmentBytes" => 222
+             })
+
+    env =
+      base
+      |> Map.drop([
+        "DC_ADDR",
+        "DC_PASSWORD",
+        "DC_ALLOWLIST",
+        "DEFAULT_CWD",
+        "MAX_ATTACHMENT_BYTES"
+      ])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.max_attachment_bytes == 111
+
+    # legacy alias alone
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "maxAttachmentBytes" => 333
+             })
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.max_attachment_bytes == 333
+
+    env_override = Map.put(env, "MAX_ATTACHMENT_BYTES", "444")
+    assert {:ok, cfg} = Config.load([], env_override)
+    assert cfg.max_attachment_bytes == 444
+
+    assert {:ok, cfg} = Config.load(["--max-attachment-bytes", "555"], env_override)
+    assert cfg.max_attachment_bytes == 555
+  end
+
+  test "invalid max_attachment_bytes rejected", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+
+    for bad <- ["0", "-1", "nope", "1.5"] do
+      assert {:error, msg} = Config.load([], Map.put(base, "MAX_ATTACHMENT_BYTES", bad))
+      assert msg =~ "invalid max attachment bytes", "for #{bad}: #{msg}"
+    end
+
+    # JSON number 0 also rejected
+    config_path = Path.join(tmp, "badatt.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "max_attachment_bytes" => 0
+             })
+
+    env =
+      base
+      |> Map.drop([
+        "DC_ADDR",
+        "DC_PASSWORD",
+        "DC_ALLOWLIST",
+        "DEFAULT_CWD",
+        "MAX_ATTACHMENT_BYTES"
+      ])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:error, msg} = Config.load([], env)
+    assert msg =~ "invalid max attachment bytes: must be greater than 0"
+  end
+
   test "backup satisfies credentials without password", %{tmp: tmp} do
     backup = Path.join(tmp, "backup.tar")
     File.write!(backup, "backup")

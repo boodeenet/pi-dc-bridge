@@ -114,6 +114,30 @@ defmodule PiDcBridge.PiClientTest do
     assert Enum.any?(entries, &(&1["type"] == "abort"))
   end
 
+  test "prompt/steer/follow_up serialize images", %{tmp: tmp, log: log} do
+    pid = start_pi(tmp)
+    image = %{"type" => "image", "data" => Base.encode64("imgdata"), "mimeType" => "image/png"}
+    assert :ok = PiClient.prompt(pid, "look", images: [image])
+    assert :ok = PiClient.steer(pid, "steerlook", images: [image])
+    assert :ok = PiClient.follow_up(pid, "follolook", images: [image])
+    _ = collect_until_settled()
+
+    TestHelpers.wait_for_log(log, fn entries ->
+      types = Enum.map(entries, & &1["type"])
+      "prompt" in types and "steer" in types and "follow_up" in types
+    end)
+
+    entries = TestHelpers.log_entries(log)
+
+    for type <- ["prompt", "steer", "follow_up"] do
+      entry = Enum.find(entries, &(&1["type"] == type and &1["images"]))
+      assert entry != nil, "missing images for #{type}"
+      assert entry["image_count"] == 1
+      assert hd(entry["images"])["mimeType"] == "image/png"
+      assert {:ok, "imgdata"} = Base.decode64(hd(entry["images"])["data"])
+    end
+  end
+
   test "surfaces stopReason and errorMessage", %{tmp: tmp} do
     pid = start_pi(tmp)
     assert :ok = PiClient.prompt(pid, "error")

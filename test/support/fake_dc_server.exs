@@ -296,10 +296,57 @@ defmodule FakeDcServer do
     state
   end
 
-  defp handle_method("send_msg", [_account_id, _chat_id, data], id, state) do
+  defp handle_method("download_full_message", [_account_id, msg_id], id, state) do
+    if Map.has_key?(state.messages, msg_id) do
+      reply(id, :result, nil)
+    else
+      reply(id, :error, %{"code" => -1, "message" => "Message Msg##{msg_id} does not exist"})
+    end
+
+    state
+  end
+
+  defp handle_method("save_msg_file", [_account_id, msg_id, path], id, state) do
+    case Map.get(state.messages, msg_id) do
+      nil ->
+        reply(id, :error, %{"code" => -1, "message" => "Message Msg##{msg_id} does not exist"})
+        state
+
+      message ->
+        cond do
+          File.exists?(path) ->
+            reply(id, :error, %{
+              "code" => -1,
+              "message" => "file already exists: #{path}"
+            })
+
+            state
+
+          true ->
+            content = file_content(message)
+            File.mkdir_p!(Path.dirname(path))
+            File.write!(path, content)
+            reply(id, :result, nil)
+            state
+        end
+    end
+  end
+
+  defp handle_method("send_msg", [_account_id, chat_id, data], id, state) do
     msg_id = state.next_msg
     text = (is_map(data) && data["text"]) || ""
-    message = %{"id" => msg_id, "text" => text, "chatId" => 0, "fromId" => 1}
+    message = %{"id" => msg_id, "text" => text, "chatId" => chat_id, "fromId" => 1}
+
+    message =
+      if is_map(data) do
+        message
+        |> put_if_present(data, "file")
+        |> put_if_present(data, "filename")
+        |> put_if_present(data, "fileMime")
+      else
+        message
+      end
+
     state = %{state | next_msg: msg_id + 1, messages: Map.put(state.messages, msg_id, message)}
     reply(id, :result, msg_id)
     state
@@ -325,6 +372,29 @@ defmodule FakeDcServer do
   defp handle_method(method, _params, id, state) do
     reply(id, :error, %{"code" => -32601, "message" => "Method not found: #{method}"})
     state
+  end
+
+  defp file_content(message) do
+    cond do
+      is_binary(message["fileContentBase64"]) ->
+        case Base.decode64(message["fileContentBase64"]) do
+          {:ok, binary} -> binary
+          _ -> ""
+        end
+
+      is_binary(message["fileContent"]) ->
+        message["fileContent"]
+
+      true ->
+        ""
+    end
+  end
+
+  defp put_if_present(map, source, key) do
+    case source[key] do
+      nil -> map
+      value -> Map.put(map, key, value)
+    end
   end
 
   defp ingest_incoming(state) do
