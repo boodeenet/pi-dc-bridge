@@ -122,6 +122,54 @@ defmodule PiDcBridge.DCClientTest do
     assert import["params"] == [1, backup, nil]
   end
 
+  test "download_full_message, save_msg_file and send_message with file", %{tmp: tmp, log: log} do
+    cfg = TestHelpers.make_config(tmp)
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+    on_exit(fn -> if Process.alive?(dc), do: GenServer.stop(dc) end)
+
+    assert {:ok, msg_id} =
+             DCClient.send_message(dc, 1, 10, "with file",
+               file: "/tmp/out.txt",
+               filename: "out.txt"
+             )
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(TestHelpers.log_entries(log), fn e ->
+        e["method"] == "send_msg" and
+          e["params"] == [
+            1,
+            10,
+            %{"text" => "with file", "file" => "/tmp/out.txt", "filename" => "out.txt"}
+          ]
+      end)
+    end)
+
+    assert {:ok, nil} = DCClient.download_full_message(dc, 1, msg_id)
+
+    dest = Path.join(tmp, "saved.bin")
+    assert {:ok, nil} = DCClient.save_msg_file(dc, 1, msg_id, dest)
+    assert File.exists?(dest)
+
+    # real save_msg_file fails if destination exists; fake mirrors it
+    assert {:error, {:rpc_error, _code, msg}} = DCClient.save_msg_file(dc, 1, msg_id, dest)
+    assert msg =~ "already exists"
+
+    assert {:error, _} = DCClient.download_full_message(dc, 1, 999_999)
+
+    TestHelpers.wait_until!(fn ->
+      entries = TestHelpers.log_entries(log)
+
+      Enum.any?(
+        entries,
+        &(&1["method"] == "download_full_message" and &1["params"] == [1, msg_id])
+      ) and
+        Enum.any?(
+          entries,
+          &(&1["method"] == "save_msg_file" and &1["params"] == [1, msg_id, dest])
+        )
+    end)
+  end
+
   test "returns RPC errors to caller", %{tmp: tmp} do
     TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_message"})
     cfg = TestHelpers.make_config(tmp)

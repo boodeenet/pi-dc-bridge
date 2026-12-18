@@ -232,10 +232,21 @@ defmodule PiDcBridge.SendControl do
   defp dispatch("POST", "/send", headers, body, dc, config) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
-         {:ok, text} <- validate_text(payload),
+         {:ok, text, file_info} <- validate_send(payload, config),
          {:ok, chat_id} <- resolve_target(payload, dc, config),
-         {:ok, msg_id} <- send_message(dc, chat_id, text, config) do
-      {200, %{"ok" => true, "chat_id" => chat_id, "message_id" => msg_id}}
+         {:ok, msg_id} <- send_message(dc, chat_id, text, file_info, config) do
+      response = %{"ok" => true, "chat_id" => chat_id, "message_id" => msg_id}
+
+      response =
+        if file_info do
+          response
+          |> Map.put("filename", file_info.filename)
+          |> Map.put("bytes", file_info.bytes)
+        else
+          response
+        end
+
+      {200, response}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
     end
@@ -278,13 +289,66 @@ defmodule PiDcBridge.SendControl do
     _ -> {:error, 400, "invalid JSON"}
   end
 
-  defp validate_text(payload) do
-    case payload["text"] do
-      text when is_binary(text) ->
-        if String.trim(text) != "", do: {:ok, text}, else: {:error, 400, "missing text"}
+  defp validate_send(payload, config) do
+    text = payload["text"]
+    file = payload["file"]
+
+    cond do
+      not is_nil(text) and not is_binary(text) ->
+        {:error, 400, "invalid text"}
+
+      is_nil(file) ->
+        if is_binary(text) and String.trim(text) != "" do
+          {:ok, text, nil}
+        else
+          {:error, 400, "missing text"}
+        end
+
+      true ->
+        validate_file(file, text || "", config)
+    end
+  end
+
+  defp validate_file(file, text, config) when is_binary(file) do
+    max = Map.get(config, :max_attachment_bytes) || 10 * 1024 * 1024
+
+    cond do
+      Path.type(file) != :absolute ->
+        {:error, 400, "file must be an absolute path"}
+
+      true ->
+        case File.stat(file) do
+          {:ok, %File.Stat{type: :regular, size: size}} ->
+            cond do
+              size > max ->
+                {:error, 413, "file exceeds max_attachment_bytes"}
+
+              not readable?(file) ->
+                {:error, 400, "file is not readable: #{file}"}
+
+              true ->
+                {:ok, text, %{path: file, filename: Path.basename(file), bytes: size}}
+            end
+
+          {:ok, _other} ->
+            {:error, 400, "file is not a regular file: #{file}"}
+
+          {:error, _} ->
+            {:error, 400, "file not found: #{file}"}
+        end
+    end
+  end
+
+  defp validate_file(_file, _text, _config), do: {:error, 400, "invalid file"}
+
+  defp readable?(path) do
+    case File.open(path, [:read]) do
+      {:ok, device} ->
+        File.close(device)
+        true
 
       _ ->
-        {:error, 400, "missing text"}
+        false
     end
   end
 
@@ -382,18 +446,34 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp send_message(dc, chat_id, text, _config) do
+  defp send_message(dc, chat_id, text, file_info, _config) do
     with {:ok, account_id} <- current_account(dc) do
-      case DCClient.send_message(dc, account_id, chat_id, text) do
+      opts =
+        if file_info, do: [file: file_info.path, filename: file_info.filename], else: []
+
+      bytes = if file_info, do: file_info.bytes, else: 0
+
+      case DCClient.send_message(dc, account_id, chat_id, text, opts) do
         {:ok, msg_id} ->
-          Logger.info(
-            "outbound send control chat_id=#{chat_id} message_id=#{msg_id} chars=#{String.length(text)}"
-          )
+          if file_info do
+            Logger.info(
+              "outbound send control chat_id=#{chat_id} message_id=#{msg_id} chars=#{String.length(text)} filename=#{file_info.filename} bytes=#{bytes}"
+            )
+          else
+            Logger.info(
+              "outbound send control chat_id=#{chat_id} message_id=#{msg_id} chars=#{String.length(text)}"
+            )
+          end
+
+          metadata = %{chat_id: chat_id, message_id: msg_id, source: :send_control}
+
+          metadata =
+            if file_info, do: Map.put(metadata, :filename, file_info.filename), else: metadata
 
           Telemetry.execute(
             [:pi_dc_bridge, :send, :outbound],
-            %{chars: String.length(text)},
-            %{chat_id: chat_id, message_id: msg_id, source: :send_control}
+            %{chars: String.length(text), bytes: bytes},
+            metadata
           )
 
           {:ok, msg_id}

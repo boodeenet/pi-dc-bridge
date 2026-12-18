@@ -83,6 +83,7 @@ arguments after `--mode rpc`.
 | `--progress-debounce-ms` | `PROGRESS_DEBOUNCE_MS` | `progress_debounce_ms` | `2000` | Delay before the first progress message |
 | `--progress-min-interval-ms` | `PROGRESS_MIN_INTERVAL_MS` | `progress_min_interval_ms` | `1000` | Minimum gap between progress edits |
 | `--max-reply-chars` | `MAX_REPLY_CHARS` | `max_reply_chars` | `4000` | Replies longer than this are truncated |
+| `--max-attachment-bytes` | `MAX_ATTACHMENT_BYTES` | `max_attachment_bytes` | `10485760` | Positive integer max size for inbound attachments and outbound `/send` files (legacy alias `maxAttachmentBytes`) |
 | `--steer-mode` | `STEER_MODE` | `steer_mode` | `steer` | `steer`, `follow_up`, or `queue` |
 | `--send-control-port` | `SEND_CONTROL_PORT` | `send_control_port` | `4567` | `0` disables the local control endpoint |
 | `--send-control-bind` | `SEND_CONTROL_BIND` | `send_control_bind` | `127.0.0.1` | Bind address for the control endpoint |
@@ -109,6 +110,7 @@ Example `config.json` (keep it mode `0600`; it may contain the password):
   "progress_debounce_ms": 2000,
   "progress_min_interval_ms": 1000,
   "max_reply_chars": 4000,
+  "max_attachment_bytes": 10485760,
   "send_control_port": 4567,
   "send_control_bind": "127.0.0.1",
   "send_control_token": "change-me",
@@ -151,6 +153,18 @@ restart.
 - Messages from addresses (or numeric chat ids) not in the allowlist are
   ignored. Allowed messages are marked seen. Replies are truncated to
   `max_reply_chars`.
+- Attachments: messages with a `file` are accepted even with an empty caption
+  (commands with attachments are rejected with `commands do not accept attachments`).
+  Allowlisted attachments are downloaded via `download_full_message`/`save_msg_file`
+  and stored under `<data_dir>/attachments/chat_<chat_id>/<msg_id>_<sanitized-filename>`
+  (traversal in the original filename is stripped; only `[A-Za-z0-9._-]` remains).
+  Files larger than `max_attachment_bytes` are rejected in chat
+  (`attachment too large: ...`) and download failures reply
+  `attachment download failed: ...` without crashing the chat. The prompt text
+  gets `Attachment saved at: <path>` appended; image attachments
+  (`image/*`) are also passed to pi as `images` (base64 `data` + `mimeType`)
+  on `prompt`, `steer`, and `follow_up`, including queued messages. Non-images
+  are referenced by path only.
 - Progress: one message per run is created on the debounce timer from text
   deltas and tool call names, then updated with `send_edit_request` at the
   capped edit rate and finalized at `message_end` / `agent_settled`. Runs
@@ -233,12 +247,29 @@ curl -sS -H 'content-type: application/json' \
   http://127.0.0.1:4567/send
 ```
 
+With an optional file (absolute, readable, regular file within
+`max_attachment_bytes`; `text` optional when a file is given):
+
+```sh
+curl -sS -H 'content-type: application/json' \
+  -d '{"chat_id":42,"file":"/path/to/report.pdf","text":"see attached"}' \
+  http://127.0.0.1:4567/send
+```
+
+Relative, missing, non-regular or unreadable files are rejected with 400;
+oversize files with 413 (`file exceeds max_attachment_bytes`). The filename
+sent is the file's basename.
+
 `scripts/control_send.sh <port> <chat_id> <text>` wraps the same call. Targets
 must be in the allowlist: numeric chat ids only when that id is allowlisted or
 the chat is a single chat whose contact address is allowlisted; addresses only
 when listed in the allowlist and known as a contact. Groups are rejected unless
 their numeric chat id is explicitly allowlisted. Sends are logged with the
-chat id, message id and character count, never with the token or message body.
+chat id, message id and character count (plus `filename`/`bytes` for file sends),
+never with the token, message body, or file contents. Outbound telemetry
+`[:pi_dc_bridge, :send, :outbound]` measurements are `%{chars, bytes}` (bytes is
+0 for text-only sends) with metadata `%{chat_id, message_id, source}` plus
+`filename` for file sends.
 
 ## Tests
 

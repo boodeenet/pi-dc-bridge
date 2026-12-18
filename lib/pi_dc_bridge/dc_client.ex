@@ -42,8 +42,30 @@ defmodule PiDcBridge.DCClient do
     GenServer.call(client, :account_id)
   end
 
-  def send_message(client \\ __MODULE__, account_id, chat_id, text) do
-    call(client, "send_msg", [account_id, chat_id, %{"text" => text}])
+  def send_message(client \\ __MODULE__, account_id, chat_id, text, opts \\ []) do
+    data = %{"text" => text}
+
+    data =
+      case Keyword.get(opts, :file) do
+        nil -> data
+        file -> Map.put(data, "file", file)
+      end
+
+    data =
+      case Keyword.get(opts, :filename) do
+        nil -> data
+        filename -> Map.put(data, "filename", filename)
+      end
+
+    call(client, "send_msg", [account_id, chat_id, data])
+  end
+
+  def download_full_message(client \\ __MODULE__, account_id, msg_id) do
+    call(client, "download_full_message", [account_id, msg_id])
+  end
+
+  def save_msg_file(client \\ __MODULE__, account_id, msg_id, path) do
+    call(client, "save_msg_file", [account_id, msg_id, path])
   end
 
   def send_edit_request(client \\ __MODULE__, account_id, msg_id, text) do

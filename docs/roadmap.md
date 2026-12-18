@@ -98,9 +98,24 @@ deployment.
 - PiClient: synchronous request/response API for `new_session`, `get_state`,
   `set_model`, `get_available_models`; async command/event behavior unchanged.
 
-## Deferred (after M8)
+## M9 — Attachments and images
 
-- Attachments and images in both directions.
+- Config: `max_attachment_bytes` (`--max-attachment-bytes` /
+  `MAX_ATTACHMENT_BYTES` / JSON `max_attachment_bytes`, legacy alias
+  `maxAttachmentBytes`), default 10485760, positive integer.
+- Inbound: messages with a file and empty caption are no longer dropped;
+  allowlisted attachments are downloaded (`download_full_message` +
+  `save_msg_file`) to `<data_dir>/attachments/chat_<id>/<msg_id>_<sanitized>`
+  with size limits and clear in-chat errors; commands with attachments are
+  rejected. The saved path is appended to the pi prompt, and `image/*`
+  attachments are passed as pi `images` (base64) on prompt/steer/follow_up
+  and through the queue.
+- Outbound: `/send` accepts an optional absolute readable regular `file`
+  (within `max_attachment_bytes`) with optional `text`; logging/telemetry
+  gain `bytes` (and `filename` metadata).
+
+## Deferred (after M9)
+
 - Optional LiveDashboard or Prometheus endpoint for telemetry.
 - Type annotations once Elixir 1.20+ lands in the jail packages (deferred for
   Elixir 1.20+).

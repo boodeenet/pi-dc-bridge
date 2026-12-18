@@ -327,7 +327,13 @@ defmodule FakePi do
   defp log_command(%{log: nil}, _command), do: :ok
 
   defp log_command(%{log: path}, command) do
-    entry = Map.put(command, "cwd", File.cwd!())
+    images = command["images"] || []
+
+    entry =
+      command
+      |> Map.put("cwd", File.cwd!())
+      |> Map.put("image_count", if(is_list(images), do: length(images), else: 0))
+
     File.write!(path, encode(entry) <> "\n", [:append])
     :ok
   end

@@ -24,6 +24,7 @@ defmodule PiDcBridge.Config do
             progress_debounce_ms: 2000,
             progress_min_interval_ms: 1000,
             max_reply_chars: 4000,
+            max_attachment_bytes: 10 * 1024 * 1024,
             steer_mode: "steer",
             send_control_port: 4567,
             send_control_bind: "127.0.0.1",
@@ -81,6 +82,13 @@ defmodule PiDcBridge.Config do
             1000
           ),
         max_reply_chars: get.("max_reply_chars", "max-reply-chars", "MAX_REPLY_CHARS", 4000),
+        max_attachment_bytes:
+          get.(
+            "max_attachment_bytes",
+            "max-attachment-bytes",
+            "MAX_ATTACHMENT_BYTES",
+            10 * 1024 * 1024
+          ),
         steer_mode: get.("steer_mode", "steer-mode", "STEER_MODE", "steer"),
         send_control_port:
           get.("send_control_port", "send-control-port", "SEND_CONTROL_PORT", 4567),
@@ -351,6 +359,7 @@ defmodule PiDcBridge.Config do
     |> put_alias("default_cwd", Map.get(file, "projectCwd") || Map.get(file, "project_cwd"))
     |> put_alias("pi_bin", Map.get(file, "piBin"))
     |> put_alias("max_reply_chars", Map.get(file, "maxReplyChars"))
+    |> put_alias("max_attachment_bytes", Map.get(file, "maxAttachmentBytes"))
     |> put_alias("ack_enabled", Map.get(file, "ack"))
     |> put_legacy_pi_args()
   end
@@ -429,6 +438,7 @@ defmodule PiDcBridge.Config do
          {:ok, debounce} <- parse_int(cfg.progress_debounce_ms, "progress debounce"),
          {:ok, interval} <- parse_int(cfg.progress_min_interval_ms, "progress min interval"),
          {:ok, max_reply} <- parse_int(cfg.max_reply_chars, "max reply chars"),
+         {:ok, max_attachment} <- parse_int(cfg.max_attachment_bytes, "max attachment bytes"),
          {:ok, port} <- parse_int(cfg.send_control_port, "send control port"),
          {:ok, ack} <- parse_bool(cfg.ack_enabled),
          {:ok, commands} <- parse_commands(cfg.commands),
@@ -443,6 +453,9 @@ defmodule PiDcBridge.Config do
         max_reply <= 0 ->
           {:error, "invalid max reply chars: must be greater than 0"}
 
+        max_attachment <= 0 ->
+          {:error, "invalid max attachment bytes: must be greater than 0"}
+
         port < 0 or port > 65535 ->
           {:error, "invalid send control port: #{port} is outside 0..65535"}
 
@@ -455,6 +468,7 @@ defmodule PiDcBridge.Config do
                progress_debounce_ms: debounce,
                progress_min_interval_ms: interval,
                max_reply_chars: max_reply,
+               max_attachment_bytes: max_attachment,
                send_control_port: port,
                ack_enabled: ack,
                commands: commands,

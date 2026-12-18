@@ -179,6 +179,115 @@ defmodule PiDcBridge.SendControlTest do
     assert status == 404
   end
 
+  test "file send with and without text succeeds", ctx do
+    s = start_control(ctx)
+    path = Path.join(ctx.tmp, "report.txt")
+    File.write!(path, "data123")
+
+    {status, response} = post_send(s.port, %{"chat_id" => 10, "file" => path})
+    assert status == 200, inspect(response)
+    assert response["ok"] == true
+    assert response["filename"] == "report.txt"
+    assert response["bytes"] == 7
+    assert is_integer(response["message_id"])
+
+    {status, response2} =
+      post_send(s.port, %{"chat_id" => 10, "text" => "see file", "file" => path})
+
+    assert status == 200
+    assert response2["filename"] == "report.txt"
+
+    TestHelpers.wait_until!(fn -> length(send_msgs(ctx.dc_log)) >= 2 end)
+
+    assert send_msgs(ctx.dc_log) == [
+             [1, 10, %{"text" => "", "file" => path, "filename" => "report.txt"}],
+             [1, 10, %{"text" => "see file", "file" => path, "filename" => "report.txt"}]
+           ]
+  end
+
+  test "file send rejects relative, missing, directory, unreadable, oversize and non-allowlisted",
+       ctx do
+    s = start_control(ctx, %{"MAX_ATTACHMENT_BYTES" => "5"})
+
+    {status, resp} = post_send(s.port, %{"chat_id" => 10, "file" => "relative.txt"})
+    assert status == 400
+    assert resp["error"] =~ "absolute"
+
+    {status, _} =
+      post_send(s.port, %{"chat_id" => 10, "file" => Path.join(ctx.tmp, "missing.txt")})
+
+    assert status == 400
+
+    {status, _} = post_send(s.port, %{"chat_id" => 10, "file" => ctx.tmp})
+    assert status == 400
+
+    big = Path.join(ctx.tmp, "big.txt")
+    File.write!(big, "123456")
+    {status, resp} = post_send(s.port, %{"chat_id" => 10, "file" => big})
+    assert status == 413
+    assert resp["error"] =~ "max_attachment_bytes"
+
+    unreadable = Path.join(ctx.tmp, "secret.txt")
+    File.write!(unreadable, "x")
+    File.chmod!(unreadable, 0o000)
+
+    {status, _} = post_send(s.port, %{"chat_id" => 10, "file" => unreadable})
+    File.chmod!(unreadable, 0o644)
+    assert status == 400
+
+    small = Path.join(ctx.tmp, "ok.txt")
+    File.write!(small, "hi")
+    {status, _} = post_send(s.port, %{"chat_id" => 20, "file" => small})
+    assert status == 403
+
+    assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "file send telemetry and log contain metadata without token or contents", ctx do
+    require Logger
+    s = start_control(ctx, %{"SEND_CONTROL_TOKEN" => "topsecret2"})
+    test_pid = self()
+    id = "send-file-test-#{System.unique_integer([:positive])}"
+
+    :ok =
+      Telemetry.attach(id, fn event, measurements, metadata ->
+        send(test_pid, {:telemetry, event, measurements, metadata})
+      end)
+
+    on_exit(fn -> Telemetry.detach(id) end)
+
+    path = Path.join(ctx.tmp, "photo.png")
+    File.write!(path, "PNGCONTENT")
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :info], fn ->
+        {200, _} =
+          post_send(s.port, %{"chat_id" => 10, "text" => "hi", "file" => path}, [
+            {"x-bridge-token", "topsecret2"}
+          ])
+      end)
+
+    assert_receive {:telemetry, [:pi_dc_bridge, :send, :outbound], %{chars: 2, bytes: 10},
+                    metadata},
+                   2_000
+
+    assert metadata.chat_id == 10
+    assert metadata.source == :send_control
+    assert metadata.filename == "photo.png"
+    assert is_integer(metadata.message_id)
+    refute inspect(metadata) =~ "topsecret2"
+    refute inspect(metadata) =~ "PNGCONTENT"
+    refute inspect(metadata) =~ path
+
+    if log != "" do
+      assert log =~ "filename=photo.png"
+      assert log =~ "bytes=10"
+      assert log =~ "message_id="
+      refute log =~ "topsecret2"
+      refute log =~ "PNGCONTENT"
+    end
+  end
+
   test "emits outbound telemetry without secrets", ctx do
     s = start_control(ctx, %{"SEND_CONTROL_TOKEN" => "topsecret"})
     test_pid = self()
@@ -196,7 +305,10 @@ defmodule PiDcBridge.SendControlTest do
         {"x-bridge-token", "topsecret"}
       ])
 
-    assert_receive {:telemetry, [:pi_dc_bridge, :send, :outbound], %{chars: 5}, metadata}, 2_000
+    assert_receive {:telemetry, [:pi_dc_bridge, :send, :outbound], %{chars: 5, bytes: 0},
+                    metadata},
+                   2_000
+
     assert metadata.chat_id == 10
     assert metadata.source == :send_control
     refute inspect(metadata) =~ "topsecret"
