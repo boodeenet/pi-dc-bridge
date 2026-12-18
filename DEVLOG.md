@@ -1,0 +1,6 @@
+# Devlog
+
+## 2026-12-18
+
+- M1-M7: config and secrets, Delta Chat and pi RPC clients, per-chat bridge
+  loop, steering and progress edits, release/rc.d service, local send control.
