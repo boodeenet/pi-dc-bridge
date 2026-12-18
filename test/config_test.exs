@@ -478,6 +478,119 @@ defmodule PiDcBridge.ConfigTest do
     assert msg =~ "invalid max attachment bytes: must be greater than 0"
   end
 
+  test "metrics_port and metrics_bind defaults", %{tmp: tmp} do
+    assert {:ok, cfg} = Config.load([], TestHelpers.base_env(tmp))
+    assert cfg.metrics_port == 0
+    assert cfg.metrics_bind == "127.0.0.1"
+  end
+
+  test "metrics config from flags, env and JSON with flag > env > JSON precedence", %{tmp: tmp} do
+    config_path = Path.join(tmp, "metrics.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "metrics_port" => 9101,
+               "metrics_bind" => "127.0.0.1"
+             })
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD", "METRICS_PORT"])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    # JSON only
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.metrics_port == 9101
+    assert cfg.metrics_bind == "127.0.0.1"
+
+    # env beats JSON
+    env2 =
+      env
+      |> Map.put("METRICS_PORT", "9102")
+      |> Map.put("METRICS_BIND", "0.0.0.0")
+
+    assert {:ok, cfg} = Config.load([], env2)
+    assert cfg.metrics_port == 9102
+    assert cfg.metrics_bind == "0.0.0.0"
+
+    # flag beats env
+    assert {:ok, cfg} =
+             Config.load(["--metrics-port", "9103", "--metrics-bind", "127.0.0.1"], env2)
+
+    assert cfg.metrics_port == 9103
+    assert cfg.metrics_bind == "127.0.0.1"
+  end
+
+  test "invalid metrics port and bind are rejected", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+
+    for bad <- ["nope", "-1", "65536", "1.5"] do
+      assert {:error, msg} = Config.load([], Map.put(base, "METRICS_PORT", bad)),
+             "expected error for #{inspect(bad)}"
+
+      assert msg =~ "invalid metrics port", "for #{bad}: #{msg}"
+    end
+
+    assert {:error, msg} =
+             Config.load([], Map.put(base, "METRICS_PORT", "-5"))
+
+    assert msg =~ "invalid metrics port"
+
+    assert {:error, msg} =
+             Config.load([], Map.put(base, "METRICS_BIND", "not-an-ip"))
+
+    assert msg =~ "invalid metrics bind"
+
+    assert {:ok, cfg} = Config.load([], Map.put(base, "METRICS_BIND", "0.0.0.0"))
+    assert cfg.metrics_bind == "0.0.0.0"
+    assert cfg.metrics_port == 0
+  end
+
+  test "legacy Node config shape still loads with metrics defaults intact", %{tmp: tmp} do
+    backup = Path.join(tmp, "legacy-metrics.backup")
+    File.write!(backup, "backup")
+    work = TestHelpers.work_dir(tmp)
+    config_path = Path.join(tmp, "legacy-metrics.json")
+
+    legacy = %{
+      "dc" => %{"addr" => "legacy@example.org", "backup" => backup},
+      "allow" => ["alice@example.org"],
+      "projectCwd" => work,
+      "piBin" => TestHelpers.fake_pi_path(),
+      "piArgs" => ["--model", "test/model"],
+      "ack" => false,
+      "maxReplyChars" => 1234,
+      "runTimeoutMs" => 0
+    }
+
+    assert :ok = Config.write_file(config_path, legacy)
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop([
+        "DC_ADDR",
+        "DC_PASSWORD",
+        "DC_BACKUP",
+        "DC_ALLOWLIST",
+        "DEFAULT_CWD",
+        "PI_BIN",
+        "MAX_REPLY_CHARS",
+        "ACK_ENABLED",
+        "METRICS_PORT"
+      ])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.addr == "legacy@example.org"
+    assert cfg.metrics_port == 0
+    assert cfg.metrics_bind == "127.0.0.1"
+  end
+
   test "backup satisfies credentials without password", %{tmp: tmp} do
     backup = Path.join(tmp, "backup.tar")
     File.write!(backup, "backup")

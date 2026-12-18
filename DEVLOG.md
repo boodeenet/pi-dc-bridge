@@ -10,3 +10,4 @@
 - Fix long pi runs: ignore intermediate toolUse message_end and non-text deltas.
 - M8: /new, /model, /status, /help, per-chat chats/commands config via pi RPC.
 - M9: attachments/images inbound (download, sanitize, size limit, pi images) and outbound /send file support.
+- M10: Prometheus metrics — config `metrics_port`/`metrics_bind`, supervised `PiDcBridge.Metrics` endpoint fed by telemetry, tests/docs.

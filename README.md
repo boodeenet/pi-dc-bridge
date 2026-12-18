@@ -88,6 +88,8 @@ arguments after `--mode rpc`.
 | `--send-control-port` | `SEND_CONTROL_PORT` | `send_control_port` | `4567` | `0` disables the local control endpoint |
 | `--send-control-bind` | `SEND_CONTROL_BIND` | `send_control_bind` | `127.0.0.1` | Bind address for the control endpoint |
 | `--send-control-token` | `SEND_CONTROL_TOKEN` | `send_control_token` | | Optional bearer/`x-bridge-token` secret |
+| `--metrics-port` | `METRICS_PORT` | `metrics_port` | `0` | Prometheus metrics port; `0` disables the metrics endpoint |
+| `--metrics-bind` | `METRICS_BIND` | `metrics_bind` | `127.0.0.1` | Bind address for the metrics endpoint (loopback by default) |
 | `--log-level` | `LOG_LEVEL` | `log_level` | `info` | Logger level |
 | `--ack` / `--no-ack` | `ACK_ENABLED` | `ack_enabled` | `true` | Replies `Queued.` for queued messages |
 | `--config` | `PI_DC_CONFIG` | | | JSON config file path |
@@ -114,6 +116,8 @@ Example `config.json` (keep it mode `0600`; it may contain the password):
   "send_control_port": 4567,
   "send_control_bind": "127.0.0.1",
   "send_control_token": "change-me",
+  "metrics_port": 9100,
+  "metrics_bind": "127.0.0.1",
   "log_level": "info",
   "commands": ["/cd", "/pwd", "/abort", "/stop", "/mode", "/new", "/model", "/status", "/help"],
   "chats": {
@@ -260,6 +264,31 @@ Relative, missing, non-regular or unreadable files are rejected with 400;
 oversize files with 413 (`file exceeds max_attachment_bytes`). The filename
 sent is the file's basename.
 
+## Metrics
+
+When `metrics_port` is non-zero the bridge serves Prometheus metrics on the
+bind address (`127.0.0.1` by default, so loopback only unless you change
+`metrics_bind`). The endpoint is fed by the local telemetry events and
+exports these counters:
+
+- `pi_dc_bridge_run_started_total`
+- `pi_dc_bridge_run_completed_total`
+- `pi_dc_bridge_run_duration_ms_sum`
+- `pi_dc_bridge_run_duration_ms_count`
+- `pi_dc_bridge_run_failed_total`
+- `pi_dc_bridge_outbound_sends_total`
+- `pi_dc_bridge_outbound_chars_total`
+- `pi_dc_bridge_outbound_bytes_total`
+- `pi_dc_bridge_dc_errors_total`
+
+```sh
+curl -sS http://127.0.0.1:9100/metrics
+```
+
+`GET /metrics` returns HTTP 200 with content type
+`text/plain; version=0.0.4; charset=utf-8`; any other method or path returns
+404. `metrics_port: 0` (the default) disables the endpoint entirely.
+
 `scripts/control_send.sh <port> <chat_id> <text>` wraps the same call. Targets
 must be in the allowlist: numeric chat ids only when that id is allowlisted or
 the chat is a single chat whose contact address is allowlisted; addresses only
@@ -280,4 +309,4 @@ mix test
 The suite uses fake Delta Chat JSON-RPC and fake pi JSONL servers in
 `test/support/` and covers config validation, DC setup/polling/serialization,
 pi events and commands, per-chat isolation/queueing/steering/crash restart,
-progress edits, telemetry, and the send control endpoint.
+progress edits, telemetry, metrics, and the send control endpoint.

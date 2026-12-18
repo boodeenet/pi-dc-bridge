@@ -114,8 +114,34 @@ deployment.
   (within `max_attachment_bytes`) with optional `text`; logging/telemetry
   gain `bytes` (and `filename` metadata).
 
-## Deferred (after M9)
+## M10 — Prometheus metrics
 
-- Optional LiveDashboard or Prometheus endpoint for telemetry.
+- Config: `metrics_port` (`--metrics-port` / `METRICS_PORT` / JSON
+  `metrics_port`, default 0 = disabled, range 0..65535) and `metrics_bind`
+  (`--metrics-bind` / `METRICS_BIND` / JSON `metrics_bind`, default
+  `127.0.0.1`, must be a valid IP address).
+- Supervised `PiDcBridge.Metrics` GenServer (only when `metrics_port > 0`,
+  started after `Telemetry`) owning a loopback HTTP listener, ETS counters,
+  and a telemetry handler attached with a unique id.
+- `GET /metrics` returns Prometheus text format (HTTP 200,
+  `text/plain; version=0.0.4; charset=utf-8`) with HELP/TYPE lines and values
+  in stable order, single trailing newline; other methods/paths return 404;
+  malformed requests and client disconnects must not kill the listener.
+- Exported counters: `pi_dc_bridge_run_started_total`,
+  `pi_dc_bridge_run_completed_total`, `pi_dc_bridge_run_duration_ms_sum`,
+  `pi_dc_bridge_run_duration_ms_count`, `pi_dc_bridge_run_failed_total`,
+  `pi_dc_bridge_outbound_sends_total`, `pi_dc_bridge_outbound_chars_total`,
+  `pi_dc_bridge_outbound_bytes_total`, `pi_dc_bridge_dc_errors_total`;
+  fed by `[:pi_dc_bridge, :run, :start/:stop/:failure]`,
+  `[:pi_dc_bridge, :send, :outbound]`, and `[:pi_dc_bridge, :dc, :error]`
+  telemetry (missing/non-integer/negative measurements default to 0).
+- Telemetry handler updates ETS directly (never `GenServer.call`), tolerates
+  a dead server/table; `terminate/2` closes the listener, detaches the
+  handler, and deletes the ETS table.
+- Legacy config shape still loads with metrics defaults; existing
+  `send_control_*` behaviour unchanged.
+
+## Deferred
+
 - Type annotations once Elixir 1.20+ lands in the jail packages (deferred for
   Elixir 1.20+).

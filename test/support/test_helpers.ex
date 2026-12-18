@@ -38,6 +38,7 @@ defmodule PiDcBridge.TestHelpers do
         "PI_BIN" => @fake_pi,
         "DEFAULT_CWD" => work_dir(tmp),
         "SEND_CONTROL_PORT" => "0",
+        "METRICS_PORT" => "0",
         "PROGRESS_DEBOUNCE_MS" => "120",
         "PROGRESS_MIN_INTERVAL_MS" => "40",
         "MAX_REPLY_CHARS" => "4000",
@@ -216,7 +217,7 @@ defmodule PiDcBridge.TestHelpers do
     port
   end
 
-  def http_request(port, method, path, body \\ "", headers \\ []) do
+  def http_request_full(port, method, path, body \\ "", headers \\ []) do
     {:ok, sock} =
       :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, packet: :raw, active: false], 2_000)
 
@@ -238,9 +239,26 @@ defmodule PiDcBridge.TestHelpers do
     :gen_tcp.close(sock)
 
     [header_part, body_part] = String.split(response, "\r\n\r\n", parts: 2)
-    [status_line | _] = String.split(header_part, "\r\n")
+    [status_line | header_lines] = String.split(header_part || "", "\r\n")
     [_version, status | _] = String.split(status_line, " ")
-    {String.to_integer(status), body_part}
+
+    headers_map =
+      Enum.reduce(header_lines, %{}, fn line, acc ->
+        case String.split(line, ":", parts: 2) do
+          [key, value] ->
+            Map.put(acc, key |> String.trim() |> String.downcase(), String.trim(value))
+
+          _ ->
+            acc
+        end
+      end)
+
+    {String.to_integer(status), headers_map, body_part || ""}
+  end
+
+  def http_request(port, method, path, body \\ "", headers \\ []) do
+    {status, _headers, body} = http_request_full(port, method, path, body, headers)
+    {status, body}
   end
 
   defp read_all(sock, acc) do
