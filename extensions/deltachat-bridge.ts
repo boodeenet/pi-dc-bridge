@@ -159,9 +159,28 @@ function redact(message: string, token?: string): string {
   return message.split(token).join("***");
 }
 
+function errorMessage(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+
+  const cause = (error as { cause?: unknown }).cause;
+  let suffix = "";
+
+  if (cause && typeof cause === "object" && "code" in cause) {
+    const code = (cause as { code?: unknown }).code;
+    if (typeof code === "string" && code !== "") suffix = ` (${code})`;
+  } else if (cause instanceof Error && cause.message) {
+    suffix = ` (${cause.message})`;
+  }
+
+  return `${error.message}${suffix}`;
+}
+
+function failureDetail(error: unknown, token?: string): string {
+  return redact(errorMessage(error), token);
+}
+
 function logFailure(prefix: string, error: unknown, token?: string): void {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`[deltachat-bridge] ${prefix}: ${redact(message, token)}\n`);
+  process.stderr.write(`[deltachat-bridge] ${prefix}: ${failureDetail(error, token)}\n`);
 }
 
 function shouldNotify(
@@ -220,6 +239,8 @@ export default function (pi: ExtensionAPI) {
   let latestAssistantText = "";
   let runStartedAt: number | null = null;
   let runExternal = false;
+  let lastPollError: string | null = null;
+  let lastInjectError: string | null = null;
 
   const authHeaders = (cfg: BridgeConfig): Record<string, string> => {
     const headers: Record<string, string> = {};
@@ -276,6 +297,8 @@ export default function (pi: ExtensionAPI) {
 
       if (!response) return;
 
+      lastPollError = null;
+
       const messages = Array.isArray(response.messages) ? response.messages.slice() : [];
       messages.sort((a: any, b: any) => (a?.seq ?? 0) - (b?.seq ?? 0));
 
@@ -290,17 +313,26 @@ export default function (pi: ExtensionAPI) {
             await Promise.resolve(pi.sendUserMessage(text, { deliverAs: "steer" }));
           } catch (error) {
             // Keep `after` unchanged so the same message is retried next poll.
-            logFailure("inject failed", error, cfg.token);
+            const detail = failureDetail(error, cfg.token);
+            if (detail !== lastInjectError) {
+              lastInjectError = detail;
+              logFailure("inject failed", error, cfg.token);
+            }
             return;
           }
 
+          lastInjectError = null;
           runExternal = true;
         }
 
         after = seq;
       }
     } catch (error) {
-      logFailure("inbox poll failed", error, cfg.token);
+      const detail = failureDetail(error, cfg.token);
+      if (detail !== lastPollError) {
+        lastPollError = detail;
+        logFailure("inbox poll failed", error, cfg.token);
+      }
     } finally {
       polling = false;
     }

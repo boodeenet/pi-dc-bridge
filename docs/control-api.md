@@ -211,7 +211,9 @@ and `PI_DC_BRIDGE_CONFIG` are accepted as aliases.
   - `none`: never post for terminal runs.
 - When the bridge is unavailable or returns an error, the extension does not
   crash the pi session; it writes a redacted message to stderr and retries on
-  the next poll interval.
+  the next poll interval. Repeated identical poll failures are logged once per
+  outage and suppressed until polling recovers, so a long outage does not spam
+  the terminal.
 
 ### Isolated smoke test
 
@@ -222,8 +224,8 @@ node scripts/extension_smoke.mjs
 The script runs a fake control API and a fake pi API and checks inbox
 injection order, steer options, idempotent cursor advance, retry after a
 failed injection, one-send-per-settle, notify levels (`high`, `low`, `none`),
-Delta Chat replies at every level, epoch reset, outage recovery, and that the
-token never appears in stderr. `mix test` also runs it when `node` is on
+Delta Chat replies at every level, epoch reset, outage recovery with one log
+line per outage, and that the token never appears in stderr. `mix test` also runs it when `node` is on
 `PATH`.
 
 ### Manual live check (tmux)

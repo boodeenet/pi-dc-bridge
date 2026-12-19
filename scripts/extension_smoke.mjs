@@ -266,12 +266,12 @@ async function main() {
     );
     assert.ok(state.inboxRequests.filter((n) => n === 0).length >= 2);
 
-    // Bridge outage is logged without secrets and polling recovers.
+    // Bridge outage is logged once per outage, without secrets, and polling recovers.
+    const pollFailureLines = () => stderrLines.filter((line) => line.includes("inbox poll failed"));
     state.failInbox = true;
-    await waitFor(
-      () => stderrLines.some((line) => line.includes("inbox poll failed")),
-      "stderr outage failure"
-    );
+    await waitFor(() => pollFailureLines().length >= 1, "stderr outage failure");
+    await sleep(120);
+    assert.equal(pollFailureLines().length, 1, "repeated poll failures must be logged once");
 
     state.failInbox = false;
     state.messages.push({
@@ -284,6 +284,12 @@ async function main() {
       () => a.injections.some((i) => i.text === "bridge back"),
       "recovery after outage"
     );
+
+    // A later outage logs again after recovery reset the dedupe.
+    state.failInbox = true;
+    await waitFor(() => pollFailureLines().length === 2, "second outage failure log");
+    state.failInbox = false;
+    await sleep(40);
 
     await a.emit("session_shutdown", {});
 
