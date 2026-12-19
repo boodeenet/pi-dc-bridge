@@ -333,8 +333,10 @@ received a Delta Chat message are always answered at every level.
   `long_run_ms` (default 60000).
 - `none`: never notify for terminal runs.
 
-When the bridge is unavailable the extension keeps the pi session alive, logs
-only to stderr without secrets, and retries on the next poll interval.
+When the bridge is unavailable the extension keeps the pi session alive,
+retries on the next poll interval, and logs the failure to stderr without
+secrets. Repeated identical poll failures are suppressed until polling
+recovers, so a long outage does not spam the terminal.
 
 Isolated smoke test (fake control API and fake pi, no real Delta Chat/model):
 

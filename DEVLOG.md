@@ -13,3 +13,4 @@
 - M10: Prometheus metrics — config `metrics_port`/`metrics_bind`, supervised `PiDcBridge.Metrics` endpoint fed by telemetry, tests/docs.
 - M11: external tmux/TUI pi session integration — `external_chat_ids`, bounded `PiDcBridge.Inbox` and `GET /inbox` (epoch/cursor/auth/retention), pi package `extensions/deltachat-bridge.ts`, isolated smoke test, README and `docs/control-api.md`.
 - M11 follow-up: extension notify levels `high`/`low`/`none` for terminal runs with long-run threshold; Delta Chat replies always sent.
+- Extension: suppress repeated identical poll failure logs until recovery; include fetch cause code.
