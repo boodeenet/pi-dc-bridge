@@ -591,6 +591,115 @@ defmodule PiDcBridge.ConfigTest do
     assert cfg.metrics_bind == "127.0.0.1"
   end
 
+  test "parses external_chat_ids from env, flag and config file", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+
+    assert {:ok, cfg} = Config.load([], base)
+    assert cfg.external_chat_ids == []
+    refute Config.external_chat_id?(cfg, 42)
+
+    assert {:ok, cfg} =
+             Config.load([], Map.put(base, "EXTERNAL_CHAT_IDS", " 42, 43\n42 "))
+
+    assert cfg.external_chat_ids == [42, 43]
+    assert Config.external_chat_id?(cfg, 42)
+    assert Config.external_chat_id?(cfg, "43")
+    refute Config.external_chat_id?(cfg, 44)
+
+    assert {:ok, cfg} =
+             Config.load(["--external-chat-ids", "7,8"], Map.put(base, "EXTERNAL_CHAT_IDS", "42"))
+
+    assert cfg.external_chat_ids == [7, 8]
+
+    config_path = Path.join(tmp, "external.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "external_chat_ids" => ["9", 10]
+             })
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD"])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.external_chat_ids == [9, 10]
+  end
+
+  test "rejects non-integer external_chat_ids", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+    config_path = Path.join(tmp, "bad-external.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert {:error, msg} =
+             Config.load([], Map.put(base, "EXTERNAL_CHAT_IDS", "42,abc"))
+
+    assert msg =~ "invalid external chat id"
+    assert msg =~ "abc"
+
+    assert {:error, msg} =
+             Config.load([], Map.put(base, "EXTERNAL_CHAT_IDS", "42,4.5"))
+
+    assert msg =~ "invalid external chat id"
+
+    for bad <- [["42", "nope"], ["nope"], [1.5], %{"a" => 1}] do
+      assert :ok =
+               Config.write_file(config_path, %{
+                 "addr" => "bridge@example.org",
+                 "password" => "x",
+                 "allowlist" => "alice@example.org",
+                 "default_cwd" => work,
+                 "external_chat_ids" => bad
+               })
+
+      env =
+        TestHelpers.base_env(tmp)
+        |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD"])
+        |> Map.put("PI_DC_CONFIG", config_path)
+
+      assert {:error, msg} = Config.load([], env), "expected error for #{inspect(bad)}"
+      assert msg =~ "invalid external chat"
+    end
+  end
+
+  test "legacy Node config shape still loads with empty external_chat_ids", %{tmp: tmp} do
+    backup = Path.join(tmp, "legacy-external.backup")
+    File.write!(backup, "backup")
+    work = TestHelpers.work_dir(tmp)
+    config_path = Path.join(tmp, "legacy-external.json")
+
+    legacy = %{
+      "dc" => %{"addr" => "legacy@example.org", "backup" => backup},
+      "allow" => ["alice@example.org"],
+      "projectCwd" => work,
+      "piBin" => TestHelpers.fake_pi_path(),
+      "runTimeoutMs" => 0
+    }
+
+    assert :ok = Config.write_file(config_path, legacy)
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop([
+        "DC_ADDR",
+        "DC_PASSWORD",
+        "DC_BACKUP",
+        "DC_ALLOWLIST",
+        "DEFAULT_CWD",
+        "PI_BIN"
+      ])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.external_chat_ids == []
+  end
+
   test "backup satisfies credentials without password", %{tmp: tmp} do
     backup = Path.join(tmp, "backup.tar")
     File.write!(backup, "backup")
