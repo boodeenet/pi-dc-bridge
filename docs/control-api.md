@@ -60,28 +60,41 @@ curl -sS -H 'content-type: application/json' \
   `%{chars, bytes}` and metadata `%{chat_id, message_id, source}` plus
   `filename` for file sends. `bytes` is `0` for text-only sends.
 
-### `GET /inbox?chat_id=<id>&after=<seq>`
+### `GET /inbox?chat_id=<id>&after=<seq>` or `GET /inbox?address=<addr>&after=<seq>`
 
-Returns messages queued for an external chat id. External chat ids are
-configured with `external_chat_ids` (`--external-chat-ids` /
-`EXTERNAL_CHAT_IDS` / JSON `external_chat_ids`), a comma/newline separated
-string or list of numeric chat ids.
+Returns messages queued for an external chat. External chats can be mapped by
+numeric chat id (`external_chat_ids`, `--external-chat-ids` /
+`EXTERNAL_CHAT_IDS` / JSON `external_chat_ids`: a comma/newline separated
+string or list of numeric ids) or by sender email address
+(`external_chat_addresses`, `--external-chat-addresses` /
+`EXTERNAL_CHAT_ADDRESSES` / JSON `external_chat_addresses`: a comma/newline
+separated string or list, trimmed/lowercased and deduplicated; invalid
+entries are rejected at startup with `invalid external chat address: ...`).
 
-For an allowlisted incoming message whose chat id is in `external_chat_ids`,
-the router marks the message seen and pushes it into a bounded in-memory
-inbox instead of starting a `Chat` process, pi port, or session. Normal chat
-ids keep the existing per-chat `Chat` behavior. The sender allowlist and
-command gating are unchanged.
+For an allowlisted incoming message whose chat id is in `external_chat_ids`
+or whose sender address is in `external_chat_addresses`, the router marks
+the message seen and pushes it into a bounded in-memory inbox keyed by the
+actual chat id instead of starting a `Chat` process, pi port, or session.
+Normal chats keep the existing per-chat `Chat` behavior. The sender
+allowlist is always checked first; an address match never bypasses it, and
+command gating is unchanged.
 
-Request parameters:
+Request parameters — exactly one target is required:
 
-- `chat_id` (required): positive integer chat id.
+- `chat_id`: positive integer chat id, or
+- `address`: sender email address (trimmed/lowercased before lookup).
 - `after` (required): non-negative integer sequence cursor. Use `0` for the
   first poll.
+
+Supplying both `chat_id` and `address`, neither, an empty/malformed address,
+or an invalid `after` returns `400`.
 
 ```sh
 curl -sS -H 'authorization: Bearer change-me' \
   'http://127.0.0.1:4567/inbox?chat_id=43&after=0'
+
+curl -sS -H 'authorization: Bearer change-me' \
+  'http://127.0.0.1:4567/inbox?address=alice%40example.org&after=0'
 ```
 
 Response (`200`) shape:
@@ -115,15 +128,21 @@ Behavior:
   dropped first.
 - `epoch` is a bridge-instance id. A bridge restart resets sequences and
   changes `epoch`; clients must reset `after` to `0` when `epoch` changes.
-- Missing or invalid `chat_id`/`after` returns `400` with `ok: false` and a
-  specific error (`missing chat_id`, `invalid chat_id`, `missing after`,
-  `invalid after`).
+- The `address` form uses existing-only lookup (`lookup_contact_id_by_addr`,
+  then `get_chat_id_by_contact_id`): it never calls
+  `create_chat_by_contact_id` (only `POST /send` by address may create a
+  chat). If no contact/chat exists for the address yet, it returns `200`
+  with `{"chat_id": null, "epoch": <epoch>, "messages": []}` so clients can
+  keep polling before the first message arrives.
+- Missing/invalid parameters return `400` with `ok: false` and a specific
+  error (`missing chat_id or address`, `invalid chat_id`, `invalid address`,
+  `missing after`, `invalid after`, or an ambiguous-target error when both
+  `chat_id` and `address` are given).
 - Wrong/missing token returns `401` when `send_control_token` is configured.
 - An unavailable inbox process returns `500` (`inbox unavailable`) without
   killing the listener.
 - `/health` and `/send` behavior is unchanged.
-- Out of scope for external chats: progress edits/streaming, attachments, and
-  address-based external mapping (mapping is by chat id only).
+- Out of scope for external chats: progress edits/streaming and attachments.
 
 ## External pi extension (tmux/TUI)
 
@@ -164,7 +183,8 @@ Environment variables:
 | --- | --- | --- |
 | `DELTACHAT_BRIDGE_URL` | no | Bridge base URL, default `http://127.0.0.1:4567` |
 | `DELTACHAT_BRIDGE_TOKEN` | no | Matches `send_control_token` on the bridge |
-| `DELTACHAT_BRIDGE_CHAT_ID` | yes | Mapped Delta Chat chat id (also in `external_chat_ids`) |
+| `DELTACHAT_BRIDGE_CHAT_ADDRESS` | one of address/chat id | Mapped sender address (also in bridge `external_chat_addresses`); preferred over the chat id within a source |
+| `DELTACHAT_BRIDGE_CHAT_ID` | one of address/chat id | Mapped Delta Chat chat id (also in `external_chat_ids`); fallback when no address is configured |
 | `DELTACHAT_BRIDGE_POLL_MS` | no | Poll interval, default `2000` |
 | `DELTACHAT_BRIDGE_NOTIFY` | no | Terminal notification level: `high`, `low` (default), `none` |
 | `DELTACHAT_BRIDGE_LONG_RUN_MS` | no | Long terminal run threshold for `low`, default `60000` |
@@ -176,21 +196,28 @@ Local JSON file (mode `0600`, untracked, never commit it):
 {
   "url": "http://127.0.0.1:4567",
   "token": "change-me",
-  "chat_id": 43,
+  "address": "alice@example.org",
   "poll_ms": 2000,
   "notify": "low",
   "long_run_ms": 60000
 }
 ```
 
-`PI_DC_BRIDGE_URL`, `PI_DC_BRIDGE_TOKEN`, `PI_DC_BRIDGE_CHAT_ID`,
-`PI_DC_BRIDGE_POLL_MS`, `PI_DC_BRIDGE_NOTIFY`, `PI_DC_BRIDGE_LONG_RUN_MS`,
-and `PI_DC_BRIDGE_CONFIG` are accepted as aliases.
+The file may use `address`, `chat_address`, or `chatAddress` for the mapped
+address, or `chat_id` for the fallback chat-id form. Precedence: environment
+over file (as a source), and within a source an address wins over a chat id.
+Configured addresses are trimmed/lowercased before polling and sending.
+
+`PI_DC_BRIDGE_URL`, `PI_DC_BRIDGE_TOKEN`, `PI_DC_BRIDGE_CHAT_ADDRESS`,
+`PI_DC_BRIDGE_CHAT_ID`, `PI_DC_BRIDGE_POLL_MS`, `PI_DC_BRIDGE_NOTIFY`,
+`PI_DC_BRIDGE_LONG_RUN_MS`, and `PI_DC_BRIDGE_CONFIG` are accepted as aliases.
 
 ### Behavior
 
 - On `session_start` the extension starts polling `GET /inbox` for the mapped
-  chat id and stops on `session_shutdown`.
+  target (`?address=...` when address-configured, otherwise `?chat_id=...`)
+  and stops on `session_shutdown`. A `200` response with `"chat_id": null`
+  (address not seen yet) is accepted and simply yields no messages.
 - The poll cursor `after` advances only after a successful injection. If
   `sendUserMessage` throws, the same message is retried on the next poll.
 - Polling is idempotent: already-injected sequences are not injected again.
@@ -200,8 +227,9 @@ and `PI_DC_BRIDGE_CONFIG` are accepted as aliases.
   `pi.sendUserMessage(text, { deliverAs: "steer" })` (idle starts a turn,
   busy steers). It does not open a new session or spawn a bridge `Chat`.
 - The extension tracks the latest assistant text from `message_end` and, on
-  `agent_settled`, posts that text to `/send` for the mapped chat id. Empty
-  text is skipped and one settle produces at most one send.
+  `agent_settled`, posts that text to `/send` for the mapped target (`address`
+  or `chat_id`). Empty text is skipped and one settle produces at most one
+  send.
 - `notify` controls terminal-originated notifications only. A run that
   received an injected Delta Chat message is always answered, at every level:
   - `high`: post on every settle.
@@ -230,10 +258,12 @@ line per outage, and that the token never appears in stderr. `mix test` also run
 
 ### Manual live check (tmux)
 
-1. Configure the bridge with the mapped chat id in `external_chat_ids`, a
-   non-zero `send_control_port`, and a `send_control_token`. Start the bridge.
+1. Configure the bridge with the mapped chat id in `external_chat_ids` (or
+   the sender address in `external_chat_addresses`), a non-zero
+   `send_control_port`, and a `send_control_token`. Start the bridge.
 2. Configure the extension on the pi side with the same URL/token and
-   `DELTACHAT_BRIDGE_CHAT_ID` (or `~/.pi/agent/deltachat-bridge.json`).
+   `DELTACHAT_BRIDGE_CHAT_ADDRESS` (or `DELTACHAT_BRIDGE_CHAT_ID`), or
+   `~/.pi/agent/deltachat-bridge.json`.
 3. Start an interactive pi session in tmux:
 
    ```sh

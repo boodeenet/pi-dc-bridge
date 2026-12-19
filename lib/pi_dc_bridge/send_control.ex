@@ -230,12 +230,12 @@ defmodule PiDcBridge.SendControl do
     {200, %{"ok" => true}}
   end
 
-  defp dispatch("GET", "/inbox", headers, _body, _dc, config, inbox) do
-    handle_inbox_query("", headers, config, inbox)
+  defp dispatch("GET", "/inbox", headers, _body, dc, config, inbox) do
+    handle_inbox_query("", headers, dc, config, inbox)
   end
 
-  defp dispatch("GET", "/inbox?" <> query, headers, _body, _dc, config, inbox) do
-    handle_inbox_query(query, headers, config, inbox)
+  defp dispatch("GET", "/inbox?" <> query, headers, _body, dc, config, inbox) do
+    handle_inbox_query(query, headers, dc, config, inbox)
   end
 
   defp dispatch("POST", "/send", headers, body, dc, config, _inbox) do
@@ -265,15 +265,63 @@ defmodule PiDcBridge.SendControl do
     {404, %{"ok" => false, "error" => "not found"}}
   end
 
-  defp handle_inbox_query(query, headers, config, inbox) do
+  defp handle_inbox_query(query, headers, dc, config, inbox) do
     with :ok <- authorize(headers, config),
          {:ok, params} <- parse_query(query),
-         {:ok, chat_id} <- parse_chat_id_param(params),
+         {:ok, target} <- parse_inbox_target(params),
          {:ok, after_seq} <- parse_after_param(params),
-         {:ok, response} <- fetch_inbox(inbox, chat_id, after_seq) do
+         {:ok, response} <- fetch_inbox(inbox, dc, target, after_seq) do
       {200, response}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
+    end
+  end
+
+  # Exactly one of chat_id or address must be supplied.
+  defp parse_inbox_target(params) do
+    has_chat_id = Map.has_key?(params, "chat_id")
+    has_address = Map.has_key?(params, "address")
+
+    cond do
+      has_chat_id and has_address ->
+        {:error, 400, "ambiguous inbox target: specify exactly one of chat_id or address"}
+
+      has_chat_id ->
+        case parse_chat_id_param(params) do
+          {:ok, chat_id} -> {:ok, {:chat_id, chat_id}}
+          {:error, status, message} -> {:error, status, message}
+        end
+
+      has_address ->
+        case parse_address_param(Map.get(params, "address")) do
+          {:ok, address} -> {:ok, {:address, address}}
+          {:error, status, message} -> {:error, status, message}
+        end
+
+      true ->
+        {:error, 400, "missing chat_id or address"}
+    end
+  end
+
+  defp parse_address_param(value) when is_binary(value) do
+    address = value |> String.trim() |> String.downcase()
+
+    if valid_inbox_address?(address) do
+      {:ok, address}
+    else
+      {:error, 400, "invalid address"}
+    end
+  end
+
+  defp parse_address_param(_value), do: {:error, 400, "invalid address"}
+
+  defp valid_inbox_address?(address) do
+    case String.split(address, "@") do
+      [local, domain] ->
+        local != "" and domain != "" and not String.contains?(address, [" ", "\t"])
+
+      _ ->
+        false
     end
   end
 
@@ -311,11 +359,55 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp fetch_inbox(inbox, chat_id, after_seq) do
+  defp fetch_inbox(inbox, _dc, {:chat_id, chat_id}, after_seq) do
     try do
       {:ok, Inbox.fetch(inbox, chat_id, after_seq)}
     catch
       _kind, _reason -> {:error, 500, "inbox unavailable"}
+    end
+  end
+
+  defp fetch_inbox(inbox, dc, {:address, address}, after_seq) do
+    # Existing-only resolution: polling by address must never create a chat
+    # (only /send may). Before any contact/chat exists for the address we
+    # return a null chat_id with an empty page so clients can keep polling.
+    case resolve_existing_chat_id(dc, address) do
+      nil ->
+        try do
+          {:ok, %{chat_id: nil, epoch: Inbox.epoch(inbox), messages: []}}
+        catch
+          _kind, _reason -> {:error, 500, "inbox unavailable"}
+        end
+
+      chat_id ->
+        fetch_inbox(inbox, dc, {:chat_id, chat_id}, after_seq)
+    end
+  end
+
+  defp resolve_existing_chat_id(nil, _address), do: nil
+
+  defp resolve_existing_chat_id(dc, address) do
+    with {:ok, account_id} when is_integer(account_id) <-
+           safe_dc(fn -> DCClient.account_id(dc) end),
+         {:ok, contact_id} when is_integer(contact_id) and contact_id > 0 <-
+           safe_dc(fn -> DCClient.lookup_contact_id_by_addr(dc, account_id, address) end),
+         {:ok, chat_id} when is_integer(chat_id) and chat_id > 0 <-
+           safe_dc(fn -> DCClient.get_chat_id_by_contact_id(dc, account_id, contact_id) end) do
+      chat_id
+    else
+      _ -> nil
+    end
+  end
+
+  defp safe_dc(fun) do
+    try do
+      case fun.() do
+        {:ok, result} -> {:ok, result}
+        {:error, _reason} = error -> error
+        result -> {:ok, result}
+      end
+    catch
+      _kind, _reason -> {:error, :unavailable}
     end
   end
 

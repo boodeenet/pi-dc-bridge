@@ -65,8 +65,10 @@ logs.
 
 The old Node bridge config shape (`dc: {addr, password|backup}`, `allow`,
 `projectCwd`, `piBin`, `piArgs`, `ack`, `maxReplyChars`) is accepted as
-aliases. Flat snake_case keys above take precedence; legacy `piArgs` are extra
-arguments after `--mode rpc`.
+aliases. Legacy `dc.send_control_port` / `dc.send_control_bind` /
+`dc.send_control_token` are likewise lifted to the flat keys. Flat snake_case
+keys above take precedence; legacy `piArgs` are extra arguments after
+`--mode rpc`.
 
 | Flag | Env | Config key | Default | Notes |
 | --- | --- | --- | --- | --- |
@@ -96,6 +98,7 @@ arguments after `--mode rpc`.
 | | | `commands` | all built-ins | Global command allowlist: `/cd`, `/pwd`, `/abort`, `/stop`, `/mode`, `/new`, `/model`, `/status`, `/help` |
 | | | `chats` | `{}` | Per-chat routing map keyed by numeric chat id or sender address; values may set `cwd`, `mode`, `commands` |
 | `--external-chat-ids` | `EXTERNAL_CHAT_IDS` | `external_chat_ids` | empty | Comma separated string or list of numeric chat ids routed to the external pi session inbox instead of spawning a `Chat`/pi process |
+| `--external-chat-addresses` | `EXTERNAL_CHAT_ADDRESSES` | `external_chat_addresses` | empty | Comma/newline separated string or list of sender addresses (trimmed/lowercased) whose allowlisted messages are routed to the external pi session inbox regardless of chat id |
 
 Example `config.json` (keep it mode `0600`; it may contain the password):
 
@@ -122,6 +125,7 @@ Example `config.json` (keep it mode `0600`; it may contain the password):
   "log_level": "info",
   "commands": ["/cd", "/pwd", "/abort", "/stop", "/mode", "/new", "/model", "/status", "/help"],
   "external_chat_ids": [43],
+  "external_chat_addresses": ["alice@example.org"],
   "chats": {
     "42": {"cwd": "/path/to/group-work", "mode": "queue", "commands": ["/pwd", "/mode", "/abort", "/stop", "/help"]},
     "alice@example.org": {"cwd": "/path/to/alice-work", "mode": "follow_up"}
@@ -139,8 +143,12 @@ directory), `mode` (`steer`, `follow_up`, or `queue`), and `commands` (a
 subset of the global `commands`). Per-chat precedence is numeric chat-id
 entry, then address entry, then `default_cwd`/`steer_mode`/global `commands`
 (per field). `external_chat_ids` accepts a comma/newline string or a list and
-rejects non-integer entries. Editing `chats`/`commands`/`external_chat_ids`
-requires a restart. Unknown top-level
+rejects non-integer entries. `external_chat_addresses` accepts a
+comma/newline string (or JSON list string) or a list, trims/lowercases and
+deduplicates entries, and rejects invalid entries with
+`invalid external chat address: ...`. Editing
+`chats`/`commands`/`external_chat_ids`/`external_chat_addresses` requires a
+restart. Unknown top-level
 keys are ignored, so the legacy Node config shape (including `runTimeoutMs`)
 still loads unchanged. On first run the bridge creates an account, calls
 `add_or_update_transport`, optionally imports a backup, and calls `start_io`.
@@ -174,10 +182,12 @@ restart.
   on `prompt`, `steer`, and `follow_up`, including queued messages. Non-images
   are referenced by path only.
 - External chats: allowlisted messages for a chat id in `external_chat_ids`
-  are marked seen and pushed into a bounded in-memory inbox instead of
-  starting a `Chat`, pi port or session. The allowlist and command gating are
-  unchanged for normal chats. See [docs/control-api.md](docs/control-api.md)
-  for `GET /inbox` and the pi extension that consumes it.
+  or from a sender address in `external_chat_addresses` are marked seen and
+  pushed into a bounded in-memory inbox keyed by the actual chat id instead
+  of starting a `Chat`, pi port or session. The allowlist (checked first) and
+  command gating are unchanged for normal chats. See
+  [docs/control-api.md](docs/control-api.md) for `GET /inbox` (by `chat_id` or
+  by `address`) and the pi extension that consumes it.
 - Progress: one message per run is created on the debounce timer from text
   deltas and tool call names, then updated with `send_edit_request` at the
   capped edit rate and finalized at `message_end` / `agent_settled`. Runs
@@ -261,10 +271,13 @@ curl -sS -H 'content-type: application/json' \
 ```
 
 While `send_control_port` is non-zero the same server also exposes
-`GET /inbox?chat_id=<id>&after=<seq>` for external pi sessions. It uses
-`send_control_token` when configured and returns the chat's epoch plus fields
-`seq`, `msg_id`, `text`, `sender` for each message. See
-[docs/control-api.md](docs/control-api.md).
+`GET /inbox?chat_id=<id>&after=<seq>` or, for address-keyed external chats,
+`GET /inbox?address=<addr>&after=<seq>` (exactly one target) for external pi
+sessions. It uses `send_control_token` when configured and returns the chat's
+epoch plus fields `seq`, `msg_id`, `text`, `sender` for each message. The
+address form resolves to the sender's existing chat only — it never creates
+a chat — and returns `200` with `"chat_id": null` and no messages until that
+chat exists. See [docs/control-api.md](docs/control-api.md).
 
 With an optional file (absolute, readable, regular file within
 `max_attachment_bytes`; `text` optional when a file is given):
@@ -300,7 +313,8 @@ Configure the extension with env vars or an untracked local JSON file
 ```sh
 export DELTACHAT_BRIDGE_URL=http://127.0.0.1:4567
 export DELTACHAT_BRIDGE_TOKEN=change-me        # optional
-export DELTACHAT_BRIDGE_CHAT_ID=43             # mapped Delta Chat chat id
+export DELTACHAT_BRIDGE_CHAT_ADDRESS=alice@example.org  # mapped sender address (preferred)
+# or: export DELTACHAT_BRIDGE_CHAT_ID=43        # mapped Delta Chat chat id (fallback)
 export DELTACHAT_BRIDGE_NOTIFY=low             # high, low (default), none
 export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
 ```
@@ -309,12 +323,20 @@ export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
 {
   "url": "http://127.0.0.1:4567",
   "token": "change-me",
-  "chat_id": 43,
+  "address": "alice@example.org",
   "poll_ms": 2000,
   "notify": "low",
   "long_run_ms": 60000
 }
 ```
+
+The file may also use `chat_address` or `chatAddress` for the address, or
+`chat_id` instead of an address. Environment variables take precedence over
+the file, and within either source an address wins over a chat id; the
+`PI_DC_BRIDGE_CHAT_ADDRESS` / `PI_DC_BRIDGE_CHAT_ID` aliases work too. When
+address-targeted, the extension polls `/inbox?address=...` and replies with
+`POST /send {"address": ..., "text": ...}`; otherwise it uses the `chat_id`
+forms.
 
 Keep the local config private and untracked; the token is never logged or
 committed. The extension polls `/inbox` on the configured interval, advances

@@ -36,6 +36,7 @@ defmodule PiDcBridge.Config do
             commands: @all_commands,
             chats: %{},
             external_chat_ids: [],
+            external_chat_addresses: [],
             config_file: nil
 
   @type t :: %__MODULE__{}
@@ -117,6 +118,13 @@ defmodule PiDcBridge.Config do
           ]),
         external_chat_ids:
           get.("external_chat_ids", "external-chat-ids", "EXTERNAL_CHAT_IDS", []),
+        external_chat_addresses:
+          get.(
+            "external_chat_addresses",
+            "external-chat-addresses",
+            "EXTERNAL_CHAT_ADDRESSES",
+            []
+          ),
         config_file: flags["config"] || env["PI_DC_CONFIG"]
       }
 
@@ -234,6 +242,20 @@ defmodule PiDcBridge.Config do
   end
 
   def external_chat_id?(_cfg, _chat_id), do: false
+
+  @spec external_chat_address?(t(), String.t() | nil) :: boolean()
+  def external_chat_address?(%__MODULE__{external_chat_addresses: addresses}, address)
+      when is_list(addresses) and is_binary(address) do
+    normalized = address |> String.trim() |> String.downcase()
+    normalized != "" and normalized in addresses
+  end
+
+  def external_chat_address?(_cfg, _address), do: false
+
+  @spec external_chat?(t(), integer() | String.t() | nil, String.t() | nil) :: boolean()
+  def external_chat?(cfg, chat_id, address) do
+    external_chat_id?(cfg, chat_id) or external_chat_address?(cfg, address)
+  end
 
   @spec chat_settings(t(), integer() | String.t() | nil, String.t() | nil) :: %{
           cwd: String.t(),
@@ -379,6 +401,9 @@ defmodule PiDcBridge.Config do
     |> put_alias("max_reply_chars", Map.get(file, "maxReplyChars"))
     |> put_alias("max_attachment_bytes", Map.get(file, "maxAttachmentBytes"))
     |> put_alias("ack_enabled", Map.get(file, "ack"))
+    |> put_alias("send_control_port", Map.get(dc, "send_control_port"))
+    |> put_alias("send_control_bind", Map.get(dc, "send_control_bind"))
+    |> put_alias("send_control_token", Map.get(dc, "send_control_token"))
     |> put_legacy_pi_args()
   end
 
@@ -463,7 +488,9 @@ defmodule PiDcBridge.Config do
          {:ok, ack} <- parse_bool(cfg.ack_enabled),
          {:ok, commands} <- parse_commands(cfg.commands),
          {:ok, chats} <- parse_chats(cfg.chats, commands),
-         {:ok, external_chat_ids} <- parse_external_chat_ids(cfg.external_chat_ids) do
+         {:ok, external_chat_ids} <- parse_external_chat_ids(cfg.external_chat_ids),
+         {:ok, external_chat_addresses} <-
+           parse_external_chat_addresses(cfg.external_chat_addresses) do
       cond do
         debounce <= 0 ->
           {:error, "invalid progress debounce: must be greater than 0"}
@@ -500,6 +527,7 @@ defmodule PiDcBridge.Config do
                commands: commands,
                chats: chats,
                external_chat_ids: external_chat_ids,
+               external_chat_addresses: external_chat_addresses,
                data_dir: Path.expand(to_string(cfg.data_dir)),
                default_cwd: Path.expand(to_string(cfg.default_cwd)),
                steer_mode: cfg.steer_mode |> to_string() |> String.downcase(),
@@ -753,6 +781,94 @@ defmodule PiDcBridge.Config do
           {:halt, {:error, "invalid external chat id: #{inspect(token)} is not an integer"}}
       end
     end)
+  end
+
+  defp parse_external_chat_addresses(nil), do: {:ok, []}
+  defp parse_external_chat_addresses([]), do: {:ok, []}
+
+  defp parse_external_chat_addresses(value) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    cond do
+      trimmed == "" ->
+        {:ok, []}
+
+      String.starts_with?(trimmed, "[") ->
+        case decode_json_list(trimmed) do
+          {:ok, list} -> parse_external_chat_addresses(list)
+          :error -> {:error, "invalid external chat address: #{inspect(value)}"}
+        end
+
+      true ->
+        trimmed
+        |> String.split([",", "\n", "\r"])
+        |> parse_external_chat_address_tokens()
+    end
+  end
+
+  defp parse_external_chat_addresses(value) when is_list(value) do
+    tokens =
+      Enum.flat_map(value, fn
+        item when is_binary(item) ->
+          String.split(item, [",", "\n", "\r"])
+
+        other ->
+          [other]
+      end)
+
+    parse_external_chat_address_tokens(tokens)
+  end
+
+  defp parse_external_chat_addresses(value) do
+    {:error, "invalid external chat address: #{inspect(value)}"}
+  end
+
+  defp decode_json_list(value) do
+    case Json.decode(value) do
+      list when is_list(list) -> {:ok, list}
+      _ -> :error
+    end
+  rescue
+    _ -> :error
+  end
+
+  defp parse_external_chat_address_tokens(tokens) do
+    Enum.reduce_while(tokens, {:ok, []}, fn token, {:ok, acc} ->
+      case normalize_external_chat_address(token) do
+        {:ok, ""} ->
+          {:cont, {:ok, acc}}
+
+        {:ok, address} ->
+          if address in acc,
+            do: {:cont, {:ok, acc}},
+            else: {:cont, {:ok, acc ++ [address]}}
+
+        :error ->
+          {:halt, {:error, "invalid external chat address: #{inspect(token)}"}}
+      end
+    end)
+  end
+
+  defp normalize_external_chat_address(token) when is_binary(token) do
+    address = token |> String.trim() |> String.downcase()
+
+    cond do
+      address == "" -> {:ok, ""}
+      valid_external_chat_address?(address) -> {:ok, address}
+      true -> :error
+    end
+  end
+
+  defp normalize_external_chat_address(_token), do: :error
+
+  defp valid_external_chat_address?(address) do
+    case String.split(address, "@") do
+      [local, domain] ->
+        local != "" and domain != "" and not String.contains?(address, [" ", "\t"])
+
+      _ ->
+        false
+    end
   end
 
   defp parse_integer(value) when is_integer(value), do: {:ok, value}
