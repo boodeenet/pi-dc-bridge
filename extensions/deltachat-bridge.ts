@@ -6,6 +6,11 @@
  * `pi.sendUserMessage(text, { deliverAs: "steer" })`, and posts the latest
  * assistant text to `/send` when the run settles.
  *
+ * The `notify` level controls terminal-originated notifications:
+ * `high` sends on every settle, `low` (default) only for long terminal runs,
+ * and `none` never for terminal runs. Runs that received a Delta Chat message
+ * are always answered at every level.
+ *
  * Configuration comes from environment variables or an untracked local JSON
  * file (`~/.pi/agent/deltachat-bridge.json` by default). The token is never
  * logged or committed.
@@ -16,15 +21,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+type NotifyLevel = "high" | "low" | "none";
+
 type BridgeConfig = {
   url: string;
   token?: string;
   chatId: number;
   pollMs: number;
+  notify: NotifyLevel;
+  longRunMs: number;
 };
 
 const DEFAULT_URL = "http://127.0.0.1:4567";
 const DEFAULT_POLL_MS = 2000;
+const DEFAULT_NOTIFY: NotifyLevel = "low";
+const DEFAULT_LONG_RUN_MS = 60000;
 const REQUEST_TIMEOUT_MS = 5000;
 const CONFIG_FILENAME = ".pi/agent/deltachat-bridge.json";
 
@@ -59,6 +70,13 @@ function parsePositiveInt(value: unknown): number | undefined {
     const n = Number(value.trim());
     if (Number.isInteger(n) && n > 0) return n;
   }
+  return undefined;
+}
+
+function parseNotifyLevel(value: unknown): NotifyLevel | undefined {
+  if (typeof value !== "string") return undefined;
+  const level = value.trim().toLowerCase();
+  if (level === "high" || level === "low" || level === "none") return level;
   return undefined;
 }
 
@@ -103,10 +121,37 @@ function loadConfig(): BridgeConfig | null {
     parsePositiveInt(filePollMs) ??
     DEFAULT_POLL_MS;
 
+  const notifyRaw =
+    firstEnv(["DELTACHAT_BRIDGE_NOTIFY", "PI_DC_BRIDGE_NOTIFY"]) ??
+    file.notify ??
+    file.notify_level ??
+    file.notifyLevel;
+
+  let notify = DEFAULT_NOTIFY;
+  if (notifyRaw !== undefined && notifyRaw !== null && notifyRaw !== "") {
+    const parsedNotify = parseNotifyLevel(notifyRaw);
+    if (parsedNotify) {
+      notify = parsedNotify;
+    } else {
+      process.stderr.write(
+        `[deltachat-bridge] invalid notify level; using ${DEFAULT_NOTIFY}\n`
+      );
+    }
+  }
+
+  const fileLongRunMs = file.long_run_ms ?? file.longRunMs;
+
+  const longRunMs =
+    parsePositiveInt(
+      firstEnv(["DELTACHAT_BRIDGE_LONG_RUN_MS", "PI_DC_BRIDGE_LONG_RUN_MS"])
+    ) ??
+    parsePositiveInt(fileLongRunMs) ??
+    DEFAULT_LONG_RUN_MS;
+
   const url = String(rawUrl).trim().replace(/\/+$/, "");
   if (!url) return null;
 
-  return { url, token: token || undefined, chatId, pollMs };
+  return { url, token: token || undefined, chatId, pollMs, notify, longRunMs };
 }
 
 function redact(message: string, token?: string): string {
@@ -117,6 +162,18 @@ function redact(message: string, token?: string): string {
 function logFailure(prefix: string, error: unknown, token?: string): void {
   const message = error instanceof Error ? error.message : String(error);
   process.stderr.write(`[deltachat-bridge] ${prefix}: ${redact(message, token)}\n`);
+}
+
+function shouldNotify(
+  cfg: BridgeConfig,
+  runExternal: boolean,
+  runStartedAt: number | null
+): boolean {
+  if (runExternal) return true;
+  if (cfg.notify === "none") return false;
+  if (cfg.notify === "high") return true;
+  if (runStartedAt === null) return false;
+  return Date.now() - runStartedAt >= cfg.longRunMs;
 }
 
 function extractAssistantText(content: unknown): string {
@@ -161,6 +218,8 @@ export default function (pi: ExtensionAPI) {
   let lastEpoch: string | null = null;
   let after = 0;
   let latestAssistantText = "";
+  let runStartedAt: number | null = null;
+  let runExternal = false;
 
   const authHeaders = (cfg: BridgeConfig): Record<string, string> => {
     const headers: Record<string, string> = {};
@@ -234,6 +293,8 @@ export default function (pi: ExtensionAPI) {
             logFailure("inject failed", error, cfg.token);
             return;
           }
+
+          runExternal = true;
         }
 
         after = seq;
@@ -287,6 +348,10 @@ export default function (pi: ExtensionAPI) {
     stopPolling();
   });
 
+  pi.on("agent_start", async () => {
+    if (runStartedAt === null) runStartedAt = Date.now();
+  });
+
   pi.on("message_end", async (event: any) => {
     const message = event?.message;
     if (!message || message.role !== "assistant") return;
@@ -295,11 +360,17 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_settled", async () => {
     const text = latestAssistantText.trim();
+    const startedAt = runStartedAt;
+    const external = runExternal;
     latestAssistantText = "";
+    runStartedAt = null;
+    runExternal = false;
+
     if (!text) return;
 
     const cfg = config ?? loadConfig();
     if (!cfg) return;
+    if (!shouldNotify(cfg, external, startedAt)) return;
 
     try {
       await postReply(cfg, text);

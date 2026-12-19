@@ -166,6 +166,8 @@ Environment variables:
 | `DELTACHAT_BRIDGE_TOKEN` | no | Matches `send_control_token` on the bridge |
 | `DELTACHAT_BRIDGE_CHAT_ID` | yes | Mapped Delta Chat chat id (also in `external_chat_ids`) |
 | `DELTACHAT_BRIDGE_POLL_MS` | no | Poll interval, default `2000` |
+| `DELTACHAT_BRIDGE_NOTIFY` | no | Terminal notification level: `high`, `low` (default), `none` |
+| `DELTACHAT_BRIDGE_LONG_RUN_MS` | no | Long terminal run threshold for `low`, default `60000` |
 | `DELTACHAT_BRIDGE_CONFIG` | no | Local JSON config path |
 
 Local JSON file (mode `0600`, untracked, never commit it):
@@ -175,12 +177,15 @@ Local JSON file (mode `0600`, untracked, never commit it):
   "url": "http://127.0.0.1:4567",
   "token": "change-me",
   "chat_id": 43,
-  "poll_ms": 2000
+  "poll_ms": 2000,
+  "notify": "low",
+  "long_run_ms": 60000
 }
 ```
 
 `PI_DC_BRIDGE_URL`, `PI_DC_BRIDGE_TOKEN`, `PI_DC_BRIDGE_CHAT_ID`,
-`PI_DC_BRIDGE_POLL_MS`, and `PI_DC_BRIDGE_CONFIG` are accepted as aliases.
+`PI_DC_BRIDGE_POLL_MS`, `PI_DC_BRIDGE_NOTIFY`, `PI_DC_BRIDGE_LONG_RUN_MS`,
+and `PI_DC_BRIDGE_CONFIG` are accepted as aliases.
 
 ### Behavior
 
@@ -197,6 +202,13 @@ Local JSON file (mode `0600`, untracked, never commit it):
 - The extension tracks the latest assistant text from `message_end` and, on
   `agent_settled`, posts that text to `/send` for the mapped chat id. Empty
   text is skipped and one settle produces at most one send.
+- `notify` controls terminal-originated notifications only. A run that
+  received an injected Delta Chat message is always answered, at every level:
+  - `high`: post on every settle.
+  - `low` (default): post for terminal runs only when the run duration from
+    `agent_start` to `agent_settled` is at least `long_run_ms` (default
+    `60000`).
+  - `none`: never post for terminal runs.
 - When the bridge is unavailable or returns an error, the extension does not
   crash the pi session; it writes a redacted message to stderr and retries on
   the next poll interval.
@@ -209,8 +221,9 @@ node scripts/extension_smoke.mjs
 
 The script runs a fake control API and a fake pi API and checks inbox
 injection order, steer options, idempotent cursor advance, retry after a
-failed injection, one-send-per-settle, epoch reset, outage recovery, and that
-the token never appears in stderr. `mix test` also runs it when `node` is on
+failed injection, one-send-per-settle, notify levels (`high`, `low`, `none`),
+Delta Chat replies at every level, epoch reset, outage recovery, and that the
+token never appears in stderr. `mix test` also runs it when `node` is on
 `PATH`.
 
 ### Manual live check (tmux)

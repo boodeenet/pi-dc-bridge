@@ -301,6 +301,8 @@ Configure the extension with env vars or an untracked local JSON file
 export DELTACHAT_BRIDGE_URL=http://127.0.0.1:4567
 export DELTACHAT_BRIDGE_TOKEN=change-me        # optional
 export DELTACHAT_BRIDGE_CHAT_ID=43             # mapped Delta Chat chat id
+export DELTACHAT_BRIDGE_NOTIFY=low             # high, low (default), none
+export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
 ```
 
 ```json
@@ -308,7 +310,9 @@ export DELTACHAT_BRIDGE_CHAT_ID=43             # mapped Delta Chat chat id
   "url": "http://127.0.0.1:4567",
   "token": "change-me",
   "chat_id": 43,
-  "poll_ms": 2000
+  "poll_ms": 2000,
+  "notify": "low",
+  "long_run_ms": 60000
 }
 ```
 
@@ -319,9 +323,18 @@ inbox `epoch` changes after a bridge restart. Incoming text is injected with
 `pi.sendUserMessage(text, { deliverAs: "steer" })`, so it starts a turn when
 idle and steers a busy run. It tracks the latest assistant text from
 `message_end` and, on `agent_settled`, posts that text to `/send` for the
-mapped chat id once per settle; empty text is skipped. When the bridge is
-unavailable the extension keeps the pi session alive, logs only to stderr
-without secrets, and retries on the next poll interval.
+mapped chat id once per settle; empty text is skipped.
+
+The `notify` level applies to terminal-originated runs only. Runs that
+received a Delta Chat message are always answered at every level.
+
+- `high`: notify on every settle.
+- `low` (default): notify for terminal runs only when they last at least
+  `long_run_ms` (default 60000).
+- `none`: never notify for terminal runs.
+
+When the bridge is unavailable the extension keeps the pi session alive, logs
+only to stderr without secrets, and retries on the next poll interval.
 
 Isolated smoke test (fake control API and fake pi, no real Delta Chat/model):
 
