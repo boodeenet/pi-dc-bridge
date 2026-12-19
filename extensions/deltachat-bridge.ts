@@ -1,0 +1,310 @@
+/**
+ * Delta Chat bridge extension for pi.
+ *
+ * Polls the local pi-dc-bridge control API (`GET /inbox`) for messages mapped
+ * to this interactive pi session, injects them with
+ * `pi.sendUserMessage(text, { deliverAs: "steer" })`, and posts the latest
+ * assistant text to `/send` when the run settles.
+ *
+ * Configuration comes from environment variables or an untracked local JSON
+ * file (`~/.pi/agent/deltachat-bridge.json` by default). The token is never
+ * logged or committed.
+ */
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+type BridgeConfig = {
+  url: string;
+  token?: string;
+  chatId: number;
+  pollMs: number;
+};
+
+const DEFAULT_URL = "http://127.0.0.1:4567";
+const DEFAULT_POLL_MS = 2000;
+const REQUEST_TIMEOUT_MS = 5000;
+const CONFIG_FILENAME = ".pi/agent/deltachat-bridge.json";
+
+function firstEnv(names: string[]): string | undefined {
+  for (const name of names) {
+    const value = process.env[name];
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return undefined;
+}
+
+function readLocalFile(filePath: string): Record<string, unknown> {
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    process.stderr.write(`[deltachat-bridge] invalid config file (expected an object): ${filePath}\n`);
+    return {};
+  } catch {
+    // Do not include the exception message: a malformed file could echo the token.
+    process.stderr.write(`[deltachat-bridge] failed to read config file: ${filePath}\n`);
+    return {};
+  }
+}
+
+function parsePositiveInt(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const n = Number(value.trim());
+    if (Number.isInteger(n) && n > 0) return n;
+  }
+  return undefined;
+}
+
+function loadConfig(): BridgeConfig | null {
+  const configPath =
+    firstEnv(["DELTACHAT_BRIDGE_CONFIG", "PI_DC_BRIDGE_CONFIG"]) ||
+    path.join(os.homedir(), CONFIG_FILENAME);
+
+  const file = readLocalFile(configPath);
+
+  const fileUrl =
+    (typeof file.url === "string" && file.url) ||
+    (typeof file.bridge_url === "string" && file.bridge_url) ||
+    (typeof file.bridgeUrl === "string" && file.bridgeUrl) ||
+    undefined;
+
+  const fileToken =
+    (typeof file.token === "string" && file.token) ||
+    (typeof file.bridge_token === "string" && file.bridge_token) ||
+    undefined;
+
+  const fileChatId = file.chat_id ?? file.chatId ?? file.chatID;
+
+  const filePollMs = file.poll_ms ?? file.pollMs;
+
+  const rawUrl =
+    firstEnv(["DELTACHAT_BRIDGE_URL", "PI_DC_BRIDGE_URL"]) || fileUrl || DEFAULT_URL;
+
+  const token =
+    firstEnv(["DELTACHAT_BRIDGE_TOKEN", "PI_DC_BRIDGE_TOKEN"]) ||
+    fileToken ||
+    undefined;
+
+  const chatIdRaw =
+    firstEnv(["DELTACHAT_BRIDGE_CHAT_ID", "PI_DC_BRIDGE_CHAT_ID"]) ?? fileChatId;
+
+  const chatId = parsePositiveInt(chatIdRaw);
+  if (chatId === undefined) return null;
+
+  const pollMs =
+    parsePositiveInt(firstEnv(["DELTACHAT_BRIDGE_POLL_MS", "PI_DC_BRIDGE_POLL_MS"])) ??
+    parsePositiveInt(filePollMs) ??
+    DEFAULT_POLL_MS;
+
+  const url = String(rawUrl).trim().replace(/\/+$/, "");
+  if (!url) return null;
+
+  return { url, token: token || undefined, chatId, pollMs };
+}
+
+function redact(message: string, token?: string): string {
+  if (!token) return message;
+  return message.split(token).join("***");
+}
+
+function logFailure(prefix: string, error: unknown, token?: string): void {
+  const message = error instanceof Error ? error.message : String(error);
+  process.stderr.write(`[deltachat-bridge] ${prefix}: ${redact(message, token)}\n`);
+}
+
+function extractAssistantText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (
+      block &&
+      typeof block === "object" &&
+      (block as { type?: unknown }).type === "text" &&
+      typeof (block as { text?: unknown }).text === "string"
+    ) {
+      parts.push((block as { text: string }).text);
+    }
+  }
+  return parts.join("\n");
+}
+
+async function fetchJson(
+  url: string,
+  init: RequestInit,
+  label: string
+): Promise<any> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    if (!response.ok) {
+      throw new Error(`${label} HTTP ${response.status}`);
+    }
+    return await response.json();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export default function (pi: ExtensionAPI) {
+  let config: BridgeConfig | null = null;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let polling = false;
+  let lastEpoch: string | null = null;
+  let after = 0;
+  let latestAssistantText = "";
+
+  const authHeaders = (cfg: BridgeConfig): Record<string, string> => {
+    const headers: Record<string, string> = {};
+    if (cfg.token) headers["authorization"] = `Bearer ${cfg.token}`;
+    return headers;
+  };
+
+  const fetchInbox = async (cfg: BridgeConfig, afterSeq: number): Promise<any> => {
+    const url = `${cfg.url}/inbox?chat_id=${encodeURIComponent(String(cfg.chatId))}&after=${afterSeq}`;
+    const headers = authHeaders(cfg);
+    return await fetchJson(url, { method: "GET", headers }, "inbox");
+  };
+
+  const postReply = async (cfg: BridgeConfig, text: string): Promise<void> => {
+    const headers = authHeaders(cfg);
+    headers["content-type"] = "application/json";
+    await fetchJson(
+      `${cfg.url}/send`,
+      { method: "POST", headers, body: JSON.stringify({ chat_id: cfg.chatId, text }) },
+      "send"
+    );
+  };
+
+  const pollOnce = async (): Promise<void> => {
+    const cfg = config;
+    if (!cfg || polling) return;
+    polling = true;
+
+    try {
+      let response: any = null;
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        response = await fetchInbox(cfg, after);
+        const epoch = response && typeof response.epoch === "string" ? response.epoch : "";
+        if (!epoch) {
+          throw new Error("inbox response missing epoch");
+        }
+
+        if (lastEpoch === null) {
+          lastEpoch = epoch;
+          break;
+        }
+
+        if (epoch !== lastEpoch) {
+          // Bridge restarted: reset the cursor and refetch from the new epoch.
+          lastEpoch = epoch;
+          after = 0;
+          response = null;
+          continue;
+        }
+
+        break;
+      }
+
+      if (!response) return;
+
+      const messages = Array.isArray(response.messages) ? response.messages.slice() : [];
+      messages.sort((a: any, b: any) => (a?.seq ?? 0) - (b?.seq ?? 0));
+
+      for (const message of messages) {
+        const seq = typeof message?.seq === "number" ? message.seq : null;
+        if (seq === null || seq <= after) continue;
+
+        const text = typeof message.text === "string" ? message.text : "";
+
+        if (text.trim() !== "") {
+          try {
+            await Promise.resolve(pi.sendUserMessage(text, { deliverAs: "steer" }));
+          } catch (error) {
+            // Keep `after` unchanged so the same message is retried next poll.
+            logFailure("inject failed", error, cfg.token);
+            return;
+          }
+        }
+
+        after = seq;
+      }
+    } catch (error) {
+      logFailure("inbox poll failed", error, cfg.token);
+    } finally {
+      polling = false;
+    }
+  };
+
+  const startPolling = (): void => {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+
+    config = loadConfig();
+
+    if (!config) {
+      process.stderr.write(
+        "[deltachat-bridge] not configured: set DELTACHAT_BRIDGE_CHAT_ID and DELTACHAT_BRIDGE_URL or create ~/.pi/agent/deltachat-bridge.json\n"
+      );
+      return;
+    }
+
+    const interval = setInterval(() => {
+      void pollOnce();
+    }, config.pollMs);
+
+    if (typeof (interval as any).unref === "function") {
+      (interval as any).unref();
+    }
+
+    timer = interval;
+    void pollOnce();
+  };
+
+  const stopPolling = (): void => {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  pi.on("session_start", async () => {
+    startPolling();
+  });
+
+  pi.on("session_shutdown", async () => {
+    stopPolling();
+  });
+
+  pi.on("message_end", async (event: any) => {
+    const message = event?.message;
+    if (!message || message.role !== "assistant") return;
+    latestAssistantText = extractAssistantText(message.content);
+  });
+
+  pi.on("agent_settled", async () => {
+    const text = latestAssistantText.trim();
+    latestAssistantText = "";
+    if (!text) return;
+
+    const cfg = config ?? loadConfig();
+    if (!cfg) return;
+
+    try {
+      await postReply(cfg, text);
+    } catch (error) {
+      logFailure("send failed", error, cfg.token);
+    }
+  });
+}
