@@ -60,6 +60,36 @@ curl -sS -H 'content-type: application/json' \
   `%{chars, bytes}` and metadata `%{chat_id, message_id, source}` plus
   `filename` for file sends. `bytes` is `0` for text-only sends.
 
+### `POST /inbox/register`
+
+Registers an external target at runtime so matching allowlisted messages route
+to the inbox without editing or restarting the bridge config. The pi extension
+calls this automatically for its mapped target after the first successful poll
+and again after a bridge restart.
+
+```sh
+curl -sS -H 'content-type: application/json' \
+  -H 'authorization: Bearer change-me' \
+  -d '{"chat_id":43}' \
+  http://127.0.0.1:4567/inbox/register
+
+curl -sS -H 'content-type: application/json' \
+  -H 'authorization: Bearer change-me' \
+  -d '{"address":"alice@example.org"}' \
+  http://127.0.0.1:4567/inbox/register
+```
+
+- Body must contain exactly one of `chat_id` (positive integer) or `address`
+  (trimmed/lowercased email-style address).
+- Success returns `200` with `{"ok":true,"chat_id":43}` or
+  `{"ok":true,"address":"alice@example.org"}`.
+- Missing or ambiguous targets, invalid values, and malformed JSON return
+  `400`; wrong/missing token returns `401`; unavailable inbox returns `500`.
+- Registrations are in-memory and cleared when the bridge/Inbox restarts.
+  Static `external_chat_ids` / `external_chat_addresses` remain useful as the
+  cold-start fallback before the extension has polled. The sender allowlist is
+  still checked first, so registration never bypasses it.
+
 ### `GET /inbox?chat_id=<id>&after=<seq>` or `GET /inbox?address=<addr>&after=<seq>`
 
 Returns messages queued for an external chat. External chats can be mapped by
@@ -218,6 +248,11 @@ Configured addresses are trimmed/lowercased before polling and sending.
   target (`?address=...` when address-configured, otherwise `?chat_id=...`)
   and stops on `session_shutdown`. A `200` response with `"chat_id": null`
   (address not seen yet) is accepted and simply yields no messages.
+- After a successful poll the extension calls `POST /inbox/register` for the
+  mapped target and re-registers after an epoch change, so the bridge config
+  does not need the target for a live session. Static
+  `external_chat_ids` / `external_chat_addresses` remain the cold-start
+  fallback before the extension has polled.
 - The poll cursor `after` advances only after a successful injection. If
   `sendUserMessage` throws, the same message is retried on the next poll.
 - Polling is idempotent: already-injected sequences are not injected again.
@@ -252,15 +287,18 @@ node scripts/extension_smoke.mjs
 The script runs a fake control API and a fake pi API and checks inbox
 injection order, steer options, idempotent cursor advance, retry after a
 failed injection, one-send-per-settle, notify levels (`high`, `low`, `none`),
-Delta Chat replies at every level, epoch reset, outage recovery with one log
-line per outage, and that the token never appears in stderr. `mix test` also runs it when `node` is on
-`PATH`.
+Delta Chat replies at every level, registration and re-registration after an
+epoch change, epoch reset, outage recovery with one log line per outage, and
+that the token never appears in stderr. `mix test` also runs it when `node` is
+on `PATH`.
 
 ### Manual live check (tmux)
 
-1. Configure the bridge with the mapped chat id in `external_chat_ids` (or
-   the sender address in `external_chat_addresses`), a non-zero
-   `send_control_port`, and a `send_control_token`. Start the bridge.
+1. Configure the bridge with a non-zero `send_control_port` and a
+   `send_control_token`. Optionally preconfigure the mapped chat id in
+   `external_chat_ids` (or address in `external_chat_addresses`) as a
+   cold-start fallback; otherwise the extension registers the target at
+   runtime. Start the bridge.
 2. Configure the extension on the pi side with the same URL/token and
    `DELTACHAT_BRIDGE_CHAT_ADDRESS` (or `DELTACHAT_BRIDGE_CHAT_ID`), or
    `~/.pi/agent/deltachat-bridge.json`.
