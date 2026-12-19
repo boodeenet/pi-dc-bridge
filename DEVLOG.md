@@ -3,6 +3,8 @@
 ## 2026-12-19
 
 - Address-keyed external chats: bridge `external_chat_addresses` (flag/env/JSON), router matching by sender address after the allowlist, `GET /inbox?address=` with existing-only resolution (`chat_id: null` before any chat exists, never creating one), extension `DELTACHAT_BRIDGE_CHAT_ADDRESS`/`address` config with chat-id fallback, and legacy `dc.send_control_*` config lifting; docs and smoke coverage updated.
+- Runtime external chat registration: `POST /inbox/register`, `Inbox.register/2`/`registered_external?/3`, router runtime matching, extension auto-registration after the first successful poll and on epoch change; static config remains cold-start fallback.
+- Docs: chatmail profile and password-vs-backup explanation, canonical config cleanup, legacy Node config compatibility moved to its own subsection.
 
 ## 2026-12-18
 

@@ -77,6 +77,30 @@ defmodule PiDcBridge.ExternalRoutingTest do
     refute File.exists?(ctx.pi_log)
   end
 
+  test "runtime registered external targets route to inbox without config", ctx do
+    stack = start_stack(ctx)
+
+    :ok = Inbox.register(stack.inbox, {:chat_id, 25})
+    inject(ctx, 25, 751, "runtime id")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.map(Inbox.fetch(stack.inbox, 25, 0).messages, & &1.text) == ["runtime id"]
+    end)
+
+    assert chat_pid(25) == nil
+
+    :ok = Inbox.register(stack.inbox, {:address, "alice@example.org"})
+    inject(ctx, 26, 752, "runtime address", "ALICE@example.org")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.map(Inbox.fetch(stack.inbox, 26, 0).messages, & &1.text) == ["runtime address"]
+    end)
+
+    assert chat_pid(26) == nil
+    assert DynamicSupervisor.which_children(PiDcBridge.ChatSupervisor) == []
+    refute File.exists?(ctx.pi_log)
+  end
+
   test "normal chat ids still start Chat and pi while external ids stay inbox-only", ctx do
     stack = start_stack(ctx, %{"EXTERNAL_CHAT_IDS" => "15"})
 

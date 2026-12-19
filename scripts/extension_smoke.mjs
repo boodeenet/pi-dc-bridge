@@ -19,6 +19,7 @@ const state = {
   inboxRequests: [],
   inboxQueries: [],
   sends: [],
+  registrations: [],
   forceNullChatId: false,
   addressChatId: null,
 };
@@ -55,6 +56,23 @@ const server = http.createServer((req, res) => {
     const messages = state.messages.filter((m) => m.seq > after);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ chat_id: chatId, epoch: state.epoch, messages }));
+    return;
+  }
+
+  if (url.pathname === "/inbox/register" && req.method === "POST") {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      if (!authorized) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+        return;
+      }
+      const payload = JSON.parse(body);
+      state.registrations.push(payload);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, ...payload }));
+    });
     return;
   }
 
@@ -198,6 +216,7 @@ function resetServer(epoch, messages = []) {
   state.inboxRequests.length = 0;
   state.inboxQueries.length = 0;
   state.sends.length = 0;
+  state.registrations.length = 0;
   state.forceNullChatId = false;
   state.addressChatId = null;
 }
@@ -230,8 +249,9 @@ async function exerciseTarget(mod, baseUrl, { label, envOverrides = {}, epoch, f
   await fake.emit("agent_settled", {});
   await waitFor(() => state.sends.length === 1, `${label} reply send`);
   const sends = state.sends.map((s) => ({ payload: { ...s.payload }, authorized: s.authorized }));
+  const registrations = state.registrations.map((r) => ({ ...r }));
   await fake.emit("session_shutdown", {});
-  return { fake, queries, sends, reply };
+  return { fake, queries, sends, registrations, reply };
 }
 
 async function main() {
@@ -275,6 +295,7 @@ async function main() {
     );
     assert.deepEqual(a.injections[0].options, { deliverAs: "steer" });
     assert.deepEqual(a.injections[1].options, { deliverAs: "steer" });
+    assert.deepEqual(state.registrations, [{ chat_id: CHAT_ID }]);
     assert.ok(state.inboxRequests.includes(0));
     await waitFor(() => state.inboxRequests.includes(2), "after cursor advance");
     await sleep(90);
@@ -345,6 +366,8 @@ async function main() {
       "post-epoch reset injection"
     );
     assert.ok(state.inboxRequests.filter((n) => n === 0).length >= 2);
+    assert.equal(state.registrations.length, 2, "epoch change must re-register target");
+    assert.deepEqual(state.registrations[1], { chat_id: CHAT_ID });
 
     // Bridge outage is logged once per outage, without secrets, and polling recovers.
     const pollFailureLines = () => stderrLines.filter((line) => line.includes("inbox poll failed"));
@@ -440,6 +463,7 @@ async function main() {
       assert.ok(r.queries.length >= 1);
       assert.equal(r.queries[0].address, "alice@example.org");
       assert.equal(r.queries[0].chat_id, null);
+      assert.deepEqual(r.registrations, [{ address: "alice@example.org" }]);
       assert.equal(r.sends[0].payload.address, "alice@example.org");
       assert.equal(r.sends[0].payload.chat_id, undefined);
       assert.equal(r.sends[0].payload.text, r.reply);

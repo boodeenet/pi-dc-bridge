@@ -2,11 +2,14 @@ defmodule PiDcBridge.Inbox do
   @moduledoc """
   Bounded in-memory inbox for external chat ids.
 
-  Messages for chats listed in `external_chat_ids` are stored here instead of
-  starting a per-chat pi process. Each entry gets a monotonically increasing
-  sequence number. The inbox keeps only the most recent `max_messages` entries
-  per chat; the oldest entries are dropped first. `epoch` changes whenever the
-  inbox starts, so clients can detect a bridge restart and reset their cursor.
+  Messages for chats listed in `external_chat_ids`, `external_chat_addresses`,
+  or registered at runtime (for example by the pi extension) are stored here
+  instead of starting a per-chat pi process. Each entry gets a monotonically
+  increasing sequence number. The inbox keeps only the most recent
+  `max_messages` entries per chat; the oldest entries are dropped first.
+  `epoch` changes whenever the inbox starts, so clients can detect a bridge
+  restart and reset their cursor. Runtime registrations are in-memory and clear
+  on restart as well.
   """
 
   use GenServer
@@ -36,6 +39,22 @@ defmodule PiDcBridge.Inbox do
   @spec epoch(GenServer.server()) :: String.t()
   def epoch(server \\ __MODULE__), do: GenServer.call(server, :epoch)
 
+  @spec register(GenServer.server(), {:chat_id, integer()} | {:address, String.t()}) ::
+          :ok | {:error, term()}
+  def register(server \\ __MODULE__, target) do
+    GenServer.call(server, {:register, target})
+  end
+
+  @spec registered_external?(GenServer.server(), integer() | String.t() | nil, String.t() | nil) ::
+          boolean()
+  def registered_external?(server \\ __MODULE__, chat_id, address) do
+    try do
+      GenServer.call(server, {:registered_external?, chat_id, address})
+    catch
+      _kind, _reason -> false
+    end
+  end
+
   @impl true
   def init(opts) do
     epoch =
@@ -53,7 +72,15 @@ defmodule PiDcBridge.Inbox do
         _ -> @default_max_messages
       end
 
-    {:ok, %{epoch: epoch, chats: %{}, next_seq: 1, max_messages: max_messages}}
+    {:ok,
+     %{
+       epoch: epoch,
+       chats: %{},
+       next_seq: 1,
+       max_messages: max_messages,
+       external_chat_ids: MapSet.new(),
+       external_addresses: MapSet.new()
+     }}
   end
 
   @impl true
@@ -94,6 +121,46 @@ defmodule PiDcBridge.Inbox do
     {:reply, response, state}
   end
 
+  def handle_call({:register, {:chat_id, chat_id}}, _from, state)
+      when is_integer(chat_id) and chat_id > 0 do
+    {:reply, :ok, %{state | external_chat_ids: MapSet.put(state.external_chat_ids, chat_id)}}
+  end
+
+  def handle_call({:register, {:address, address}}, _from, state) when is_binary(address) do
+    normalized = address |> String.trim() |> String.downcase()
+
+    if normalized == "" do
+      {:reply, {:error, :invalid_address}, state}
+    else
+      {:reply, :ok,
+       %{state | external_addresses: MapSet.put(state.external_addresses, normalized)}}
+    end
+  end
+
+  def handle_call({:register, _target}, _from, state) do
+    {:reply, {:error, :invalid_target}, state}
+  end
+
+  def handle_call({:registered_external?, chat_id, address}, _from, state) do
+    id_match =
+      case parse_chat_id(chat_id) do
+        {:ok, id} -> MapSet.member?(state.external_chat_ids, id)
+        :error -> false
+      end
+
+    address_match =
+      case address do
+        value when is_binary(value) ->
+          normalized = value |> String.trim() |> String.downcase()
+          normalized != "" and MapSet.member?(state.external_addresses, normalized)
+
+        _ ->
+          false
+      end
+
+    {:reply, id_match or address_match, state}
+  end
+
   @impl true
   def handle_call(_request, _from, state), do: {:reply, {:error, :unknown_request}, state}
 
@@ -115,6 +182,17 @@ defmodule PiDcBridge.Inbox do
       true -> nil
     end
   end
+
+  defp parse_chat_id(value) when is_integer(value), do: {:ok, value}
+
+  defp parse_chat_id(value) when is_binary(value) do
+    case Integer.parse(String.trim(value)) do
+      {id, ""} -> {:ok, id}
+      _ -> :error
+    end
+  end
+
+  defp parse_chat_id(_value), do: :error
 
   defp keep_recent(entries, max) do
     length = length(entries)
