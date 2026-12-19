@@ -10,7 +10,7 @@ defmodule PiDcBridge.SendControl do
   use GenServer
   require Logger
 
-  alias PiDcBridge.{Config, DCClient, Json, Telemetry}
+  alias PiDcBridge.{Config, DCClient, Inbox, Json, Telemetry}
 
   @max_request_bytes 64 * 1024
 
@@ -28,15 +28,16 @@ defmodule PiDcBridge.SendControl do
   def init(opts) do
     config = Keyword.fetch!(opts, :config)
     dc = Keyword.get(opts, :dc, DCClient)
+    inbox = Keyword.get(opts, :inbox, Inbox)
 
-    state = %{config: config, dc: dc, lsock: nil, port: nil}
+    state = %{config: config, dc: dc, inbox: inbox, lsock: nil, port: nil}
 
     if config.send_control_port <= 0 do
       {:ok, state}
     else
       case listen(config) do
         {:ok, lsock, port} ->
-          spawn_link(fn -> accept_loop(lsock, dc, config) end)
+          spawn_link(fn -> accept_loop(lsock, dc, config, inbox) end)
           {:ok, %{state | lsock: lsock, port: port}}
 
         {:error, reason} ->
@@ -92,27 +93,27 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp accept_loop(lsock, dc, config) do
+  defp accept_loop(lsock, dc, config, inbox) do
     case :gen_tcp.accept(lsock) do
       {:ok, sock} ->
-        spawn(fn -> handle_connection(sock, dc, config) end)
-        accept_loop(lsock, dc, config)
+        spawn(fn -> handle_connection(sock, dc, config, inbox) end)
+        accept_loop(lsock, dc, config, inbox)
 
       {:error, :closed} ->
         :ok
 
       {:error, _reason} ->
-        accept_loop(lsock, dc, config)
+        accept_loop(lsock, dc, config, inbox)
     end
   end
 
   # HTTP ----------------------------------------------------------------------
 
-  defp handle_connection(sock, dc, config) do
+  defp handle_connection(sock, dc, config, inbox) do
     try do
       case read_request(sock) do
         {:ok, method, path, headers, body} ->
-          {status, response} = dispatch(method, path, headers, body, dc, config)
+          {status, response} = dispatch(method, path, headers, body, dc, config, inbox)
           send_response(sock, status, response)
 
         {:error, status, message} ->
@@ -225,11 +226,19 @@ defmodule PiDcBridge.SendControl do
 
   # Dispatch ------------------------------------------------------------------
 
-  defp dispatch("GET", "/health", _headers, _body, _dc, _config) do
+  defp dispatch("GET", "/health", _headers, _body, _dc, _config, _inbox) do
     {200, %{"ok" => true}}
   end
 
-  defp dispatch("POST", "/send", headers, body, dc, config) do
+  defp dispatch("GET", "/inbox", headers, _body, _dc, config, inbox) do
+    handle_inbox_query("", headers, config, inbox)
+  end
+
+  defp dispatch("GET", "/inbox?" <> query, headers, _body, _dc, config, inbox) do
+    handle_inbox_query(query, headers, config, inbox)
+  end
+
+  defp dispatch("POST", "/send", headers, body, dc, config, _inbox) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
          {:ok, text, file_info} <- validate_send(payload, config),
@@ -252,8 +261,62 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp dispatch(_method, _path, _headers, _body, _dc, _config) do
+  defp dispatch(_method, _path, _headers, _body, _dc, _config, _inbox) do
     {404, %{"ok" => false, "error" => "not found"}}
+  end
+
+  defp handle_inbox_query(query, headers, config, inbox) do
+    with :ok <- authorize(headers, config),
+         {:ok, params} <- parse_query(query),
+         {:ok, chat_id} <- parse_chat_id_param(params),
+         {:ok, after_seq} <- parse_after_param(params),
+         {:ok, response} <- fetch_inbox(inbox, chat_id, after_seq) do
+      {200, response}
+    else
+      {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
+    end
+  end
+
+  defp parse_query(""), do: {:ok, %{}}
+
+  defp parse_query(query) do
+    {:ok, URI.decode_query(query)}
+  rescue
+    _ -> {:error, 400, "invalid query"}
+  end
+
+  defp parse_chat_id_param(params) do
+    case Map.get(params, "chat_id") do
+      nil ->
+        {:error, 400, "missing chat_id"}
+
+      value ->
+        case Integer.parse(String.trim(value)) do
+          {id, ""} when id > 0 -> {:ok, id}
+          _ -> {:error, 400, "invalid chat_id"}
+        end
+    end
+  end
+
+  defp parse_after_param(params) do
+    case Map.get(params, "after") do
+      nil ->
+        {:error, 400, "missing after"}
+
+      value ->
+        case Integer.parse(String.trim(value)) do
+          {seq, ""} when seq >= 0 -> {:ok, seq}
+          _ -> {:error, 400, "invalid after"}
+        end
+    end
+  end
+
+  defp fetch_inbox(inbox, chat_id, after_seq) do
+    try do
+      {:ok, Inbox.fetch(inbox, chat_id, after_seq)}
+    catch
+      _kind, _reason -> {:error, 500, "inbox unavailable"}
+    end
   end
 
   defp authorize(headers, %Config{send_control_token: token})

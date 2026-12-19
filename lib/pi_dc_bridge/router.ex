@@ -9,7 +9,7 @@ defmodule PiDcBridge.Router do
   use GenServer
   require Logger
 
-  alias PiDcBridge.{Attachment, Chat, Config, DCClient}
+  alias PiDcBridge.{Attachment, Chat, Config, DCClient, Inbox}
 
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name)
@@ -25,12 +25,14 @@ defmodule PiDcBridge.Router do
     dc = Keyword.get(opts, :dc, DCClient)
     registry = Keyword.get(opts, :registry, PiDcBridge.ChatRegistry)
     supervisor = Keyword.get(opts, :supervisor, PiDcBridge.ChatSupervisor)
+    inbox = Keyword.get(opts, :inbox, Inbox)
 
     state = %{
       config: config,
       dc: dc,
       registry: registry,
       supervisor: supervisor,
+      inbox: inbox,
       dc_pid: resolve_pid(dc)
     }
 
@@ -123,18 +125,48 @@ defmodule PiDcBridge.Router do
 
       if allowed do
         DCClient.markseen(state.dc, account_id, [message["id"]])
-        settings = Config.chat_settings(state.config, chat_id, address)
 
-        case ensure_chat(state, account_id, chat_id, settings) do
-          {:ok, pid} ->
-            send(pid, {:incoming_message, Map.put(message, "chatId", chat_id)})
+        if Config.external_chat_id?(state.config, chat_id) do
+          route_external(state, chat_id, message, address)
+        else
+          settings = Config.chat_settings(state.config, chat_id, address)
 
-          {:error, reason} ->
-            Logger.error("could not start chat process chat_id=#{chat_id}: #{inspect(reason)}")
+          case ensure_chat(state, account_id, chat_id, settings) do
+            {:ok, pid} ->
+              send(pid, {:incoming_message, Map.put(message, "chatId", chat_id)})
+
+            {:error, reason} ->
+              Logger.error("could not start chat process chat_id=#{chat_id}: #{inspect(reason)}")
+          end
         end
       else
         Logger.info("ignoring message from non-allowlisted sender in chat_id=#{chat_id}")
       end
+    end
+  end
+
+  defp route_external(state, chat_id, message, address) do
+    entry = %{
+      msg_id: message["id"],
+      text: message["text"] || "",
+      sender: address || ""
+    }
+
+    try do
+      case Inbox.push(state.inbox, chat_id, entry) do
+        {:ok, _stored} ->
+          :ok
+
+        {:error, reason} ->
+          Logger.warning(
+            "could not push message to external inbox chat_id=#{chat_id}: #{inspect(reason)}"
+          )
+      end
+    catch
+      kind, reason ->
+        Logger.warning(
+          "could not push message to external inbox chat_id=#{chat_id}: #{inspect({kind, reason})}"
+        )
     end
   end
 

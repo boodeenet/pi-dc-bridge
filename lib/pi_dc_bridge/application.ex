@@ -50,6 +50,7 @@ defmodule PiDcBridge.Application do
   defp base_children do
     [
       {PiDcBridge.Telemetry, []},
+      {PiDcBridge.Inbox, name: PiDcBridge.Inbox},
       {Registry, keys: :unique, name: PiDcBridge.ChatRegistry},
       {DynamicSupervisor, strategy: :one_for_one, name: PiDcBridge.ChatSupervisor}
     ]

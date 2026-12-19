@@ -1,0 +1,117 @@
+defmodule PiDcBridge.ExternalRoutingTest do
+  use ExUnit.Case, async: false
+
+  alias PiDcBridge.{Inbox, TestHelpers}
+
+  setup do
+    tmp = TestHelpers.tmp_dir("external")
+    on_exit(fn -> File.rm_rf(tmp) end)
+
+    dc_log = Path.join(tmp, "dc.log")
+    pi_log = Path.join(tmp, "pi.log")
+    incoming = Path.join(tmp, "incoming")
+
+    TestHelpers.put_env(%{
+      "FAKE_DC_LOG" => dc_log,
+      "FAKE_DC_INCOMING_DIR" => incoming,
+      "FAKE_PI_LOG" => pi_log,
+      "FAKE_PI_DELAY_MS" => "5"
+    })
+
+    {:ok, tmp: tmp, dc_log: dc_log, pi_log: pi_log, incoming: incoming}
+  end
+
+  defp start_stack(ctx, overrides \\ %{}, inbox_opts \\ []) do
+    cfg = TestHelpers.make_config(ctx.tmp, overrides)
+    {:ok, inbox} = Inbox.start_link(Keyword.merge([name: nil], inbox_opts))
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+    {:ok, router} = TestHelpers.start_router(cfg, dc, inbox: inbox)
+
+    on_exit(fn ->
+      TestHelpers.stop_all_chats()
+      if Process.alive?(router), do: GenServer.stop(router)
+      if Process.alive?(dc), do: GenServer.stop(dc)
+      if Process.alive?(inbox), do: GenServer.stop(inbox)
+    end)
+
+    %{cfg: cfg, dc: dc, router: router, inbox: inbox}
+  end
+
+  defp inject(ctx, chat_id, msg_id, text, sender \\ "alice@example.org") do
+    payload = TestHelpers.incoming(chat_id, msg_id, text, sender)
+    TestHelpers.write_incoming(ctx.incoming, payload)
+  end
+
+  defp chat_pid(chat_id) do
+    case Registry.lookup(PiDcBridge.ChatRegistry, {:chat, chat_id}) do
+      [{pid, _}] -> pid
+      [] -> nil
+    end
+  end
+
+  test "routes external chat messages into the inbox without starting Chat or pi", ctx do
+    stack = start_stack(ctx, %{"EXTERNAL_CHAT_IDS" => "15"})
+
+    inject(ctx, 15, 701, "hello from delta chat")
+
+    TestHelpers.wait_until!(fn ->
+      Inbox.fetch(stack.inbox, 15, 0).messages != []
+    end)
+
+    page = Inbox.fetch(stack.inbox, 15, 0)
+
+    assert [%{seq: 1, msg_id: 701, text: "hello from delta chat", sender: "alice@example.org"}] =
+             page.messages
+
+    assert chat_pid(15) == nil
+    assert DynamicSupervisor.which_children(PiDcBridge.ChatSupervisor) == []
+
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, &(&1["method"] == "markseen_msgs"))
+    end)
+
+    assert Enum.any?(TestHelpers.log_entries(ctx.dc_log), fn entry ->
+             entry["method"] == "markseen_msgs" and List.last(entry["params"]) == [701]
+           end)
+
+    refute File.exists?(ctx.pi_log)
+  end
+
+  test "normal chat ids still start Chat and pi while external ids stay inbox-only", ctx do
+    stack = start_stack(ctx, %{"EXTERNAL_CHAT_IDS" => "15"})
+
+    inject(ctx, 15, 702, "external")
+    inject(ctx, 10, 703, "normal")
+
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, fn e ->
+        e["method"] == "send_msg" and hd(tl(e["params"])) == 10 and
+          List.last(e["params"])["text"] == "Echo: normal"
+      end)
+    end)
+
+    assert chat_pid(10) != nil
+    assert chat_pid(15) == nil
+
+    TestHelpers.wait_until!(fn ->
+      Enum.map(Inbox.fetch(stack.inbox, 15, 0).messages, & &1.text) == ["external"]
+    end)
+
+    assert chat_pid(15) == nil
+  end
+
+  test "non-allowlisted messages for external chat ids are ignored", ctx do
+    stack = start_stack(ctx, %{"EXTERNAL_CHAT_IDS" => "15"})
+
+    inject(ctx, 15, 704, "from bob", "bob@example.org")
+
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, &(&1["method"] == "get_message"))
+    end)
+
+    Process.sleep(150)
+    assert Inbox.fetch(stack.inbox, 15, 0).messages == []
+    refute Enum.any?(TestHelpers.log_entries(ctx.dc_log), &(&1["method"] == "markseen_msgs"))
+    assert chat_pid(15) == nil
+  end
+end
