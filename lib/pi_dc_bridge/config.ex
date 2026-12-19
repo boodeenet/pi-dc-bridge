@@ -35,6 +35,7 @@ defmodule PiDcBridge.Config do
             ack_enabled: true,
             commands: @all_commands,
             chats: %{},
+            external_chat_ids: [],
             config_file: nil
 
   @type t :: %__MODULE__{}
@@ -114,6 +115,8 @@ defmodule PiDcBridge.Config do
             Map.get(env, "CHATS"),
             Map.get(file_cfg, "chats")
           ]),
+        external_chat_ids:
+          get.("external_chat_ids", "external-chat-ids", "EXTERNAL_CHAT_IDS", []),
         config_file: flags["config"] || env["PI_DC_CONFIG"]
       }
 
@@ -220,6 +223,17 @@ defmodule PiDcBridge.Config do
   end
 
   def allowlisted_chat_id?(_cfg, _chat_id), do: false
+
+  @spec external_chat_id?(t(), integer() | String.t() | nil) :: boolean()
+  def external_chat_id?(%__MODULE__{external_chat_ids: ids}, chat_id)
+      when is_list(ids) and not is_nil(chat_id) do
+    case parse_integer(chat_id) do
+      {:ok, id} -> id in ids
+      :error -> false
+    end
+  end
+
+  def external_chat_id?(_cfg, _chat_id), do: false
 
   @spec chat_settings(t(), integer() | String.t() | nil, String.t() | nil) :: %{
           cwd: String.t(),
@@ -448,7 +462,8 @@ defmodule PiDcBridge.Config do
          {:ok, metrics_bind} <- normalize_metrics_bind(cfg.metrics_bind),
          {:ok, ack} <- parse_bool(cfg.ack_enabled),
          {:ok, commands} <- parse_commands(cfg.commands),
-         {:ok, chats} <- parse_chats(cfg.chats, commands) do
+         {:ok, chats} <- parse_chats(cfg.chats, commands),
+         {:ok, external_chat_ids} <- parse_external_chat_ids(cfg.external_chat_ids) do
       cond do
         debounce <= 0 ->
           {:error, "invalid progress debounce: must be greater than 0"}
@@ -484,6 +499,7 @@ defmodule PiDcBridge.Config do
                ack_enabled: ack,
                commands: commands,
                chats: chats,
+               external_chat_ids: external_chat_ids,
                data_dir: Path.expand(to_string(cfg.data_dir)),
                default_cwd: Path.expand(to_string(cfg.default_cwd)),
                steer_mode: cfg.steer_mode |> to_string() |> String.downcase(),
@@ -705,6 +721,50 @@ defmodule PiDcBridge.Config do
        "invalid chat #{key} mode: #{inspect(mode)} (expected one of #{Enum.join(@steer_modes, ", ")})"}
     end
   end
+
+  defp parse_external_chat_ids(nil), do: {:ok, []}
+  defp parse_external_chat_ids(value) when is_integer(value), do: {:ok, [value]}
+
+  defp parse_external_chat_ids(value) when is_binary(value) do
+    value
+    |> String.split([",", "\n", "\r"])
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> parse_external_chat_id_tokens()
+  end
+
+  defp parse_external_chat_ids(value) when is_list(value) do
+    parse_external_chat_id_tokens(value)
+  end
+
+  defp parse_external_chat_ids(value) do
+    {:error, "invalid external chat ids: #{inspect(value)} is not an integer"}
+  end
+
+  defp parse_external_chat_id_tokens(tokens) do
+    Enum.reduce_while(tokens, {:ok, []}, fn token, {:ok, acc} ->
+      case parse_integer(token) do
+        {:ok, id} ->
+          if id in acc,
+            do: {:cont, {:ok, acc}},
+            else: {:cont, {:ok, acc ++ [id]}}
+
+        :error ->
+          {:halt, {:error, "invalid external chat id: #{inspect(token)} is not an integer"}}
+      end
+    end)
+  end
+
+  defp parse_integer(value) when is_integer(value), do: {:ok, value}
+
+  defp parse_integer(value) when is_binary(value) do
+    case Integer.parse(String.trim(value)) do
+      {int, ""} -> {:ok, int}
+      _ -> :error
+    end
+  end
+
+  defp parse_integer(_), do: :error
 
   defp parse_chat_commands(_key, nil, _global), do: {:ok, nil}
 

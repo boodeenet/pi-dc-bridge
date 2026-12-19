@@ -95,6 +95,7 @@ arguments after `--mode rpc`.
 | `--config` | `PI_DC_CONFIG` | | | JSON config file path |
 | | | `commands` | all built-ins | Global command allowlist: `/cd`, `/pwd`, `/abort`, `/stop`, `/mode`, `/new`, `/model`, `/status`, `/help` |
 | | | `chats` | `{}` | Per-chat routing map keyed by numeric chat id or sender address; values may set `cwd`, `mode`, `commands` |
+| `--external-chat-ids` | `EXTERNAL_CHAT_IDS` | `external_chat_ids` | empty | Comma separated string or list of numeric chat ids routed to the external pi session inbox instead of spawning a `Chat`/pi process |
 
 Example `config.json` (keep it mode `0600`; it may contain the password):
 
@@ -120,6 +121,7 @@ Example `config.json` (keep it mode `0600`; it may contain the password):
   "metrics_bind": "127.0.0.1",
   "log_level": "info",
   "commands": ["/cd", "/pwd", "/abort", "/stop", "/mode", "/new", "/model", "/status", "/help"],
+  "external_chat_ids": [43],
   "chats": {
     "42": {"cwd": "/path/to/group-work", "mode": "queue", "commands": ["/pwd", "/mode", "/abort", "/stop", "/help"]},
     "alice@example.org": {"cwd": "/path/to/alice-work", "mode": "follow_up"}
@@ -136,7 +138,9 @@ address (trimmed/lowercased); each value may only set `cwd` (an existing
 directory), `mode` (`steer`, `follow_up`, or `queue`), and `commands` (a
 subset of the global `commands`). Per-chat precedence is numeric chat-id
 entry, then address entry, then `default_cwd`/`steer_mode`/global `commands`
-(per field). Editing `chats`/`commands` requires a restart. Unknown top-level
+(per field). `external_chat_ids` accepts a comma/newline string or a list and
+rejects non-integer entries. Editing `chats`/`commands`/`external_chat_ids`
+requires a restart. Unknown top-level
 keys are ignored, so the legacy Node config shape (including `runTimeoutMs`)
 still loads unchanged. On first run the bridge creates an account, calls
 `add_or_update_transport`, optionally imports a backup, and calls `start_io`.
@@ -169,6 +173,11 @@ restart.
   (`image/*`) are also passed to pi as `images` (base64 `data` + `mimeType`)
   on `prompt`, `steer`, and `follow_up`, including queued messages. Non-images
   are referenced by path only.
+- External chats: allowlisted messages for a chat id in `external_chat_ids`
+  are marked seen and pushed into a bounded in-memory inbox instead of
+  starting a `Chat`, pi port or session. The allowlist and command gating are
+  unchanged for normal chats. See [docs/control-api.md](docs/control-api.md)
+  for `GET /inbox` and the pi extension that consumes it.
 - Progress: one message per run is created on the debounce timer from text
   deltas and tool call names, then updated with `send_edit_request` at the
   capped edit rate and finalized at `message_end` / `agent_settled`. Runs
@@ -251,6 +260,12 @@ curl -sS -H 'content-type: application/json' \
   http://127.0.0.1:4567/send
 ```
 
+While `send_control_port` is non-zero the same server also exposes
+`GET /inbox?chat_id=<id>&after=<seq>` for external pi sessions. It uses
+`send_control_token` when configured and returns the chat's epoch plus fields
+`seq`, `msg_id`, `text`, `sender` for each message. See
+[docs/control-api.md](docs/control-api.md).
+
 With an optional file (absolute, readable, regular file within
 `max_attachment_bytes`; `text` optional when a file is given):
 
@@ -263,6 +278,59 @@ curl -sS -H 'content-type: application/json' \
 Relative, missing, non-regular or unreadable files are rejected with 400;
 oversize files with 413 (`file exceeds max_attachment_bytes`). The filename
 sent is the file's basename.
+
+## External pi session extension (tmux/TUI)
+
+The repo is a pi package (`keywords: ["pi-package"]`, `pi.extensions` in
+`package.json`). Install it from the repo or a git ref and reload:
+
+```sh
+pi install ./pi-dc-bridge
+# or: pi install git:<repo>@<ref>
+```
+
+Then run `/reload` in the interactive pi session. The personal
+`~/.pi/agent/settings.json` only references the install source; do not copy
+the extension into `~/.pi/agent/extensions/`.
+
+Configure the extension with env vars or an untracked local JSON file
+(`~/.pi/agent/deltachat-bridge.json`, override path with
+`DELTACHAT_BRIDGE_CONFIG`):
+
+```sh
+export DELTACHAT_BRIDGE_URL=http://127.0.0.1:4567
+export DELTACHAT_BRIDGE_TOKEN=change-me        # optional
+export DELTACHAT_BRIDGE_CHAT_ID=43             # mapped Delta Chat chat id
+```
+
+```json
+{
+  "url": "http://127.0.0.1:4567",
+  "token": "change-me",
+  "chat_id": 43,
+  "poll_ms": 2000
+}
+```
+
+Keep the local config private and untracked; the token is never logged or
+committed. The extension polls `/inbox` on the configured interval, advances
+`after` only after a successful injection, and resets its cursor when the
+inbox `epoch` changes after a bridge restart. Incoming text is injected with
+`pi.sendUserMessage(text, { deliverAs: "steer" })`, so it starts a turn when
+idle and steers a busy run. It tracks the latest assistant text from
+`message_end` and, on `agent_settled`, posts that text to `/send` for the
+mapped chat id once per settle; empty text is skipped. When the bridge is
+unavailable the extension keeps the pi session alive, logs only to stderr
+without secrets, and retries on the next poll interval.
+
+Isolated smoke test (fake control API and fake pi, no real Delta Chat/model):
+
+```sh
+node scripts/extension_smoke.mjs
+```
+
+The manual live check and the full HTTP API are documented in
+[docs/control-api.md](docs/control-api.md).
 
 ## Metrics
 
@@ -309,4 +377,6 @@ mix test
 The suite uses fake Delta Chat JSON-RPC and fake pi JSONL servers in
 `test/support/` and covers config validation, DC setup/polling/serialization,
 pi events and commands, per-chat isolation/queueing/steering/crash restart,
-progress edits, telemetry, metrics, and the send control endpoint.
+progress edits, telemetry, metrics, the send control endpoint, external chat
+routing and inbox retention/ordering/epoch/auth/errors, plus the isolated
+extension smoke test when `node` is available.
