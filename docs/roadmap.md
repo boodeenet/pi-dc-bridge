@@ -141,6 +141,53 @@ deployment.
 - Legacy config shape still loads with metrics defaults; existing
   `send_control_*` behaviour unchanged.
 
+## M11 — External pi session integration (tmux/TUI extension)
+
+- Config: `external_chat_ids` (`--external-chat-ids` / `EXTERNAL_CHAT_IDS` /
+  JSON `external_chat_ids`, comma separated string or list, default empty) of
+  numeric chat ids; legacy Node config shape still loads. Validation rejects
+  non-integer entries. Allowlist and command gating are unchanged.
+- Routing: an allowed `IncomingMsg` for an external chat id is marked seen and
+  pushed into a bounded in-memory inbox keyed by chat id with a monotonically
+  increasing sequence number. The router must not start a `Chat`, pi port or
+  new session for those messages; normal chat ids keep existing behavior.
+- Inbox HTTP API on the existing local control server:
+  `GET /inbox?chat_id=<id>&after=<seq>` returns
+  `{"chat_id": id, "epoch": "<id>", "messages": [{"seq": n, "msg_id": ...,
+  "text": "...", "sender": "..."}]}`. It uses `send_control_token` when
+  configured, returns 400 for missing/invalid parameters, and retains only a
+  bounded number of recent messages per chat (oldest dropped). Bridge restart
+  resets sequences and changes `epoch`; clients must reset `after` on epoch
+  change. `/health` and `/send` keep their current behavior.
+- Extension packaging: `extensions/deltachat-bridge.ts` lives in this repo
+  with a `package.json` pi manifest (`keywords: ["pi-package"]`,
+  `pi.extensions`, host package in `peerDependencies`) so users can install
+  the bridge repo as a pi package (`pi install ./pi-dc-bridge` or
+  `pi install git:<repo>@<ref>`) and `/reload`. Personal `~/.pi/agent` config
+  references the install source; the extension is not duplicated there.
+- Extension behavior: configured through env vars or an untracked local JSON
+  file (bridge URL, optional token, mapped chat id); never commits or logs the
+  token. It polls `/inbox` idempotently, advances `after` only after a
+  successful injection, and resets on epoch change. Incoming text is injected
+  into the running interactive session with
+  `pi.sendUserMessage(text, { deliverAs: "steer" })` (idle starts a turn,
+  busy steers). The extension tracks the latest assistant text from
+  `message_end` and, on `agent_settled`, posts that text to `/send` for the
+  mapped chat id as the reply or completion notification; empty text is
+  skipped and one settle produces one send.
+- Fallback when the bridge is unavailable: the extension must not crash the
+  pi session; it retries on the next poll interval and surfaces the failure
+  only in stderr/log output without secrets.
+- Docs/tests: document `external_chat_ids`, `/inbox`, `/send`, and extension
+  install/config/reload in README plus `docs/control-api.md`. Elixir tests
+  with the fake DC server cover external routing (no `Chat`/pi spawn),
+  inbox ordering/`after`/retention/epoch/auth/errors, and `/send` regression.
+  Extension has an isolated smoke test and a manual live check: a long tmux
+  pi run settles and notifies Delta Chat, and a Delta Chat reply reaches the
+  same interactive session without opening a new session.
+- Out of scope for M11: progress edits/streaming from external sessions,
+  attachments, and address-based external mapping (chat id mapping only).
+
 ## Deferred
 
 - Type annotations once Elixir 1.20+ lands in the jail packages (deferred for
