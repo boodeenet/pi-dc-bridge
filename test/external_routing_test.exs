@@ -100,6 +100,47 @@ defmodule PiDcBridge.ExternalRoutingTest do
     assert chat_pid(15) == nil
   end
 
+  test "routes by sender external address regardless of chat id, without Chat/pi", ctx do
+    stack = start_stack(ctx, %{"EXTERNAL_CHAT_ADDRESSES" => "Alice@Example.ORG"})
+
+    inject(ctx, 16, 711, "hello by address", "ALICE@example.org")
+
+    TestHelpers.wait_until!(fn ->
+      Inbox.fetch(stack.inbox, 16, 0).messages != []
+    end)
+
+    page = Inbox.fetch(stack.inbox, 16, 0)
+
+    assert [%{seq: 1, msg_id: 711, text: "hello by address", sender: "alice@example.org"}] =
+             page.messages
+
+    assert page.chat_id == 16
+    assert chat_pid(16) == nil
+    assert DynamicSupervisor.which_children(PiDcBridge.ChatSupervisor) == []
+    refute File.exists?(ctx.pi_log)
+
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, &(&1["method"] == "markseen_msgs"))
+    end)
+  end
+
+  test "external address does not bypass the allowlist", ctx do
+    # bob is configured as external by address but is not allowlisted.
+    stack = start_stack(ctx, %{"EXTERNAL_CHAT_ADDRESSES" => "bob@example.org"})
+
+    inject(ctx, 17, 712, "from bob", "bob@example.org")
+
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, &(&1["method"] == "get_message"))
+    end)
+
+    Process.sleep(150)
+    assert Inbox.fetch(stack.inbox, 17, 0).messages == []
+    refute Enum.any?(TestHelpers.log_entries(ctx.dc_log), &(&1["method"] == "markseen_msgs"))
+    assert chat_pid(17) == nil
+    refute File.exists?(ctx.pi_log)
+  end
+
   test "non-allowlisted messages for external chat ids are ignored", ctx do
     stack = start_stack(ctx, %{"EXTERNAL_CHAT_IDS" => "15"})
 

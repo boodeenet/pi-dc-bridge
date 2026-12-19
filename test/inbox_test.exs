@@ -44,6 +44,60 @@ defmodule PiDcBridge.InboxTest do
     {status, Json.decode(body)}
   end
 
+  defp get_inbox_raw(port, path, headers \\ []) do
+    {status, body} = TestHelpers.http_request(port, "GET", path, "", headers)
+    {status, Json.decode(body)}
+  end
+
+  defp get_inbox_address(port, address, after_seq, headers \\ []) do
+    encoded = URI.encode_query(%{"address" => address})
+    get_inbox_raw(port, "/inbox?#{encoded}&after=#{after_seq}", headers)
+  end
+
+  # Start control backed by the fake DC server with preloaded contacts/chats:
+  # alice (55) has single chat 10; carol (66) is a known contact with no chat.
+  defp start_control_with_dc(ctx, inbox, overrides) do
+    dc_log = Path.join(ctx.tmp, "inbox-dc-#{System.unique_integer([:positive])}.log")
+    preload = Path.join(ctx.tmp, "inbox-preload-#{System.unique_integer([:positive])}.json")
+
+    File.write!(
+      preload,
+      Json.encode!(%{
+        "contacts" => [
+          %{"id" => 55, "address" => "alice@example.org", "name" => "Alice"},
+          %{"id" => 66, "address" => "carol@example.org", "name" => "Carol"}
+        ],
+        "chat_contacts" => %{"10" => [1, 55]}
+      })
+    )
+
+    TestHelpers.put_env(%{"FAKE_DC_LOG" => dc_log, "FAKE_DC_PRELOAD" => preload})
+
+    port = TestHelpers.free_port()
+
+    overrides =
+      Map.merge(
+        %{
+          "SEND_CONTROL_PORT" => to_string(port),
+          "DC_ALLOWLIST" => "alice@example.org,carol@example.org"
+        },
+        overrides
+      )
+
+    cfg = TestHelpers.make_config(ctx.tmp, overrides)
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+    {:ok, control} = SendControl.start_link(config: cfg, dc: dc, inbox: inbox, name: nil)
+
+    on_exit(fn ->
+      if Process.alive?(control), do: GenServer.stop(control)
+      if Process.alive?(dc), do: GenServer.stop(dc)
+    end)
+
+    %{cfg: cfg, dc: dc, control: control, port: port, dc_log: dc_log}
+  end
+
+  defp dc_methods(dc_log), do: Enum.map(TestHelpers.log_entries(dc_log), & &1["method"])
+
   test "bounded inbox orders by sequence and filters after" do
     inbox = start_inbox(max_messages: 2)
 
@@ -111,6 +165,84 @@ defmodule PiDcBridge.InboxTest do
     assert status == 200
     assert body["messages"] == []
     refute inspect(body) =~ "tok123"
+  end
+
+  test "HTTP GET /inbox by address resolves existing chat and never creates one", ctx do
+    inbox = start_inbox()
+    c = start_control_with_dc(ctx, inbox, %{"SEND_CONTROL_TOKEN" => "tok123"})
+
+    Inbox.push(inbox, 10, %{msg_id: 601, text: "hi alice", sender: "alice@example.org"})
+
+    # Auth is enforced for address polling too.
+    {status, _} = get_inbox_address(c.port, "alice@example.org", 0)
+    assert status == 401
+
+    {status, body} =
+      get_inbox_address(c.port, "Alice@Example.ORG", 0, [{"authorization", "Bearer tok123"}])
+
+    assert status == 200
+    assert body["chat_id"] == 10
+    assert body["epoch"] == Inbox.epoch(inbox)
+    assert [%{"seq" => 1, "msg_id" => 601, "text" => "hi alice"}] = body["messages"]
+
+    # Cursor works by address as well.
+    {status, body} =
+      get_inbox_address(c.port, "alice@example.org", 1, [{"authorization", "Bearer tok123"}])
+
+    assert status == 200
+    assert body["chat_id"] == 10
+    assert body["messages"] == []
+
+    # Known contact without a chat yet: 200 with chat_id null, no chat created.
+    {status, body} =
+      get_inbox_address(c.port, "carol@example.org", 0, [{"authorization", "Bearer tok123"}])
+
+    assert status == 200
+    assert body["chat_id"] == nil
+    assert body["epoch"] == Inbox.epoch(inbox)
+    assert body["messages"] == []
+
+    # Unknown address: same null shape.
+    {status, body} =
+      get_inbox_address(c.port, "nobody@example.org", 0, [{"authorization", "Bearer tok123"}])
+
+    assert status == 200
+    assert body["chat_id"] == nil
+    assert body["messages"] == []
+
+    TestHelpers.wait_until!(fn -> "lookup_contact_id_by_addr" in dc_methods(c.dc_log) end)
+    refute "create_chat_by_contact_id" in dc_methods(c.dc_log)
+  end
+
+  test "HTTP GET /inbox by address with no dc yet returns null chat_id", ctx do
+    inbox = start_inbox()
+    c = start_control(ctx, inbox)
+
+    {status, body} = get_inbox_address(c.port, "alice@example.org", 0)
+    assert status == 200
+    assert body["chat_id"] == nil
+    assert body["epoch"] == Inbox.epoch(inbox)
+    assert body["messages"] == []
+  end
+
+  test "HTTP GET /inbox validates address parameters", ctx do
+    inbox = start_inbox()
+    c = start_control(ctx, inbox)
+
+    for path <- [
+          "/inbox?chat_id=10&address=alice%40example.org&after=0",
+          "/inbox?address=&after=0",
+          "/inbox?address=notanaddress&after=0",
+          "/inbox?address=alice%40example.org",
+          "/inbox?address=alice%40example.org&after=abc",
+          "/inbox?address=alice%40example.org&after=-1",
+          "/inbox?after=0"
+        ] do
+      {status, body} = get_inbox_raw(c.port, path)
+      assert status == 400, "expected 400 for #{path}, got #{status}: #{inspect(body)}"
+      assert body["ok"] == false
+      assert is_binary(body["error"])
+    end
   end
 
   test "HTTP GET /inbox validates parameters and keeps health/send working", ctx do

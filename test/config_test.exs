@@ -700,6 +700,193 @@ defmodule PiDcBridge.ConfigTest do
     assert cfg.external_chat_ids == []
   end
 
+  test "parses external_chat_addresses from env, flag and config file", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+
+    assert {:ok, cfg} = Config.load([], base)
+    assert cfg.external_chat_addresses == []
+    refute Config.external_chat_address?(cfg, "alice@example.org")
+    refute Config.external_chat?(cfg, 42, "alice@example.org")
+
+    assert {:ok, cfg} =
+             Config.load(
+               [],
+               Map.put(
+                 base,
+                 "EXTERNAL_CHAT_ADDRESSES",
+                 " Alice@Example.ORG, bob@example.org\nalice@example.org "
+               )
+             )
+
+    assert cfg.external_chat_addresses == ["alice@example.org", "bob@example.org"]
+    assert Config.external_chat_address?(cfg, "ALICE@example.org")
+    assert Config.external_chat_address?(cfg, " bob@example.org ")
+    refute Config.external_chat_address?(cfg, "carol@example.org")
+    refute Config.external_chat_address?(cfg, nil)
+    refute Config.external_chat?(cfg, nil, nil)
+    assert Config.external_chat?(cfg, nil, "alice@example.org")
+
+    # JSON-list string (env/flag) is accepted too.
+    assert {:ok, cfg} =
+             Config.load(
+               [],
+               Map.put(
+                 base,
+                 "EXTERNAL_CHAT_ADDRESSES",
+                 "[\"Carol@Example.org\", \"dan@example.org\"]"
+               )
+             )
+
+    assert cfg.external_chat_addresses == ["carol@example.org", "dan@example.org"]
+
+    # Flag beats env.
+    assert {:ok, cfg} =
+             Config.load(
+               ["--external-chat-addresses", "flag@example.org"],
+               Map.put(base, "EXTERNAL_CHAT_ADDRESSES", "env@example.org")
+             )
+
+    assert cfg.external_chat_addresses == ["flag@example.org"]
+    assert Config.external_chat?(cfg, nil, "Flag@Example.Org")
+
+    # Config-file list (with case/dedup normalization) and kebab precedence path.
+    config_path = Path.join(tmp, "external-addr.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "external_chat_addresses" => [
+                 "File@Example.org",
+                 "file@example.org",
+                 "other@example.org"
+               ]
+             })
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop([
+        "DC_ADDR",
+        "DC_PASSWORD",
+        "DC_ALLOWLIST",
+        "DEFAULT_CWD",
+        "EXTERNAL_CHAT_ADDRESSES"
+      ])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.external_chat_addresses == ["file@example.org", "other@example.org"]
+
+    # Combined predicate: numeric id still matches independently.
+    assert {:ok, cfg} =
+             Config.load(
+               ["--external-chat-addresses", "alice@example.org", "--external-chat-ids", "42"],
+               base
+             )
+
+    assert Config.external_chat?(cfg, 42, "bob@example.org")
+    assert Config.external_chat?(cfg, 99, "alice@example.org")
+    refute Config.external_chat?(cfg, 99, "bob@example.org")
+  end
+
+  test "rejects invalid external_chat_addresses entries", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+
+    for bad <- [
+          "not-an-address",
+          "alice@example.org,nope",
+          "@example.org",
+          "alice@",
+          "a b@example.org",
+          "42"
+        ] do
+      assert {:error, msg} =
+               Config.load([], Map.put(base, "EXTERNAL_CHAT_ADDRESSES", bad)),
+             "expected error for #{inspect(bad)}"
+
+      assert msg =~ "invalid external chat address:", "for #{bad}: #{msg}"
+    end
+
+    config_path = Path.join(tmp, "bad-external-addr.json")
+    work = TestHelpers.work_dir(tmp)
+
+    for bad <- [["alice@example.org", "nope"], [42], [%{"a" => 1}]] do
+      assert :ok =
+               Config.write_file(config_path, %{
+                 "addr" => "bridge@example.org",
+                 "password" => "x",
+                 "allowlist" => "alice@example.org",
+                 "default_cwd" => work,
+                 "external_chat_addresses" => bad
+               })
+
+      env =
+        TestHelpers.base_env(tmp)
+        |> Map.drop([
+          "DC_ADDR",
+          "DC_PASSWORD",
+          "DC_ALLOWLIST",
+          "DEFAULT_CWD",
+          "EXTERNAL_CHAT_ADDRESSES"
+        ])
+        |> Map.put("PI_DC_CONFIG", config_path)
+
+      assert {:error, msg} = Config.load([], env), "expected error for #{inspect(bad)}"
+      assert msg =~ "invalid external chat address:"
+    end
+  end
+
+  test "legacy dc.send_control_* keys are lifted under flat keys", %{tmp: tmp} do
+    work = TestHelpers.work_dir(tmp)
+    config_path = Path.join(tmp, "legacy-send-control.json")
+
+    legacy = %{
+      "dc" => %{
+        "addr" => "legacy@example.org",
+        "password" => "pw",
+        "send_control_port" => 4571,
+        "send_control_bind" => "127.0.0.1",
+        "send_control_token" => "legacytok"
+      },
+      "allow" => ["alice@example.org"],
+      "projectCwd" => work,
+      "piBin" => TestHelpers.fake_pi_path()
+    }
+
+    assert :ok = Config.write_file(config_path, legacy)
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop([
+        "DC_ADDR",
+        "DC_PASSWORD",
+        "DC_ALLOWLIST",
+        "DEFAULT_CWD",
+        "PI_BIN",
+        "SEND_CONTROL_PORT",
+        "SEND_CONTROL_BIND",
+        "SEND_CONTROL_TOKEN"
+      ])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.send_control_port == 4571
+    assert cfg.send_control_bind == "127.0.0.1"
+    assert cfg.send_control_token == "legacytok"
+    assert cfg.external_chat_addresses == []
+
+    # Flat snake_case keys win over legacy dc.* keys.
+    flat = Map.merge(legacy, %{"send_control_port" => 4572, "send_control_token" => "flattok"})
+    assert :ok = Config.write_file(config_path, flat)
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.send_control_port == 4572
+    assert cfg.send_control_token == "flattok"
+    assert cfg.send_control_bind == "127.0.0.1"
+  end
+
   test "backup satisfies credentials without password", %{tmp: tmp} do
     backup = Path.join(tmp, "backup.tar")
     File.write!(backup, "backup")

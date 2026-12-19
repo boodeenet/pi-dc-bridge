@@ -26,11 +26,18 @@ type NotifyLevel = "high" | "low" | "none";
 type BridgeConfig = {
   url: string;
   token?: string;
-  chatId: number;
+  chatId?: number;
+  address?: string;
   pollMs: number;
   notify: NotifyLevel;
   longRunMs: number;
 };
+
+function parseAddress(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const address = value.trim().toLowerCase();
+  return address !== "" ? address : undefined;
+}
 
 const DEFAULT_URL = "http://127.0.0.1:4567";
 const DEFAULT_POLL_MS = 2000;
@@ -110,11 +117,30 @@ function loadConfig(): BridgeConfig | null {
     fileToken ||
     undefined;
 
-  const chatIdRaw =
-    firstEnv(["DELTACHAT_BRIDGE_CHAT_ID", "PI_DC_BRIDGE_CHAT_ID"]) ?? fileChatId;
+  const envAddress = parseAddress(
+    firstEnv(["DELTACHAT_BRIDGE_CHAT_ADDRESS", "PI_DC_BRIDGE_CHAT_ADDRESS"])
+  );
+  const envChatIdRaw = firstEnv(["DELTACHAT_BRIDGE_CHAT_ID", "PI_DC_BRIDGE_CHAT_ID"]);
+  const fileAddress =
+    parseAddress(file.address) ??
+    parseAddress(file.chat_address) ??
+    parseAddress(file.chatAddress);
 
-  const chatId = parsePositiveInt(chatIdRaw);
-  if (chatId === undefined) return null;
+  // Env takes precedence over the file as a source; within a source an
+  // address target wins over a chat-id target. Falling back to the file
+  // chat id happens only when env supplies neither target.
+  let address: string | undefined;
+  let chatId: number | undefined;
+  if (envAddress !== undefined) {
+    address = envAddress;
+  } else if (envChatIdRaw !== undefined) {
+    chatId = parsePositiveInt(envChatIdRaw);
+  } else if (fileAddress !== undefined) {
+    address = fileAddress;
+  } else {
+    chatId = parsePositiveInt(fileChatId);
+  }
+  if (address === undefined && chatId === undefined) return null;
 
   const pollMs =
     parsePositiveInt(firstEnv(["DELTACHAT_BRIDGE_POLL_MS", "PI_DC_BRIDGE_POLL_MS"])) ??
@@ -151,7 +177,7 @@ function loadConfig(): BridgeConfig | null {
   const url = String(rawUrl).trim().replace(/\/+$/, "");
   if (!url) return null;
 
-  return { url, token: token || undefined, chatId, pollMs, notify, longRunMs };
+  return { url, token: token || undefined, chatId, address, pollMs, notify, longRunMs };
 }
 
 function redact(message: string, token?: string): string {
@@ -249,7 +275,10 @@ export default function (pi: ExtensionAPI) {
   };
 
   const fetchInbox = async (cfg: BridgeConfig, afterSeq: number): Promise<any> => {
-    const url = `${cfg.url}/inbox?chat_id=${encodeURIComponent(String(cfg.chatId))}&after=${afterSeq}`;
+    const target = cfg.address
+      ? `address=${encodeURIComponent(cfg.address)}`
+      : `chat_id=${encodeURIComponent(String(cfg.chatId))}`;
+    const url = `${cfg.url}/inbox?${target}&after=${afterSeq}`;
     const headers = authHeaders(cfg);
     return await fetchJson(url, { method: "GET", headers }, "inbox");
   };
@@ -257,9 +286,12 @@ export default function (pi: ExtensionAPI) {
   const postReply = async (cfg: BridgeConfig, text: string): Promise<void> => {
     const headers = authHeaders(cfg);
     headers["content-type"] = "application/json";
+    const body = cfg.address
+      ? { address: cfg.address, text }
+      : { chat_id: cfg.chatId, text };
     await fetchJson(
       `${cfg.url}/send`,
-      { method: "POST", headers, body: JSON.stringify({ chat_id: cfg.chatId, text }) },
+      { method: "POST", headers, body: JSON.stringify(body) },
       "send"
     );
   };
@@ -348,7 +380,7 @@ export default function (pi: ExtensionAPI) {
 
     if (!config) {
       process.stderr.write(
-        "[deltachat-bridge] not configured: set DELTACHAT_BRIDGE_CHAT_ID and DELTACHAT_BRIDGE_URL or create ~/.pi/agent/deltachat-bridge.json\n"
+        "[deltachat-bridge] not configured: set DELTACHAT_BRIDGE_CHAT_ADDRESS or DELTACHAT_BRIDGE_CHAT_ID and DELTACHAT_BRIDGE_URL or create ~/.pi/agent/deltachat-bridge.json\n"
       );
       return;
     }

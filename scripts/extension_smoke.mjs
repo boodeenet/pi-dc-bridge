@@ -3,6 +3,7 @@
 // Runs a fake control API and a fake pi API, no real Delta Chat or model needed.
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -16,7 +17,10 @@ const state = {
   messages: [],
   failInbox: false,
   inboxRequests: [],
+  inboxQueries: [],
   sends: [],
+  forceNullChatId: false,
+  addressChatId: null,
 };
 
 const server = http.createServer((req, res) => {
@@ -25,6 +29,11 @@ const server = http.createServer((req, res) => {
 
   if (url.pathname === "/inbox" && req.method === "GET") {
     state.inboxRequests.push(Number(url.searchParams.get("after")));
+    state.inboxQueries.push({
+      chat_id: url.searchParams.get("chat_id"),
+      address: url.searchParams.get("address"),
+      after: url.searchParams.get("after"),
+    });
     if (!authorized) {
       res.writeHead(401, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
@@ -36,7 +45,13 @@ const server = http.createServer((req, res) => {
       return;
     }
     const after = Number(url.searchParams.get("after") ?? "0");
-    const chatId = Number(url.searchParams.get("chat_id"));
+    const chatIdParam = url.searchParams.get("chat_id");
+    const addressParam = url.searchParams.get("address");
+    const chatId = state.forceNullChatId
+      ? null
+      : addressParam !== null
+        ? state.addressChatId
+        : Number(chatIdParam);
     const messages = state.messages.filter((m) => m.seq > after);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ chat_id: chatId, epoch: state.epoch, messages }));
@@ -55,7 +70,13 @@ const server = http.createServer((req, res) => {
       const payload = JSON.parse(body);
       state.sends.push({ payload, authorized });
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, chat_id: payload.chat_id, message_id: state.sends.length }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          chat_id: payload.chat_id ?? state.addressChatId ?? null,
+          message_id: state.sends.length,
+        })
+      );
     });
     return;
   }
@@ -124,15 +145,39 @@ function createFakePi() {
   };
 }
 
+const TARGET_ENV_NAMES = [
+  "DELTACHAT_BRIDGE_CHAT_ID",
+  "PI_DC_BRIDGE_CHAT_ID",
+  "DELTACHAT_BRIDGE_CHAT_ADDRESS",
+  "PI_DC_BRIDGE_CHAT_ADDRESS",
+  "PI_DC_BRIDGE_URL",
+  "PI_DC_BRIDGE_TOKEN",
+  "PI_DC_BRIDGE_POLL_MS",
+  "PI_DC_BRIDGE_NOTIFY",
+  "PI_DC_BRIDGE_LONG_RUN_MS",
+  "PI_DC_BRIDGE_CONFIG",
+];
+
 function setEnv(baseUrl, overrides = {}) {
+  for (const key of TARGET_ENV_NAMES) delete process.env[key];
   process.env.DELTACHAT_BRIDGE_URL = baseUrl;
   process.env.DELTACHAT_BRIDGE_TOKEN = TOKEN;
-  process.env.DELTACHAT_BRIDGE_CHAT_ID = String(CHAT_ID);
   process.env.DELTACHAT_BRIDGE_POLL_MS = "25";
-  process.env.DELTACHAT_BRIDGE_CONFIG = path.join(
-    os.tmpdir(),
-    `deltachat-bridge-smoke-missing-${process.pid}.json`
-  );
+  process.env.DELTACHAT_BRIDGE_CONFIG =
+    overrides.configPath ||
+    path.join(os.tmpdir(), `deltachat-bridge-smoke-missing-${process.pid}.json`);
+
+  if (overrides.chatAddress !== undefined) {
+    process.env[overrides.chatAddressEnv || "DELTACHAT_BRIDGE_CHAT_ADDRESS"] =
+      overrides.chatAddress;
+  }
+  if (overrides.chatId !== undefined) {
+    if (overrides.chatId !== null) {
+      process.env[overrides.chatIdEnv || "DELTACHAT_BRIDGE_CHAT_ID"] = String(overrides.chatId);
+    }
+  } else if (overrides.chatAddress === undefined) {
+    process.env.DELTACHAT_BRIDGE_CHAT_ID = String(CHAT_ID);
+  }
 
   for (const key of ["DELTACHAT_BRIDGE_NOTIFY", "DELTACHAT_BRIDGE_LONG_RUN_MS"]) {
     delete process.env[key];
@@ -151,7 +196,42 @@ function resetServer(epoch, messages = []) {
   state.messages = messages;
   state.failInbox = false;
   state.inboxRequests.length = 0;
+  state.inboxQueries.length = 0;
   state.sends.length = 0;
+  state.forceNullChatId = false;
+  state.addressChatId = null;
+}
+
+let configCounter = 0;
+function writeConfigFile(obj) {
+  const p = path.join(
+    os.tmpdir(),
+    `deltachat-bridge-smoke-config-${process.pid}-${++configCounter}.json`
+  );
+  fs.writeFileSync(p, JSON.stringify(obj));
+  return p;
+}
+
+async function exerciseTarget(mod, baseUrl, { label, envOverrides = {}, epoch, forceNullChatId = false, text }) {
+  const question = text || `${label} question`;
+  const reply = `${label} reply`;
+  setEnv(baseUrl, envOverrides);
+  resetServer(epoch, [{ seq: 1, msg_id: 401, text: question, sender: "alice@example.org" }]);
+  state.forceNullChatId = forceNullChatId;
+  const fake = createFakePi();
+  mod.default(fake.pi);
+  await fake.emit("session_start");
+  await waitFor(() => fake.injections.some((i) => i.text === question), `${label} injection`);
+  const queries = state.inboxQueries.map((q) => ({ ...q }));
+  await fake.emit("agent_start");
+  await fake.emit("message_end", {
+    message: { role: "assistant", content: [{ type: "text", text: reply }] },
+  });
+  await fake.emit("agent_settled", {});
+  await waitFor(() => state.sends.length === 1, `${label} reply send`);
+  const sends = state.sends.map((s) => ({ payload: { ...s.payload }, authorized: s.authorized }));
+  await fake.emit("session_shutdown", {});
+  return { fake, queries, sends, reply };
 }
 
 async function main() {
@@ -346,6 +426,159 @@ async function main() {
     await sleep(90);
     assert.equal(state.sends.length, 1, "none must not notify terminal runs");
     await c.emit("session_shutdown", {});
+
+    // ---------------------------------------------------------------------
+    // Scenario D: address-targeted polling/sending (env), null chat_id accepted
+    // ---------------------------------------------------------------------
+    {
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: "address env",
+        epoch: "epoch-addr-env",
+        forceNullChatId: true,
+        envOverrides: { chatId: null, chatAddress: "Alice@Example.ORG" },
+      });
+      assert.ok(r.queries.length >= 1);
+      assert.equal(r.queries[0].address, "alice@example.org");
+      assert.equal(r.queries[0].chat_id, null);
+      assert.equal(r.sends[0].payload.address, "alice@example.org");
+      assert.equal(r.sends[0].payload.chat_id, undefined);
+      assert.equal(r.sends[0].payload.text, r.reply);
+      assert.equal(r.sends[0].authorized, true);
+    }
+
+    // Within env, address wins over chat_id when both are set.
+    {
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: "address wins in env",
+        epoch: "epoch-addr-both-env",
+        envOverrides: { chatId: 99, chatAddress: "Both@Example.Org" },
+      });
+      assert.equal(r.queries[0].address, "both@example.org");
+      assert.equal(r.queries[0].chat_id, null);
+      assert.equal(r.sends[0].payload.address, "both@example.org");
+      assert.equal(r.sends[0].payload.chat_id, undefined);
+    }
+
+    // PI_DC_BRIDGE_CHAT_ADDRESS alias.
+    {
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: "address alias env",
+        epoch: "epoch-addr-alias",
+        envOverrides: {
+          chatId: null,
+          chatAddress: "Alias@Example.Org",
+          chatAddressEnv: "PI_DC_BRIDGE_CHAT_ADDRESS",
+        },
+      });
+      assert.equal(r.queries[0].address, "alias@example.org");
+      assert.equal(r.sends[0].payload.address, "alias@example.org");
+    }
+
+    // File address keys: address, chat_address, chatAddress.
+    for (const [key, expected] of [
+      ["address", "bob@example.org"],
+      ["chat_address", "carol@example.org"],
+      ["chatAddress", "dan@example.org"],
+    ]) {
+      const cfgPath = writeConfigFile({
+        url: baseUrl,
+        token: TOKEN,
+        poll_ms: 25,
+        [key]: expected.toUpperCase(),
+      });
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: `file ${key}`,
+        epoch: `epoch-file-${key}`,
+        envOverrides: { chatId: null, configPath: cfgPath },
+      });
+      assert.equal(r.queries[0].address, expected, `file key ${key}`);
+      assert.equal(r.sends[0].payload.address, expected);
+      assert.equal(r.sends[0].payload.chat_id, undefined);
+    }
+
+    // Within file, address wins over chat_id.
+    {
+      const cfgPath = writeConfigFile({
+        url: baseUrl,
+        token: TOKEN,
+        poll_ms: 25,
+        address: "FileBoth@Example.Org",
+        chat_id: 77,
+      });
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: "address wins in file",
+        epoch: "epoch-file-both",
+        envOverrides: { chatId: null, configPath: cfgPath },
+      });
+      assert.equal(r.queries[0].address, "fileboth@example.org");
+      assert.equal(r.sends[0].payload.chat_id, undefined);
+    }
+
+    // Mixed precedence: env chat_id beats file address (env over file source).
+    {
+      const cfgPath = writeConfigFile({
+        url: baseUrl,
+        token: TOKEN,
+        poll_ms: 25,
+        address: "fileonly@example.org",
+      });
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: "env chat_id over file address",
+        epoch: "epoch-mixed1",
+        envOverrides: { chatId: CHAT_ID, configPath: cfgPath },
+      });
+      assert.equal(r.queries[0].chat_id, String(CHAT_ID));
+      assert.equal(r.queries[0].address, null);
+      assert.equal(r.sends[0].payload.chat_id, CHAT_ID);
+      assert.equal(r.sends[0].payload.address, undefined);
+    }
+
+    // Mixed precedence: env address beats file chat_id.
+    {
+      const cfgPath = writeConfigFile({
+        url: baseUrl,
+        token: TOKEN,
+        poll_ms: 25,
+        chat_id: 77,
+      });
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: "env address over file chat_id",
+        epoch: "epoch-mixed2",
+        envOverrides: { chatId: null, chatAddress: "EnvWins@Example.Org", configPath: cfgPath },
+      });
+      assert.equal(r.queries[0].address, "envwins@example.org");
+      assert.equal(r.sends[0].payload.address, "envwins@example.org");
+    }
+
+    // Chat-ID fallback still works when no address is configured anywhere.
+    {
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: "chat id fallback",
+        epoch: "epoch-fallback",
+        envOverrides: { chatId: CHAT_ID },
+      });
+      assert.equal(r.queries[0].chat_id, String(CHAT_ID));
+      assert.equal(r.queries[0].address, null);
+      assert.equal(r.sends[0].payload.chat_id, CHAT_ID);
+    }
+
+    // Not configured: stderr mentions both CHAT_ADDRESS and CHAT_ID.
+    {
+      setEnv(baseUrl, { chatId: null });
+      resetServer("epoch-not-configured");
+      const nc = createFakePi();
+      mod.default(nc.pi);
+      const before = stderrLines.length;
+      await nc.emit("session_start");
+      await waitFor(
+        () => stderrLines.slice(before).some((l) => l.includes("not configured")),
+        "not-configured stderr"
+      );
+      const line = stderrLines.slice(before).find((l) => l.includes("not configured"));
+      assert.ok(line.includes("CHAT_ADDRESS"), line);
+      assert.ok(line.includes("CHAT_ID"), line);
+      await nc.emit("session_shutdown", {});
+    }
 
     assert.ok(
       stderrLines.every((line) => !line.includes(TOKEN)),

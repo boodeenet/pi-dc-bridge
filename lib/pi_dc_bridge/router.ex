@@ -126,7 +126,7 @@ defmodule PiDcBridge.Router do
       if allowed do
         DCClient.markseen(state.dc, account_id, [message["id"]])
 
-        if Config.external_chat_id?(state.config, chat_id) do
+        if Config.external_chat?(state.config, chat_id, address) do
           route_external(state, chat_id, message, address)
         else
           settings = Config.chat_settings(state.config, chat_id, address)
