@@ -120,6 +120,22 @@ defmodule PiDcBridge.InboxTest do
     assert Inbox.fetch(inbox, 99, 0).messages == []
   end
 
+  test "registers runtime external chat ids and addresses" do
+    inbox = start_inbox()
+
+    refute Inbox.registered_external?(inbox, 10, "alice@example.org")
+    assert :ok = Inbox.register(inbox, {:chat_id, 10})
+    assert :ok = Inbox.register(inbox, {:address, " Alice@Example.ORG "})
+    assert Inbox.registered_external?(inbox, 10, nil)
+    assert Inbox.registered_external?(inbox, "10", nil)
+    assert Inbox.registered_external?(inbox, nil, "alice@example.org")
+    assert Inbox.registered_external?(inbox, 99, "ALICE@example.org")
+    refute Inbox.registered_external?(inbox, 99, "bob@example.org")
+    refute Inbox.registered_external?(inbox, nil, nil)
+    assert {:error, :invalid_address} = Inbox.register(inbox, {:address, "  "})
+    assert {:error, :invalid_target} = Inbox.register(inbox, :bogus)
+  end
+
   test "two inbox instances have different epochs" do
     a = start_inbox()
     b = start_inbox()
@@ -243,6 +259,63 @@ defmodule PiDcBridge.InboxTest do
       assert body["ok"] == false
       assert is_binary(body["error"])
     end
+  end
+
+  test "HTTP POST /inbox/register registers targets, enforces auth and validates", ctx do
+    inbox = start_inbox()
+    c = start_control(ctx, inbox, %{"SEND_CONTROL_TOKEN" => "tok-reg"})
+
+    post_register = fn payload, headers ->
+      body = if is_binary(payload), do: payload, else: Json.encode!(payload)
+
+      {status, response_body} =
+        TestHelpers.http_request(c.port, "POST", "/inbox/register", body, headers)
+
+      {status, Json.decode(response_body)}
+    end
+
+    auth = [{"authorization", "Bearer tok-reg"}]
+
+    {status, _} = post_register.(%{"chat_id" => 10}, [])
+    assert status == 401
+
+    {status, _} = post_register.(%{"chat_id" => 10}, [{"authorization", "Bearer wrong"}])
+    assert status == 401
+
+    {status, body} = post_register.(%{"chat_id" => 15}, auth)
+    assert status == 200
+    assert body == %{"ok" => true, "chat_id" => 15}
+    assert Inbox.registered_external?(inbox, 15, nil)
+
+    {status, body} = post_register.(%{"address" => " Alice@Example.ORG "}, auth)
+    assert status == 200
+    assert body == %{"ok" => true, "address" => "alice@example.org"}
+    assert Inbox.registered_external?(inbox, nil, "alice@example.org")
+
+    for payload <- [
+          %{"chat_id" => 10, "address" => "alice@example.org"},
+          %{},
+          %{"chat_id" => "abc"},
+          %{"chat_id" => 0},
+          %{"address" => ""},
+          %{"address" => "not-an-address"}
+        ] do
+      {status, response} = post_register.(payload, auth)
+      assert status == 400, "expected 400 for #{inspect(payload)}, got #{status}"
+      assert response["ok"] == false
+      assert is_binary(response["error"])
+    end
+
+    {status, _} = post_register.("{not json", auth)
+    assert status == 400
+
+    {status, _} = post_register.(%{"chat_id" => 16}, [])
+    assert status == 401
+
+    {status, _} = TestHelpers.http_request(c.port, "GET", "/inbox/register", "", auth)
+    assert status == 404
+
+    refute inspect(Inbox.fetch(inbox, 10, 0)) =~ "tok-reg"
   end
 
   test "HTTP GET /inbox validates parameters and keeps health/send working", ctx do

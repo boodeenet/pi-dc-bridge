@@ -238,6 +238,23 @@ defmodule PiDcBridge.SendControl do
     handle_inbox_query(query, headers, dc, config, inbox)
   end
 
+  defp dispatch("POST", "/inbox/register", headers, body, _dc, config, inbox) do
+    with :ok <- authorize(headers, config),
+         {:ok, payload} <- decode_payload(body),
+         {:ok, target} <- parse_register_target(payload),
+         :ok <- register_external(inbox, target) do
+      response =
+        case target do
+          {:chat_id, chat_id} -> %{"ok" => true, "chat_id" => chat_id}
+          {:address, address} -> %{"ok" => true, "address" => address}
+        end
+
+      {200, response}
+    else
+      {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
+    end
+  end
+
   defp dispatch("POST", "/send", headers, body, dc, config, _inbox) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
@@ -335,14 +352,55 @@ defmodule PiDcBridge.SendControl do
 
   defp parse_chat_id_param(params) do
     case Map.get(params, "chat_id") do
-      nil ->
-        {:error, 400, "missing chat_id"}
+      nil -> {:error, 400, "missing chat_id"}
+      value -> parse_chat_id_value(value)
+    end
+  end
 
-      value ->
-        case Integer.parse(String.trim(value)) do
-          {id, ""} when id > 0 -> {:ok, id}
-          _ -> {:error, 400, "invalid chat_id"}
+  defp parse_chat_id_value(value) when is_integer(value) and value > 0, do: {:ok, value}
+
+  defp parse_chat_id_value(value) when is_binary(value) do
+    case Integer.parse(String.trim(value)) do
+      {id, ""} when id > 0 -> {:ok, id}
+      _ -> {:error, 400, "invalid chat_id"}
+    end
+  end
+
+  defp parse_chat_id_value(_value), do: {:error, 400, "invalid chat_id"}
+
+  defp parse_register_target(payload) do
+    has_chat_id = Map.has_key?(payload, "chat_id")
+    has_address = Map.has_key?(payload, "address")
+
+    cond do
+      has_chat_id and has_address ->
+        {:error, 400, "ambiguous target: specify exactly one of chat_id or address"}
+
+      has_chat_id ->
+        case parse_chat_id_value(Map.get(payload, "chat_id")) do
+          {:ok, chat_id} -> {:ok, {:chat_id, chat_id}}
+          {:error, _status, _message} = error -> error
         end
+
+      has_address ->
+        case parse_address_param(Map.get(payload, "address")) do
+          {:ok, address} -> {:ok, {:address, address}}
+          {:error, _status, _message} = error -> error
+        end
+
+      true ->
+        {:error, 400, "missing chat_id or address"}
+    end
+  end
+
+  defp register_external(inbox, target) do
+    try do
+      case Inbox.register(inbox, target) do
+        :ok -> :ok
+        {:error, _reason} -> {:error, 400, "invalid target"}
+      end
+    catch
+      _kind, _reason -> {:error, 500, "inbox unavailable"}
     end
   end
 

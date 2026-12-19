@@ -267,6 +267,8 @@ export default function (pi: ExtensionAPI) {
   let runExternal = false;
   let lastPollError: string | null = null;
   let lastInjectError: string | null = null;
+  let registered = false;
+  let lastRegisterError: string | null = null;
 
   const authHeaders = (cfg: BridgeConfig): Record<string, string> => {
     const headers: Record<string, string> = {};
@@ -281,6 +283,30 @@ export default function (pi: ExtensionAPI) {
     const url = `${cfg.url}/inbox?${target}&after=${afterSeq}`;
     const headers = authHeaders(cfg);
     return await fetchJson(url, { method: "GET", headers }, "inbox");
+  };
+
+  const registerExternal = async (cfg: BridgeConfig): Promise<void> => {
+    if (registered) return;
+
+    const headers = authHeaders(cfg);
+    headers["content-type"] = "application/json";
+    const body = cfg.address ? { address: cfg.address } : { chat_id: cfg.chatId };
+
+    try {
+      await fetchJson(
+        `${cfg.url}/inbox/register`,
+        { method: "POST", headers, body: JSON.stringify(body) },
+        "register"
+      );
+      registered = true;
+      lastRegisterError = null;
+    } catch (error) {
+      const detail = failureDetail(error, cfg.token);
+      if (detail !== lastRegisterError) {
+        lastRegisterError = detail;
+        logFailure("register failed", error, cfg.token);
+      }
+    }
   };
 
   const postReply = async (cfg: BridgeConfig, text: string): Promise<void> => {
@@ -313,6 +339,7 @@ export default function (pi: ExtensionAPI) {
 
         if (lastEpoch === null) {
           lastEpoch = epoch;
+          await registerExternal(cfg);
           break;
         }
 
@@ -321,9 +348,12 @@ export default function (pi: ExtensionAPI) {
           lastEpoch = epoch;
           after = 0;
           response = null;
+          registered = false;
+          await registerExternal(cfg);
           continue;
         }
 
+        await registerExternal(cfg);
         break;
       }
 
