@@ -27,19 +27,43 @@ defmodule PiDcBridge.DCClient do
   @spec call(GenServer.server(), String.t(), list(), timeout()) ::
           {:ok, term()} | {:error, term()}
   def call(client \\ __MODULE__, method, params \\ [], timeout \\ @default_timeout) do
-    GenServer.call(client, {:request, method, params}, timeout)
+    try do
+      GenServer.call(client, {:request, method, params}, timeout)
+    catch
+      :exit, reason -> {:error, reason}
+    end
   end
 
   def subscribe(client \\ __MODULE__) do
-    GenServer.call(client, {:subscribe, self()})
+    try do
+      GenServer.call(client, {:subscribe, self()})
+    catch
+      :exit, reason -> {:error, reason}
+    end
+  end
+
+  def subscribe_async(client \\ __MODULE__, pid \\ nil) do
+    try do
+      GenServer.cast(client, {:subscribe, pid || self()})
+    catch
+      :exit, _reason -> :ok
+    end
   end
 
   def unsubscribe(client \\ __MODULE__) do
-    GenServer.call(client, {:unsubscribe, self()})
+    try do
+      GenServer.call(client, {:unsubscribe, self()})
+    catch
+      :exit, reason -> {:error, reason}
+    end
   end
 
   def account_id(client \\ __MODULE__) do
-    GenServer.call(client, :account_id)
+    try do
+      GenServer.call(client, :account_id)
+    catch
+      :exit, reason -> {:error, reason}
+    end
   end
 
   def send_message(client \\ __MODULE__, account_id, chat_id, text, opts \\ []) do
@@ -158,11 +182,19 @@ defmodule PiDcBridge.DCClient do
     {:reply, :ok, %{state | subscribers: MapSet.put(state.subscribers, pid)}}
   end
 
+
   def handle_call({:unsubscribe, pid}, _from, state) do
     {:reply, :ok, %{state | subscribers: MapSet.delete(state.subscribers, pid)}}
   end
 
   def handle_call(:account_id, _from, state), do: {:reply, state.account_id, state}
+
+  @impl true
+  def handle_cast({:subscribe, pid}, state) when is_pid(pid) do
+    {:noreply, %{state | subscribers: MapSet.put(state.subscribers, pid)}}
+  end
+
+  def handle_cast(_other, state), do: {:noreply, state}
 
   @impl true
   def handle_info({port, {:data, data}}, %{port: port} = state) do
@@ -180,29 +212,29 @@ defmodule PiDcBridge.DCClient do
 
   def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
     Logger.error("deltachat rpc server exited status=#{status}")
-
-    Enum.each(state.pending, fn
-      {_id, %{kind: :call, from: from}} ->
-        GenServer.reply(from, {:error, {:dc_exited, status}})
-
-      _ ->
-        :ok
-    end)
-
+    state = fail_pending_and_queue(state, {:error, {:dc_exited, status}})
     {:stop, {:dc_port_exited, status}, state}
   end
 
   def handle_info(_other, state), do: {:noreply, state}
 
+  defp fail_pending_and_queue(state, reply) do
+    Enum.each(state.pending, fn
+      {_id, %{kind: :call, from: from}} -> GenServer.reply(from, reply)
+      _ -> :ok
+    end)
+
+    Enum.each(:queue.to_list(state.queue), fn
+      {from, _method, _params} -> GenServer.reply(from, reply)
+      _ -> :ok
+    end)
+
+    %{state | pending: %{}, queue: :queue.new(), busy: false}
+  end
+
   @impl true
   def terminate(_reason, state) do
-    Enum.each(state.pending, fn
-      {_id, %{kind: :call, from: from}} ->
-        GenServer.reply(from, {:error, :dc_stopped})
-
-      _ ->
-        :ok
-    end)
+    _ = fail_pending_and_queue(state, {:error, :dc_stopped})
 
     if state.port && Port.info(state.port) do
       try do

@@ -170,6 +170,45 @@ defmodule PiDcBridge.DCClientTest do
     end)
   end
 
+  test "call after DC stop returns error tuple", %{tmp: tmp} do
+    cfg = TestHelpers.make_config(tmp)
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+    assert DCClient.account_id(dc) == 1
+    GenServer.stop(dc)
+    Process.sleep(50)
+    assert {:error, _} = DCClient.call(dc, "get_message", [1, 1])
+    assert {:error, _} = DCClient.account_id(dc)
+    assert {:error, _} = DCClient.subscribe(dc)
+    assert {:error, _} = DCClient.unsubscribe(dc)
+    assert :ok = DCClient.subscribe_async(dc, self())
+  end
+
+  test "pending and queued callers both receive errors when DC stops", %{tmp: tmp, log: log} do
+    TestHelpers.put_env(%{
+      "FAKE_DC_DELAY_METHODS" => "send_msg",
+      "FAKE_DC_DELAY_MS" => "800"
+    })
+
+    cfg = TestHelpers.make_config(tmp)
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+    assert DCClient.account_id(dc) == 1
+
+    t1 = Task.async(fn -> DCClient.send_message(dc, 1, 10, "first") end)
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(TestHelpers.log_entries(log), &(&1["method"] == "send_msg"))
+    end)
+
+    t2 = Task.async(fn -> DCClient.send_message(dc, 1, 10, "second") end)
+
+    TestHelpers.wait_until!(fn -> :queue.len(:sys.get_state(dc).queue) == 1 end)
+
+    GenServer.stop(dc)
+
+    assert {:error, _} = Task.await(t1, 3_000)
+    assert {:error, _} = Task.await(t2, 3_000)
+  end
+
   test "returns RPC errors to caller", %{tmp: tmp} do
     TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_message"})
     cfg = TestHelpers.make_config(tmp)
