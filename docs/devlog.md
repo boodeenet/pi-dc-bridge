@@ -9,8 +9,24 @@ deployment.
 
 ## Active milestone
 
-None. Freeze the next milestone here with its acceptance criteria and
-out-of-scope list before editing.
+### Release candidate hardening (2026-12-20)
+
+Acceptance criteria:
+
+- rc.d script defines commands before `run_rc_command`; public docs use neutral service user.
+- Router startup does not block on slow DC setup; DC and pi client exits return errors instead of crashing Chat; DC queued calls are failed on exit.
+- Send control rejects address-derived group chats, rejects ambiguous targets, and bounds outbound text; `/health` auth behavior matches docs.
+- External attachments produce clear feedback instead of silent drop.
+- Config has no atom leak, accepts `--ack`, validates `send_control_bind`, and rejects non-positive external chat ids.
+- Pi non-text updates do not duplicate message text; tool-only runs finalize progress; poll errors back off.
+- Extension stops in-flight work after shutdown; inbox persistence creates private temp files before writing.
+- All regressions covered by tests; `mix test` and extension smoke pass.
+
+Out of scope:
+
+- Address-keyed external routing for group chats (needs product decision).
+- Attachment support or progress streaming for external sessions.
+- Log rotation and release deployment automation.
 
 ## Deferred
 
