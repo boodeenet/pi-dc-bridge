@@ -19,6 +19,10 @@ out-of-scope list before editing.
 
 ## Done
 
+### 2026-12-20
+
+- Runtime external registrations: 5 minute TTL refreshed by `POST /inbox/register`, persisted to `data_dir/external_registrations.json` (mode `0600`) and reloaded across bridge restarts; `POST /inbox/unregister`; extension refreshes at most once per minute and unregisters on `session_shutdown`.
+
 ### 2026-12-19
 
 - M11: external tmux/TUI pi session integration: external chat routing into
