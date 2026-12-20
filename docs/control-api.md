@@ -7,7 +7,7 @@ lock directly.
 
 ## Authentication
 
-When `send_control_token` is set, every route requires one of:
+When `send_control_token` is set, every route except `GET /health` requires one of:
 
 - `Authorization: Bearer <token>`
 - `x-bridge-token: <token>`
@@ -20,7 +20,7 @@ returned in responses.
 
 ### `GET /health`
 
-Always available without auth side effects beyond the token check.
+Always available without authentication, even when `send_control_token` is set. All other routes require auth when a token is configured.
 
 ```sh
 curl -sS http://127.0.0.1:4567/health
@@ -46,9 +46,18 @@ curl -sS -H 'content-type: application/json' \
   http://127.0.0.1:4567/send
 ```
 
-- Target is `chat_id` (integer or numeric string) or `address`.
+- Target is `chat_id` (integer or numeric string) or `address` — exactly
+  one must be supplied. Supplying both returns `400` with
+  `ambiguous target: specify exactly one of chat_id or address`.
+- Group chats are rejected when allowlisting is derived from a contact
+  address: a `chat_id` target must be a `Single` chat whose (non-self)
+  contact address is allowlisted. A numeric chat id explicitly in the
+  allowlist is permitted directly, including for groups.
 - `text` is required unless a `file` is given. `file` must be an absolute,
   readable, regular file within `max_attachment_bytes`.
+- Text longer than `max_reply_chars` is truncated to that many characters
+  plus a `… (truncated)` suffix before sending; log lines and the
+  `chars` telemetry measurement reflect the truncated text actually sent.
 - Responses: `200` with
   `{"ok":true,"chat_id":<id>,"message_id":<id>}` plus `filename` and `bytes`
   for file sends; `400` for malformed requests/files; `401` for bad auth;
@@ -195,7 +204,10 @@ Behavior:
 - An unavailable inbox process returns `500` (`inbox unavailable`) without
   killing the listener.
 - `/health` and `/send` behavior is unchanged.
-- Out of scope for external chats: progress edits/streaming and attachments.
+- Attachments to external chats are not pushed to the inbox: the router
+  marks the message seen and replies `attachments are not supported in
+  external chats`. Progress edits/streaming for external chats remain out
+  of scope.
 
 ## External pi extension (tmux/TUI)
 

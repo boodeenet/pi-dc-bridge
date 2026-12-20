@@ -95,7 +95,7 @@ and logs.
 | `--max-attachment-bytes` | `MAX_ATTACHMENT_BYTES` | `max_attachment_bytes` | `10485760` | Positive integer max size for inbound attachments and outbound `/send` files (legacy alias `maxAttachmentBytes`) |
 | `--steer-mode` | `STEER_MODE` | `steer_mode` | `steer` | `steer`, `follow_up`, or `queue` |
 | `--send-control-port` | `SEND_CONTROL_PORT` | `send_control_port` | `4567` | `0` disables the local control endpoint |
-| `--send-control-bind` | `SEND_CONTROL_BIND` | `send_control_bind` | `127.0.0.1` | Bind address for the control endpoint |
+| `--send-control-bind` | `SEND_CONTROL_BIND` | `send_control_bind` | `127.0.0.1` | Bind address for the control endpoint (must be a valid IP address) |
 | `--send-control-token` | `SEND_CONTROL_TOKEN` | `send_control_token` | | Optional bearer/`x-bridge-token` secret |
 | `--metrics-port` | `METRICS_PORT` | `metrics_port` | `0` | Prometheus metrics port; `0` disables the metrics endpoint |
 | `--metrics-bind` | `METRICS_BIND` | `metrics_bind` | `127.0.0.1` | Bind address for the metrics endpoint (loopback by default) |
@@ -141,16 +141,18 @@ Example `config.json` (keep it mode `0600`; it may contain the password):
 ```
 
 Validation fails with specific messages for missing `addr`, missing
-`password`/`backup`, bad executable/backup/cwd/data paths, and an empty
-allowlist. `commands` may be a list or a comma/newline string; each token is
+`password`/`backup`, bad executable/backup/cwd/data paths, an empty
+allowlist, and invalid `send_control_bind`/`metrics_bind` values (each must
+parse as an IP address). `commands` may be a list or a comma/newline string; each token is
 lowercased, must start with `/`, must be a built-in command, and the list must
 be non-empty. `chats` must be an object keyed by a numeric chat id or an
 address (trimmed/lowercased); each value may only set `cwd` (an existing
 directory), `mode` (`steer`, `follow_up`, or `queue`), and `commands` (a
 subset of the global `commands`). Per-chat precedence is numeric chat-id
 entry, then address entry, then `default_cwd`/`steer_mode`/global `commands`
-(per field). `external_chat_ids` accepts a comma/newline string or a list and
-rejects non-integer entries. `external_chat_addresses` accepts a
+(per field). `external_chat_ids` accepts a comma/newline string or a list,
+deduplicates entries, and rejects non-integer or non-positive entries
+with `invalid external chat id: ...`. `external_chat_addresses` accepts a
 comma/newline string (or JSON list string) or a list, trims/lowercases and
 deduplicates entries, and rejects invalid entries with
 `invalid external chat address: ...`. Editing
@@ -210,7 +212,9 @@ are ignored.
   bounded in-memory inbox keyed by the actual chat id instead of starting a
   `Chat`, pi port or session. Runtime registrations have a 5 minute TTL,
   refresh on extension polls, persist in `data_dir/external_registrations.json`,
-  and are removed on extension shutdown (or expire if pi dies). The allowlist
+  and are removed on extension shutdown (or expire if pi dies). External
+  messages with attachments are not pushed to the inbox; the bridge replies
+  `attachments are not supported in external chats` instead. The allowlist
   (checked first) and command gating are unchanged for normal chats. See
   [docs/control-api.md](docs/control-api.md) for `GET /inbox` (by `chat_id` or
   by `address`), `POST /inbox/register`, `POST /inbox/unregister`, and the pi
@@ -280,8 +284,11 @@ SMOKE_CHAT_ID=42 DC_ADDR=bridge@example.org DC_PASSWORD='...' \
 ## Outbound send control path
 
 When `send_control_port` is non-zero the bridge serves a small HTTP endpoint on
-the bind address (`127.0.0.1` by default). It reuses the running `DCClient`
-process, so it never fights the Delta Chat account lock.
+the bind address (`127.0.0.1` by default; `send_control_bind` must be a valid
+IP address). It reuses the running `DCClient` process, so it never fights the
+Delta Chat account lock. `GET /health` is unauthenticated even when
+`send_control_token` is set; every other route requires the token when one is
+configured.
 
 ```sh
 curl -sS http://127.0.0.1:4567/health
@@ -431,9 +438,13 @@ curl -sS http://127.0.0.1:9100/metrics
 
 `scripts/control_send.sh <port> <chat_id> <text>` wraps the same call. Targets
 must be in the allowlist: numeric chat ids only when that id is allowlisted or
-the chat is a single chat whose contact address is allowlisted; addresses only
-when listed in the allowlist and known as a contact. Groups are rejected unless
-their numeric chat id is explicitly allowlisted. Sends are logged with the
+the chat is a single (`chatType`) chat whose contact address is allowlisted;
+addresses only when listed in the allowlist and known as a contact. Groups are
+rejected unless their numeric chat id is explicitly allowlisted. Supplying
+both `chat_id` and `address` to `/send` is rejected as ambiguous (`400`).
+Outbound text longer than `max_reply_chars` is truncated (with a
+`… (truncated)` suffix) before sending, and log/telemetry `chars`
+reflect the truncated text. Sends are logged with the
 chat id, message id and character count (plus `filename`/`bytes` for file sends),
 never with the token, message body, or file contents. Outbound telemetry
 `[:pi_dc_bridge, :send, :outbound]` measurements are `%{chars, bytes}` (bytes is
