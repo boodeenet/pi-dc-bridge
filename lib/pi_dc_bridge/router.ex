@@ -171,7 +171,19 @@ defmodule PiDcBridge.Router do
 
         if Config.external_chat?(state.config, chat_id, address) or
              Inbox.registered_external?(state.inbox, chat_id, address) do
-          route_external(state, chat_id, message, address)
+          if has_attachment do
+            case DCClient.send_message(
+                   state.dc,
+                   account_id,
+                   chat_id,
+                   "attachments are not supported in external chats"
+                 ) do
+              {:ok, _} -> :ok
+              {:error, reason} -> Logger.warning("could not send external attachment feedback chat_id=#{chat_id}: #{inspect(reason)}")
+            end
+          else
+            route_external(state, chat_id, message, address)
+          end
         else
           settings = Config.chat_settings(state.config, chat_id, address)
 

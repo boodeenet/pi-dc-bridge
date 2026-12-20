@@ -77,6 +77,38 @@ defmodule PiDcBridge.ExternalRoutingTest do
     refute File.exists?(ctx.pi_log)
   end
 
+  test "external attachment gets feedback, is not pushed, and starts no Chat/pi", ctx do
+    stack = start_stack(ctx, %{"EXTERNAL_CHAT_IDS" => "15"})
+
+    payload =
+      TestHelpers.incoming(15, 730, "see attached", "alice@example.org",
+        file: "/tmp/pic.png",
+        filename: "pic.png",
+        mime: "image/png",
+        file_size: 3,
+        file_content: "abc"
+      )
+
+    TestHelpers.write_incoming(ctx.incoming, payload)
+
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, fn e ->
+        e["method"] == "send_msg" and hd(tl(e["params"])) == 15 and
+          List.last(e["params"])["text"] == "attachments are not supported in external chats"
+      end)
+    end)
+
+    Process.sleep(150)
+    assert Inbox.fetch(stack.inbox, 15, 0).messages == []
+    assert chat_pid(15) == nil
+    assert DynamicSupervisor.which_children(PiDcBridge.ChatSupervisor) == []
+    refute File.exists?(ctx.pi_log)
+
+    assert Enum.any?(TestHelpers.log_entries(ctx.dc_log), fn e ->
+             e["method"] == "markseen_msgs" and List.last(e["params"]) == [730]
+           end)
+  end
+
   test "router startup does not block on suspended DC and subscribes after resume", ctx do
     cfg = TestHelpers.make_config(ctx.tmp, %{"EXTERNAL_CHAT_IDS" => "15"})
     {:ok, inbox} = Inbox.start_link(name: nil)
