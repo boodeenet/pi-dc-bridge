@@ -9,24 +9,8 @@ deployment.
 
 ## Active milestone
 
-### Release candidate hardening (2026-12-20)
-
-Acceptance criteria:
-
-- rc.d script defines commands before `run_rc_command`; public docs use neutral service user.
-- Router startup does not block on slow DC setup; DC and pi client exits return errors instead of crashing Chat; DC queued calls are failed on exit.
-- Send control rejects address-derived group chats, rejects ambiguous targets, and bounds outbound text; `/health` auth behavior matches docs.
-- External attachments produce clear feedback instead of silent drop.
-- Config has no atom leak, accepts `--ack`, validates `send_control_bind`, and rejects non-positive external chat ids.
-- Pi non-text updates do not duplicate message text; tool-only runs finalize progress; poll errors back off.
-- Extension stops in-flight work after shutdown; inbox persistence creates private temp files before writing.
-- All regressions covered by tests; `mix test` and extension smoke pass.
-
-Out of scope:
-
-- Address-keyed external routing for group chats (needs product decision).
-- Attachment support or progress streaming for external sessions.
-- Log rotation and release deployment automation.
+None. Freeze the next milestone here with its acceptance criteria and
+out-of-scope list before editing.
 
 ## Deferred
 
@@ -36,6 +20,15 @@ Out of scope:
 ## Done
 
 ### 2026-12-20
+
+- Release candidate hardening: rc.d ordering/neutral service user; DC/pi
+  client exit safety with queued-caller failures and poll backoff; async
+  Router subscription; pi non-text delta filtering, capped buffers,
+  tool-only finalization, and queue preservation; external attachment
+  feedback; send-control ambiguous/group rejection and outbound truncation
+  (`/health` stays unauthenticated); config atom-leak removal, `--ack`,
+  `send_control_bind` validation, and positive external chat ids; extension
+  shutdown gates; private inbox temp files. Regression tests added.
 
 - Runtime external registrations: 5 minute TTL refreshed by `POST /inbox/register`, persisted to `data_dir/external_registrations.json` (mode `0600`) and reloaded across bridge restarts; `POST /inbox/unregister`; extension refreshes at most once per minute and unregisters on `session_shutdown`.
 
