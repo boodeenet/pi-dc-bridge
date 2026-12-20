@@ -7,7 +7,7 @@
 #
 # /etc/rc.conf variables:
 #   pi_dc_bridge_enable="YES"
-#   pi_dc_bridge_user="djinn"
+#   pi_dc_bridge_user="_pi_dc_bridge"
 #   pi_dc_bridge_dir="/usr/local/pi_dc_bridge"
 #   pi_dc_bridge_config="/usr/local/etc/pi_dc_bridge/config.json"
 #   pi_dc_bridge_cookie_file="/usr/local/etc/pi_dc_bridge/cookie"
@@ -24,7 +24,7 @@ name="pi_dc_bridge"
 rcvar="pi_dc_bridge_enable"
 desc="Delta Chat to pi bridge"
 
-: ${pi_dc_bridge_user:="djinn"}
+: ${pi_dc_bridge_user:="_pi_dc_bridge"}
 : ${pi_dc_bridge_dir:="/usr/local/pi_dc_bridge"}
 : ${pi_dc_bridge_config:="/usr/local/etc/pi_dc_bridge/config.json"}
 : ${pi_dc_bridge_cookie_file:="/usr/local/etc/pi_dc_bridge/cookie"}
@@ -40,7 +40,6 @@ extra_commands="status"
 
 load_rc_config $name
 
-run_rc_command "$1"
 
 pi_dc_bridge_start()
 {
@@ -101,3 +100,5 @@ pi_dc_bridge_status()
 	echo "${name} is not running"
 	return 1
 }
+
+run_rc_command "$1"
