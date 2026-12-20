@@ -20,6 +20,7 @@ const state = {
   inboxQueries: [],
   sends: [],
   registrations: [],
+  unregistrations: [],
   forceNullChatId: false,
   addressChatId: null,
 };
@@ -59,7 +60,10 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (url.pathname === "/inbox/register" && req.method === "POST") {
+  if (
+    (url.pathname === "/inbox/register" || url.pathname === "/inbox/unregister") &&
+    req.method === "POST"
+  ) {
     let body = "";
     req.on("data", (chunk) => (body += chunk));
     req.on("end", () => {
@@ -69,7 +73,11 @@ const server = http.createServer((req, res) => {
         return;
       }
       const payload = JSON.parse(body);
-      state.registrations.push(payload);
+      if (url.pathname === "/inbox/register") {
+        state.registrations.push(payload);
+      } else {
+        state.unregistrations.push(payload);
+      }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true, ...payload }));
     });
@@ -217,6 +225,7 @@ function resetServer(epoch, messages = []) {
   state.inboxQueries.length = 0;
   state.sends.length = 0;
   state.registrations.length = 0;
+  state.unregistrations.length = 0;
   state.forceNullChatId = false;
   state.addressChatId = null;
 }
@@ -251,7 +260,8 @@ async function exerciseTarget(mod, baseUrl, { label, envOverrides = {}, epoch, f
   const sends = state.sends.map((s) => ({ payload: { ...s.payload }, authorized: s.authorized }));
   const registrations = state.registrations.map((r) => ({ ...r }));
   await fake.emit("session_shutdown", {});
-  return { fake, queries, sends, registrations, reply };
+  const unregistrations = state.unregistrations.map((r) => ({ ...r }));
+  return { fake, queries, sends, registrations, unregistrations, reply };
 }
 
 async function main() {
@@ -395,6 +405,7 @@ async function main() {
     await sleep(40);
 
     await a.emit("session_shutdown", {});
+    assert.deepEqual(state.unregistrations, [{ chat_id: CHAT_ID }]);
 
     // ---------------------------------------------------------------------
     // Scenario B: `high` notifies on short terminal runs too
@@ -464,6 +475,7 @@ async function main() {
       assert.equal(r.queries[0].address, "alice@example.org");
       assert.equal(r.queries[0].chat_id, null);
       assert.deepEqual(r.registrations, [{ address: "alice@example.org" }]);
+      assert.deepEqual(r.unregistrations, [{ address: "alice@example.org" }]);
       assert.equal(r.sends[0].payload.address, "alice@example.org");
       assert.equal(r.sends[0].payload.chat_id, undefined);
       assert.equal(r.sends[0].payload.text, r.reply);

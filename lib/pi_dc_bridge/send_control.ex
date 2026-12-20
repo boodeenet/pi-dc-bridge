@@ -243,13 +243,18 @@ defmodule PiDcBridge.SendControl do
          {:ok, payload} <- decode_payload(body),
          {:ok, target} <- parse_register_target(payload),
          :ok <- register_external(inbox, target) do
-      response =
-        case target do
-          {:chat_id, chat_id} -> %{"ok" => true, "chat_id" => chat_id}
-          {:address, address} -> %{"ok" => true, "address" => address}
-        end
+      {200, target_response(target)}
+    else
+      {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
+    end
+  end
 
-      {200, response}
+  defp dispatch("POST", "/inbox/unregister", headers, body, _dc, config, inbox) do
+    with :ok <- authorize(headers, config),
+         {:ok, payload} <- decode_payload(body),
+         {:ok, target} <- parse_register_target(payload),
+         :ok <- unregister_external(inbox, target) do
+      {200, target_response(target)}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
     end
@@ -393,9 +398,23 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
+  defp target_response({:chat_id, chat_id}), do: %{"ok" => true, "chat_id" => chat_id}
+  defp target_response({:address, address}), do: %{"ok" => true, "address" => address}
+
   defp register_external(inbox, target) do
     try do
       case Inbox.register(inbox, target) do
+        :ok -> :ok
+        {:error, _reason} -> {:error, 400, "invalid target"}
+      end
+    catch
+      _kind, _reason -> {:error, 500, "inbox unavailable"}
+    end
+  end
+
+  defp unregister_external(inbox, target) do
+    try do
+      case Inbox.unregister(inbox, target) do
         :ok -> :ok
         {:error, _reason} -> {:error, 400, "invalid target"}
       end

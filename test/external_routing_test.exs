@@ -101,6 +101,26 @@ defmodule PiDcBridge.ExternalRoutingTest do
     refute File.exists?(ctx.pi_log)
   end
 
+  test "expired runtime registration falls back to normal Chat and pi", ctx do
+    stack = start_stack(ctx, %{}, registration_ttl_ms: 60)
+
+    :ok = Inbox.register(stack.inbox, {:chat_id, 27})
+    Process.sleep(90)
+    refute Inbox.registered_external?(stack.inbox, 27, nil)
+
+    inject(ctx, 27, 753, "after expiry")
+
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, fn e ->
+        e["method"] == "send_msg" and hd(tl(e["params"])) == 27 and
+          List.last(e["params"])["text"] == "Echo: after expiry"
+      end)
+    end)
+
+    assert chat_pid(27) != nil
+    assert Inbox.fetch(stack.inbox, 27, 0).messages == []
+  end
+
   test "normal chat ids still start Chat and pi while external ids stay inbox-only", ctx do
     stack = start_stack(ctx, %{"EXTERNAL_CHAT_IDS" => "15"})
 

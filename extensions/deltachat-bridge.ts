@@ -44,6 +44,8 @@ const DEFAULT_POLL_MS = 2000;
 const DEFAULT_NOTIFY: NotifyLevel = "low";
 const DEFAULT_LONG_RUN_MS = 60000;
 const REQUEST_TIMEOUT_MS = 5000;
+const UNREGISTER_TIMEOUT_MS = 1000;
+const REGISTER_REFRESH_MS = 60000;
 const CONFIG_FILENAME = ".pi/agent/deltachat-bridge.json";
 
 function firstEnv(names: string[]): string | undefined {
@@ -241,10 +243,11 @@ function extractAssistantText(content: unknown): string {
 async function fetchJson(
   url: string,
   init: RequestInit,
-  label: string
+  label: string,
+  timeoutMs: number = REQUEST_TIMEOUT_MS
 ): Promise<any> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, { ...init, signal: controller.signal });
     if (!response.ok) {
@@ -267,7 +270,7 @@ export default function (pi: ExtensionAPI) {
   let runExternal = false;
   let lastPollError: string | null = null;
   let lastInjectError: string | null = null;
-  let registered = false;
+  let lastRegisterAt: number | null = null;
   let lastRegisterError: string | null = null;
 
   const authHeaders = (cfg: BridgeConfig): Record<string, string> => {
@@ -286,7 +289,8 @@ export default function (pi: ExtensionAPI) {
   };
 
   const registerExternal = async (cfg: BridgeConfig): Promise<void> => {
-    if (registered) return;
+    const now = Date.now();
+    if (lastRegisterAt !== null && now - lastRegisterAt < REGISTER_REFRESH_MS) return;
 
     const headers = authHeaders(cfg);
     headers["content-type"] = "application/json";
@@ -298,7 +302,7 @@ export default function (pi: ExtensionAPI) {
         { method: "POST", headers, body: JSON.stringify(body) },
         "register"
       );
-      registered = true;
+      lastRegisterAt = Date.now();
       lastRegisterError = null;
     } catch (error) {
       const detail = failureDetail(error, cfg.token);
@@ -307,6 +311,25 @@ export default function (pi: ExtensionAPI) {
         logFailure("register failed", error, cfg.token);
       }
     }
+  };
+
+  const unregisterExternal = async (cfg: BridgeConfig): Promise<void> => {
+    const headers = authHeaders(cfg);
+    headers["content-type"] = "application/json";
+    const body = cfg.address ? { address: cfg.address } : { chat_id: cfg.chatId };
+
+    try {
+      await fetchJson(
+        `${cfg.url}/inbox/unregister`,
+        { method: "POST", headers, body: JSON.stringify(body) },
+        "unregister",
+        UNREGISTER_TIMEOUT_MS
+      );
+    } catch (error) {
+      logFailure("unregister failed", error, cfg.token);
+    }
+
+    lastRegisterAt = null;
   };
 
   const postReply = async (cfg: BridgeConfig, text: string): Promise<void> => {
@@ -348,7 +371,7 @@ export default function (pi: ExtensionAPI) {
           lastEpoch = epoch;
           after = 0;
           response = null;
-          registered = false;
+          lastRegisterAt = null;
           await registerExternal(cfg);
           continue;
         }
@@ -440,6 +463,8 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_shutdown", async () => {
     stopPolling();
+    const cfg = config;
+    if (cfg) await unregisterExternal(cfg);
   });
 
   pi.on("agent_start", async () => {

@@ -7,14 +7,14 @@ defmodule PiDcBridge.Application do
   def start(_type, _args) do
     case Application.get_env(:pi_dc_bridge, :config) do
       nil ->
-        Supervisor.start_link(base_children(),
+        Supervisor.start_link(base_children(nil),
           strategy: :one_for_one,
           name: PiDcBridge.Supervisor
         )
 
       cfg ->
         children =
-          base_children() ++
+          base_children(cfg) ++
             metrics_children(cfg) ++
             [
               {PiDcBridge.DCClient, config: cfg, name: PiDcBridge.DCClient},
@@ -47,10 +47,22 @@ defmodule PiDcBridge.Application do
     end
   end
 
-  defp base_children do
+  defp base_children(cfg) do
+    inbox_opts =
+      case cfg do
+        nil ->
+          [name: PiDcBridge.Inbox]
+
+        cfg ->
+          [
+            name: PiDcBridge.Inbox,
+            storage_path: Path.join(cfg.data_dir, "external_registrations.json")
+          ]
+      end
+
     [
       {PiDcBridge.Telemetry, []},
-      {PiDcBridge.Inbox, name: PiDcBridge.Inbox},
+      {PiDcBridge.Inbox, inbox_opts},
       {Registry, keys: :unique, name: PiDcBridge.ChatRegistry},
       {DynamicSupervisor, strategy: :one_for_one, name: PiDcBridge.ChatSupervisor}
     ]

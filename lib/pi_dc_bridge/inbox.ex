@@ -1,22 +1,30 @@
 defmodule PiDcBridge.Inbox do
   @moduledoc """
-  Bounded in-memory inbox for external chat ids.
+  Bounded in-memory inbox for external chats.
 
   Messages for chats listed in `external_chat_ids`, `external_chat_addresses`,
   or registered at runtime (for example by the pi extension) are stored here
   instead of starting a per-chat pi process. Each entry gets a monotonically
   increasing sequence number. The inbox keeps only the most recent
   `max_messages` entries per chat; the oldest entries are dropped first.
+
   `epoch` changes whenever the inbox starts, so clients can detect a bridge
-  restart and reset their cursor. Runtime registrations are in-memory and clear
-  on restart as well.
+  restart and reset their cursor. Runtime registrations have a TTL and are
+  persisted to `storage_path` when configured: unexpired registrations survive
+  a bridge restart and expire when the owning extension stops refreshing them.
   """
 
   use GenServer
+  require Logger
+
+  alias PiDcBridge.Json
 
   @default_max_messages 100
+  @default_registration_ttl_ms 300_000
+  @max_persist_interval_ms 30_000
 
   def default_max_messages, do: @default_max_messages
+  def default_registration_ttl_ms, do: @default_registration_ttl_ms
 
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name)
@@ -43,6 +51,12 @@ defmodule PiDcBridge.Inbox do
           :ok | {:error, term()}
   def register(server \\ __MODULE__, target) do
     GenServer.call(server, {:register, target})
+  end
+
+  @spec unregister(GenServer.server(), {:chat_id, integer()} | {:address, String.t()}) ::
+          :ok | {:error, term()}
+  def unregister(server \\ __MODULE__, target) do
+    GenServer.call(server, {:unregister, target})
   end
 
   @spec registered_external?(GenServer.server(), integer() | String.t() | nil, String.t() | nil) ::
@@ -72,14 +86,37 @@ defmodule PiDcBridge.Inbox do
         _ -> @default_max_messages
       end
 
+    registration_ttl_ms =
+      case Keyword.get(opts, :registration_ttl_ms, @default_registration_ttl_ms) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> @default_registration_ttl_ms
+      end
+
+    persist_interval_ms =
+      case Keyword.get(opts, :persist_interval_ms) do
+        n when is_integer(n) and n >= 0 ->
+          n
+
+        _ ->
+          min(@max_persist_interval_ms, max(1_000, div(registration_ttl_ms, 4)))
+      end
+
+    storage_path = Keyword.get(opts, :storage_path)
+    now = now_ms()
+    {external_chat_ids, external_addresses} = load_registrations(storage_path, now)
+
     {:ok,
      %{
        epoch: epoch,
        chats: %{},
        next_seq: 1,
        max_messages: max_messages,
-       external_chat_ids: MapSet.new(),
-       external_addresses: MapSet.new()
+       external_chat_ids: external_chat_ids,
+       external_addresses: external_addresses,
+       registration_ttl_ms: registration_ttl_ms,
+       persist_interval_ms: persist_interval_ms,
+       storage_path: storage_path,
+       last_persist_at: now
      }}
   end
 
@@ -123,7 +160,19 @@ defmodule PiDcBridge.Inbox do
 
   def handle_call({:register, {:chat_id, chat_id}}, _from, state)
       when is_integer(chat_id) and chat_id > 0 do
-    {:reply, :ok, %{state | external_chat_ids: MapSet.put(state.external_chat_ids, chat_id)}}
+    now = now_ms()
+    existed? = Map.has_key?(state.external_chat_ids, chat_id)
+
+    state = %{
+      state
+      | external_chat_ids:
+          state.external_chat_ids
+          |> prune_expired(now)
+          |> Map.put(chat_id, now + state.registration_ttl_ms),
+        external_addresses: prune_expired(state.external_addresses, now)
+    }
+
+    {:reply, :ok, maybe_persist(state, now, not existed?)}
   end
 
   def handle_call({:register, {:address, address}}, _from, state) when is_binary(address) do
@@ -132,8 +181,19 @@ defmodule PiDcBridge.Inbox do
     if normalized == "" do
       {:reply, {:error, :invalid_address}, state}
     else
-      {:reply, :ok,
-       %{state | external_addresses: MapSet.put(state.external_addresses, normalized)}}
+      now = now_ms()
+      existed? = Map.has_key?(state.external_addresses, normalized)
+
+      state = %{
+        state
+        | external_addresses:
+            state.external_addresses
+            |> prune_expired(now)
+            |> Map.put(normalized, now + state.registration_ttl_ms),
+          external_chat_ids: prune_expired(state.external_chat_ids, now)
+      }
+
+      {:reply, :ok, maybe_persist(state, now, not existed?)}
     end
   end
 
@@ -141,10 +201,48 @@ defmodule PiDcBridge.Inbox do
     {:reply, {:error, :invalid_target}, state}
   end
 
+  def handle_call({:unregister, {:chat_id, chat_id}}, _from, state)
+      when is_integer(chat_id) and chat_id > 0 do
+    now = now_ms()
+
+    state = %{
+      state
+      | external_chat_ids: state.external_chat_ids |> prune_expired(now) |> Map.delete(chat_id),
+        external_addresses: prune_expired(state.external_addresses, now)
+    }
+
+    {:reply, :ok, maybe_persist(state, now, true)}
+  end
+
+  def handle_call({:unregister, {:address, address}}, _from, state) when is_binary(address) do
+    normalized = address |> String.trim() |> String.downcase()
+
+    if normalized == "" do
+      {:reply, {:error, :invalid_address}, state}
+    else
+      now = now_ms()
+
+      state = %{
+        state
+        | external_addresses:
+            state.external_addresses |> prune_expired(now) |> Map.delete(normalized),
+          external_chat_ids: prune_expired(state.external_chat_ids, now)
+      }
+
+      {:reply, :ok, maybe_persist(state, now, true)}
+    end
+  end
+
+  def handle_call({:unregister, _target}, _from, state) do
+    {:reply, {:error, :invalid_target}, state}
+  end
+
   def handle_call({:registered_external?, chat_id, address}, _from, state) do
+    now = now_ms()
+
     id_match =
       case parse_chat_id(chat_id) do
-        {:ok, id} -> MapSet.member?(state.external_chat_ids, id)
+        {:ok, id} -> unexpired?(Map.get(state.external_chat_ids, id), now)
         :error -> false
       end
 
@@ -152,7 +250,9 @@ defmodule PiDcBridge.Inbox do
       case address do
         value when is_binary(value) ->
           normalized = value |> String.trim() |> String.downcase()
-          normalized != "" and MapSet.member?(state.external_addresses, normalized)
+
+          normalized != "" and
+            unexpired?(Map.get(state.external_addresses, normalized), now)
 
         _ ->
           false
@@ -203,4 +303,122 @@ defmodule PiDcBridge.Inbox do
       entries
     end
   end
+
+  defp now_ms, do: System.system_time(:millisecond)
+
+  defp unexpired?(expires_at, now) when is_integer(expires_at) and expires_at > now, do: true
+  defp unexpired?(_expires_at, _now), do: false
+
+  defp prune_expired(entries, now) do
+    entries
+    |> Enum.filter(fn {_key, expires_at} -> unexpired?(expires_at, now) end)
+    |> Map.new()
+  end
+
+  defp maybe_persist(%{storage_path: nil} = state, _now, _force), do: state
+
+  defp maybe_persist(state, now, force) do
+    due? =
+      force or
+        state.persist_interval_ms == 0 or
+        now - state.last_persist_at >= state.persist_interval_ms
+
+    if due? do
+      persist(state)
+      %{state | last_persist_at: now}
+    else
+      state
+    end
+  end
+
+  defp persist(state) do
+    data = %{
+      "chat_ids" =>
+        Map.new(state.external_chat_ids, fn {chat_id, expires_at} ->
+          {Integer.to_string(chat_id), expires_at}
+        end),
+      "addresses" => state.external_addresses
+    }
+
+    path = state.storage_path
+    tmp = "#{path}.tmp.#{System.unique_integer([:positive])}"
+
+    try do
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(tmp, Json.encode!(data) <> "\n", [:binary])
+      File.chmod(tmp, 0o600)
+      File.rename!(tmp, path)
+      File.chmod(path, 0o600)
+      :ok
+    rescue
+      error ->
+        File.rm(tmp)
+        Logger.warning("could not persist external registrations: #{Exception.message(error)}")
+        :error
+    catch
+      kind, reason ->
+        File.rm(tmp)
+        Logger.warning("could not persist external registrations: #{inspect({kind, reason})}")
+        :error
+    end
+  end
+
+  defp load_registrations(nil, _now), do: {%{}, %{}}
+
+  defp load_registrations(path, now) do
+    case File.read(path) do
+      {:ok, binary} ->
+        decode_registrations(binary, now)
+
+      {:error, :enoent} ->
+        {%{}, %{}}
+
+      {:error, reason} ->
+        Logger.warning("could not load external registrations: #{inspect(reason)}")
+        {%{}, %{}}
+    end
+  end
+
+  defp decode_registrations(binary, now) do
+    case Json.decode(binary) do
+      map when is_map(map) ->
+        {parse_registered_ids(Map.get(map, "chat_ids"), now),
+         parse_registered_addresses(Map.get(map, "addresses"), now)}
+
+      _ ->
+        {%{}, %{}}
+    end
+  rescue
+    error ->
+      Logger.warning("could not load external registrations: #{Exception.message(error)}")
+      {%{}, %{}}
+  end
+
+  defp parse_registered_ids(map, now) when is_map(map) do
+    Enum.reduce(map, %{}, fn {key, expires_at}, acc ->
+      with {:ok, chat_id} <- parse_chat_id(key),
+           true <- chat_id > 0,
+           true <- unexpired?(expires_at, now) do
+        Map.put(acc, chat_id, expires_at)
+      else
+        _ -> acc
+      end
+    end)
+  end
+
+  defp parse_registered_ids(_map, _now), do: %{}
+
+  defp parse_registered_addresses(map, now) when is_map(map) do
+    Enum.reduce(map, %{}, fn {key, expires_at}, acc ->
+      normalized = key |> to_string() |> String.trim() |> String.downcase()
+
+      if normalized != "" and unexpired?(expires_at, now) do
+        Map.put(acc, normalized, expires_at)
+      else
+        acc
+      end
+    end)
+  end
+
+  defp parse_registered_addresses(_map, _now), do: %{}
 end

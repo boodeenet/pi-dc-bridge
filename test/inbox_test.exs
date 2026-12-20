@@ -120,7 +120,7 @@ defmodule PiDcBridge.InboxTest do
     assert Inbox.fetch(inbox, 99, 0).messages == []
   end
 
-  test "registers runtime external chat ids and addresses" do
+  test "registers and unregisters runtime external chat ids and addresses" do
     inbox = start_inbox()
 
     refute Inbox.registered_external?(inbox, 10, "alice@example.org")
@@ -134,6 +134,64 @@ defmodule PiDcBridge.InboxTest do
     refute Inbox.registered_external?(inbox, nil, nil)
     assert {:error, :invalid_address} = Inbox.register(inbox, {:address, "  "})
     assert {:error, :invalid_target} = Inbox.register(inbox, :bogus)
+
+    assert :ok = Inbox.unregister(inbox, {:chat_id, 10})
+    refute Inbox.registered_external?(inbox, 10, nil)
+    assert Inbox.registered_external?(inbox, nil, "alice@example.org")
+
+    assert :ok = Inbox.unregister(inbox, {:address, "Alice@Example.ORG"})
+    refute Inbox.registered_external?(inbox, nil, "alice@example.org")
+    assert :ok = Inbox.unregister(inbox, {:chat_id, 10})
+    assert {:error, :invalid_address} = Inbox.unregister(inbox, {:address, "  "})
+    assert {:error, :invalid_target} = Inbox.unregister(inbox, :bogus)
+  end
+
+  test "runtime registrations expire, refresh, persist mode 0600 and clear on unregister", ctx do
+    path = Path.join(ctx.tmp, "external_registrations.json")
+
+    inbox =
+      start_inbox(
+        storage_path: path,
+        registration_ttl_ms: 80,
+        persist_interval_ms: 0
+      )
+
+    assert :ok = Inbox.register(inbox, {:chat_id, 15})
+    assert :ok = Inbox.register(inbox, {:address, "Alice@Example.ORG"})
+    assert File.exists?(path)
+    assert File.stat!(path).mode |> Bitwise.band(0o777) == 0o600
+
+    Process.sleep(40)
+    assert :ok = Inbox.register(inbox, {:chat_id, 15})
+    Process.sleep(50)
+
+    assert Inbox.registered_external?(inbox, 15, nil)
+    refute Inbox.registered_external?(inbox, nil, "alice@example.org")
+
+    GenServer.stop(inbox)
+
+    inbox2 =
+      start_inbox(
+        storage_path: path,
+        registration_ttl_ms: 5_000,
+        persist_interval_ms: 0
+      )
+
+    assert Inbox.registered_external?(inbox2, 15, nil)
+    refute Inbox.registered_external?(inbox2, nil, "alice@example.org")
+
+    assert :ok = Inbox.unregister(inbox2, {:chat_id, 15})
+    refute Inbox.registered_external?(inbox2, 15, nil)
+    GenServer.stop(inbox2)
+
+    inbox3 =
+      start_inbox(
+        storage_path: path,
+        registration_ttl_ms: 5_000,
+        persist_interval_ms: 0
+      )
+
+    refute Inbox.registered_external?(inbox3, 15, nil)
   end
 
   test "two inbox instances have different epochs" do
@@ -316,6 +374,59 @@ defmodule PiDcBridge.InboxTest do
     assert status == 404
 
     refute inspect(Inbox.fetch(inbox, 10, 0)) =~ "tok-reg"
+  end
+
+  test "HTTP POST /inbox/unregister removes targets, enforces auth and validates", ctx do
+    inbox = start_inbox()
+    c = start_control(ctx, inbox, %{"SEND_CONTROL_TOKEN" => "tok-unreg"})
+
+    post_unregister = fn payload, headers ->
+      body = Json.encode!(payload)
+
+      {status, response_body} =
+        TestHelpers.http_request(c.port, "POST", "/inbox/unregister", body, headers)
+
+      {status, Json.decode(response_body)}
+    end
+
+    auth = [{"authorization", "Bearer tok-unreg"}]
+
+    assert :ok = Inbox.register(inbox, {:chat_id, 15})
+    assert :ok = Inbox.register(inbox, {:address, "alice@example.org"})
+
+    {status, _} = post_unregister.(%{"chat_id" => 15}, [])
+    assert status == 401
+
+    {status, body} = post_unregister.(%{"chat_id" => 15}, auth)
+    assert status == 200
+    assert body == %{"ok" => true, "chat_id" => 15}
+    refute Inbox.registered_external?(inbox, 15, nil)
+    assert Inbox.registered_external?(inbox, nil, "alice@example.org")
+
+    {status, body} = post_unregister.(%{"address" => " Alice@Example.ORG "}, auth)
+    assert status == 200
+    assert body == %{"ok" => true, "address" => "alice@example.org"}
+    refute Inbox.registered_external?(inbox, nil, "alice@example.org")
+
+    for payload <- [
+          %{"chat_id" => 10, "address" => "alice@example.org"},
+          %{},
+          %{"chat_id" => "abc"},
+          %{"chat_id" => 0},
+          %{"address" => ""},
+          %{"address" => "not-an-address"}
+        ] do
+      {status, response} = post_unregister.(payload, auth)
+      assert status == 400, "expected 400 for #{inspect(payload)}, got #{status}"
+      assert response["ok"] == false
+      assert is_binary(response["error"])
+    end
+
+    {status, _} = post_unregister.(%{"chat_id" => 16}, [])
+    assert status == 401
+
+    {status, _} = TestHelpers.http_request(c.port, "GET", "/inbox/unregister", "", auth)
+    assert status == 404
   end
 
   test "HTTP GET /inbox validates parameters and keeps health/send working", ctx do
