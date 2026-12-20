@@ -28,10 +28,30 @@ type BridgeConfig = {
   token?: string;
   chatId?: number;
   address?: string;
+  // Normalized explicit session name; undefined = legacy mode (no `session`
+  // field is sent anywhere and the bridge treats the inbox as `default`).
+  session?: string;
   pollMs: number;
   notify: NotifyLevel;
   longRunMs: number;
 };
+
+const SESSION_RE = /^[a-z0-9._-]{1,32}$/;
+const SESSION_ENV_NAMES = ["DELTACHAT_BRIDGE_SESSION", "PI_DC_BRIDGE_SESSION"];
+const SESSION_FILE_KEYS = ["session", "session_name", "sessionName"];
+const DEFAULT_SESSION = "default";
+
+function parseSession(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "" || !SESSION_RE.test(normalized)) {
+    process.stderr.write(
+      "[deltachat-bridge] ignoring invalid session name; using legacy mode\n"
+    );
+    return undefined;
+  }
+  return normalized;
+}
 
 function parseAddress(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -48,20 +68,41 @@ const UNREGISTER_TIMEOUT_MS = 1000;
 const REGISTER_REFRESH_MS = 60000;
 const CONFIG_FILENAME = ".pi/agent/deltachat-bridge.json";
 const STATE_FILENAME = ".pi/agent/deltachat-bridge-state.json";
+const STATE_DIR = ".pi/agent";
+
+function defaultStatePath(session: string): string {
+  return path.join(
+    os.homedir(),
+    STATE_DIR,
+    `deltachat-bridge-state.${session}.json`
+  );
+}
+
+function explicitStateEnv(): string | undefined {
+  return firstEnv(["DELTACHAT_BRIDGE_STATE", "PI_DC_BRIDGE_STATE"]);
+}
 
 type SavedCursor = { epoch: string; after: number };
 
 let stateTmpCounter = 0;
 
-function resolveStatePath(): string {
+function resolveStatePath(cfg?: BridgeConfig): string {
   return (
-    firstEnv(["DELTACHAT_BRIDGE_STATE", "PI_DC_BRIDGE_STATE"]) ||
-    path.join(os.homedir(), STATE_FILENAME)
+    explicitStateEnv() ||
+    defaultStatePath(cfg?.session ?? DEFAULT_SESSION)
   );
 }
 
 function targetKey(cfg: BridgeConfig): string {
-  return cfg.address ? `address:${cfg.address}` : `chat_id:${String(cfg.chatId)}`;
+  const target = cfg.address
+    ? `address:${cfg.address}`
+    : `chat_id:${String(cfg.chatId)}`;
+  return `${target}|${cfg.session ?? DEFAULT_SESSION}`;
+}
+
+// Legacy cursor keys had no `|session` suffix; they belong to `default`.
+function normalizeStateKey(key: string): string {
+  return key.includes("|") ? key : `${key}|${DEFAULT_SESSION}`;
 }
 
 function parseNonNegativeInt(value: unknown): number | undefined {
@@ -96,7 +137,7 @@ function loadState(statePath: string): Map<string, SavedCursor> {
       sawInvalid = true;
       continue;
     }
-    result.set(key, { epoch, after });
+    result.set(normalizeStateKey(key), { epoch, after });
   }
   if (sawInvalid) {
     process.stderr.write(
@@ -273,7 +314,31 @@ function loadConfig(): BridgeConfig | null {
   const url = String(rawUrl).trim().replace(/\/+$/, "");
   if (!url) return null;
 
-  return { url, token: token || undefined, chatId, address, pollMs, notify, longRunMs };
+  // Env takes precedence over file keys; an invalid explicit value falls
+  // back to legacy mode (no session) rather than to the other source.
+  const sessionEnv = firstEnv(SESSION_ENV_NAMES);
+  let session: string | undefined;
+  if (sessionEnv !== undefined) {
+    session = parseSession(sessionEnv);
+  } else {
+    for (const key of SESSION_FILE_KEYS) {
+      if (file[key] !== undefined) {
+        session = parseSession(file[key]);
+        break;
+      }
+    }
+  }
+
+  return {
+    url,
+    token: token || undefined,
+    chatId,
+    address,
+    session,
+    pollMs,
+    notify,
+    longRunMs,
+  };
 }
 
 function redact(message: string, token?: string): string {
@@ -369,6 +434,28 @@ export default function (pi: ExtensionAPI) {
   let stopped = false;
   let savedByTarget = new Map<string, SavedCursor>();
   let statePath = resolveStatePath();
+
+  const loadStateForConfig = (cfg: BridgeConfig): Map<string, SavedCursor> => {
+    const resolved = resolveStatePath(cfg);
+    const loaded = loadState(resolved);
+    // One-time legacy migration: the old default state file
+    // (`deltachat-bridge-state.json`) is adopted into the per-session
+    // `...state.default.json` file (keys normalized to `|default` by
+    // loadState) so reloading does not lose the cursor and reinject.
+    if (
+      !explicitStateEnv() &&
+      (cfg.session ?? DEFAULT_SESSION) === DEFAULT_SESSION &&
+      !fs.existsSync(resolved)
+    ) {
+      const legacyPath = path.join(os.homedir(), STATE_FILENAME);
+      if (legacyPath !== resolved && fs.existsSync(legacyPath)) {
+        const legacy = loadState(legacyPath);
+        saveState(resolved, legacy);
+        return legacy;
+      }
+    }
+    return loaded;
+  };
   let stateTargetKey = "";
 
   const persistCursor = (): void => {
@@ -392,7 +479,11 @@ export default function (pi: ExtensionAPI) {
     const target = cfg.address
       ? `address=${encodeURIComponent(cfg.address)}`
       : `chat_id=${encodeURIComponent(String(cfg.chatId))}`;
-    const url = `${cfg.url}/inbox?${target}&after=${afterSeq}`;
+    const sessionParam =
+      cfg.session !== undefined
+        ? `&session=${encodeURIComponent(cfg.session)}`
+        : "";
+    const url = `${cfg.url}/inbox?${target}&after=${afterSeq}${sessionParam}`;
     const headers = authHeaders(cfg);
     return await fetchJson(url, { method: "GET", headers }, "inbox");
   };
@@ -404,7 +495,10 @@ export default function (pi: ExtensionAPI) {
 
     const headers = authHeaders(cfg);
     headers["content-type"] = "application/json";
-    const body = cfg.address ? { address: cfg.address } : { chat_id: cfg.chatId };
+    const body: Record<string, unknown> = cfg.address
+      ? { address: cfg.address }
+      : { chat_id: cfg.chatId };
+    if (cfg.session !== undefined) body.session = cfg.session;
 
     try {
       await fetchJson(
@@ -434,7 +528,10 @@ export default function (pi: ExtensionAPI) {
   const unregisterExternal = async (cfg: BridgeConfig): Promise<void> => {
     const headers = authHeaders(cfg);
     headers["content-type"] = "application/json";
-    const body = cfg.address ? { address: cfg.address } : { chat_id: cfg.chatId };
+    const body: Record<string, unknown> = cfg.address
+      ? { address: cfg.address }
+      : { chat_id: cfg.chatId };
+    if (cfg.session !== undefined) body.session = cfg.session;
 
     try {
       await fetchJson(
@@ -453,9 +550,11 @@ export default function (pi: ExtensionAPI) {
   const postReply = async (cfg: BridgeConfig, text: string): Promise<void> => {
     const headers = authHeaders(cfg);
     headers["content-type"] = "application/json";
-    const body = cfg.address
+    const body: Record<string, unknown> = cfg.address
       ? { address: cfg.address, text }
       : { chat_id: cfg.chatId, text };
+    // The bridge applies the `[session] ` tag; never prefix text here.
+    if (cfg.session !== undefined) body.session = cfg.session;
     await fetchJson(
       `${cfg.url}/send`,
       { method: "POST", headers, body: JSON.stringify(body) },
@@ -583,9 +682,9 @@ export default function (pi: ExtensionAPI) {
     config = loadConfig();
 
     if (config) {
-      statePath = resolveStatePath();
+      statePath = resolveStatePath(config);
       stateTargetKey = targetKey(config);
-      savedByTarget = loadState(statePath);
+      savedByTarget = loadStateForConfig(config);
       lastEpoch = null;
       // Optimistically resume the persisted cursor: the first poll then
       // carries it directly when the epoch is unchanged. If the epoch

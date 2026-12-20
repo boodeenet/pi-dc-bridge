@@ -385,4 +385,90 @@ defmodule PiDcBridge.SendControlTest do
     assert metadata.source == :send_control
     refute inspect(metadata) =~ "topsecret"
   end
+
+  test "session prefixes non-empty text before truncation and telemetry", ctx do
+    s = start_control(ctx, %{"MAX_REPLY_CHARS" => "10"})
+    test_pid = self()
+    id = "send-session-#{System.unique_integer([:positive])}"
+
+    :ok =
+      Telemetry.attach(id, fn event, measurements, metadata ->
+        send(test_pid, {:telemetry, event, measurements, metadata})
+      end)
+
+    on_exit(fn -> Telemetry.detach(id) end)
+
+    {status, response} =
+      post_send(s.port, %{
+        "chat_id" => 10,
+        "text" => String.duplicate("a", 50),
+        "session" => " Work "
+      })
+
+    assert status == 200
+    assert response["session"] == "work"
+
+    TestHelpers.wait_until!(fn -> send_msgs(ctx.dc_log) != [] end)
+    [[1, 10, %{"text" => sent_text}]] = send_msgs(ctx.dc_log)
+    # Prefix is inserted before truncation, so truncation cuts the prefixed text.
+    assert sent_text ==
+             String.slice("[work] " <> String.duplicate("a", 50), 0, 10) <> "\n\u2026 (truncated)"
+
+    assert String.starts_with?(sent_text, "[work] aaa")
+
+    assert_receive {:telemetry, [:pi_dc_bridge, :send, :outbound], %{chars: chars}, _meta},
+                   2_000
+
+    assert chars == String.length(sent_text)
+  end
+
+  test "session prefix is omitted without session, present for explicit default, absent for file-only",
+       ctx do
+    s = start_control(ctx)
+    path = Path.join(ctx.tmp, "note.txt")
+    File.write!(path, "data")
+
+    {200, resp} = post_send(s.port, %{"chat_id" => 10, "text" => "plain"})
+    refute Map.has_key?(resp, "session")
+
+    {200, resp} =
+      post_send(s.port, %{"chat_id" => 10, "text" => "tagged", "session" => "default"})
+
+    assert resp["session"] == "default"
+
+    {200, resp} = post_send(s.port, %{"chat_id" => 10, "file" => path, "session" => "work"})
+    assert resp["session"] == "work"
+    assert resp["filename"] == "note.txt"
+
+    {200, _resp} =
+      post_send(s.port, %{
+        "chat_id" => 10,
+        "text" => "with file",
+        "file" => path,
+        "session" => "work"
+      })
+
+    TestHelpers.wait_until!(fn -> length(send_msgs(ctx.dc_log)) >= 4 end)
+
+    assert send_msgs(ctx.dc_log) == [
+             [1, 10, %{"text" => "plain"}],
+             [1, 10, %{"text" => "[default] tagged"}],
+             [1, 10, %{"text" => "", "file" => path, "filename" => "note.txt"}],
+             [1, 10, %{"text" => "[work] with file", "file" => path, "filename" => "note.txt"}]
+           ]
+  end
+
+  test "invalid session on /send is 400 and sends nothing", ctx do
+    s = start_control(ctx)
+
+    for session <- ["", "   ", "bad name!", String.duplicate("a", 33), 42, true] do
+      {status, response} =
+        post_send(s.port, %{"chat_id" => 10, "text" => "hi", "session" => session})
+
+      assert status == 400, "expected 400 for session=#{inspect(session)}"
+      assert response == %{"ok" => false, "error" => "invalid session"}
+    end
+
+    assert send_msgs(ctx.dc_log) == []
+  end
 end
