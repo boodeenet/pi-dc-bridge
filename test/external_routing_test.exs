@@ -29,9 +29,9 @@ defmodule PiDcBridge.ExternalRoutingTest do
 
     on_exit(fn ->
       TestHelpers.stop_all_chats()
-      if Process.alive?(router), do: GenServer.stop(router)
-      if Process.alive?(dc), do: GenServer.stop(dc)
-      if Process.alive?(inbox), do: GenServer.stop(inbox)
+      TestHelpers.stop_if_alive(router)
+      TestHelpers.stop_if_alive(dc)
+      TestHelpers.stop_if_alive(inbox)
     end)
 
     %{cfg: cfg, dc: dc, router: router, inbox: inbox}
@@ -116,14 +116,14 @@ defmodule PiDcBridge.ExternalRoutingTest do
 
     on_exit(fn ->
       TestHelpers.stop_all_chats()
-      if Process.alive?(dc), do: GenServer.stop(dc)
-      if Process.alive?(inbox), do: GenServer.stop(inbox)
+      TestHelpers.stop_if_alive(dc)
+      TestHelpers.stop_if_alive(inbox)
     end)
 
     :sys.suspend(dc)
     task = Task.async(fn -> TestHelpers.start_router(cfg, dc, inbox: inbox) end)
     assert {:ok, router} = Task.await(task, 1_000)
-    on_exit(fn -> if Process.alive?(router), do: GenServer.stop(router) end)
+    on_exit(fn -> TestHelpers.stop_if_alive(router) end)
     :sys.resume(dc)
 
     inject(ctx, 15, 790, "after resume")

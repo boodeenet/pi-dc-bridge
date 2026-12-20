@@ -74,6 +74,24 @@ defmodule PiDcBridge.TestHelpers do
     )
   end
 
+  # Safe GenServer stop for `on_exit` cleanup: the linked test process may
+  # already be dying (or dead) by the time cleanup runs, in which case a
+  # plain `GenServer.stop/1` exits from `:sys.terminate` and fails the test
+  # in `on_exit`. Swallow that exit and treat it as already stopped.
+  def stop_if_alive(pid) when is_pid(pid) do
+    if Process.alive?(pid) do
+      try do
+        GenServer.stop(pid)
+      catch
+        :exit, _ -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  def stop_if_alive(_pid), do: :ok
+
   def stop_all_chats do
     for {_, pid, _, _} <- DynamicSupervisor.which_children(PiDcBridge.ChatSupervisor) do
       try do

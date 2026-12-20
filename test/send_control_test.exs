@@ -52,8 +52,8 @@ defmodule PiDcBridge.SendControlTest do
     {:ok, control} = SendControl.start_link(config: cfg, dc: dc, name: nil)
 
     on_exit(fn ->
-      if Process.alive?(control), do: GenServer.stop(control)
-      if Process.alive?(dc), do: GenServer.stop(dc)
+      TestHelpers.stop_if_alive(control)
+      TestHelpers.stop_if_alive(dc)
     end)
 
     %{cfg: cfg, dc: dc, control: control, port: port}

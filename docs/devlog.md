@@ -33,6 +33,11 @@ Out of scope:
 
 ### 2026-12-20
 
+- Flaky test cleanup: added `TestHelpers.stop_if_alive/1` (alive check +
+  `GenServer.stop` wrapped in `try/catch :exit`) and switched all `on_exit`
+  `if Process.alive?(x), do: GenServer.stop(x)` cleanup to it, so a linked
+  process already dying no longer fails the test in `on_exit`.
+
 - Named external sessions: shared session normalizer (`default` legacy);
   Inbox queues/registrations keyed by session with v2 persistence and
   legacy-format migration; control API `session` params on

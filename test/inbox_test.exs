@@ -13,7 +13,7 @@ defmodule PiDcBridge.InboxTest do
     {:ok, inbox} = Inbox.start_link(Keyword.merge([name: nil], opts))
 
     on_exit(fn ->
-      if Process.alive?(inbox), do: GenServer.stop(inbox)
+      TestHelpers.stop_if_alive(inbox)
     end)
 
     inbox
@@ -32,7 +32,7 @@ defmodule PiDcBridge.InboxTest do
     {:ok, control} = SendControl.start_link(config: cfg, dc: nil, inbox: inbox, name: nil)
 
     on_exit(fn ->
-      if Process.alive?(control), do: GenServer.stop(control)
+      TestHelpers.stop_if_alive(control)
     end)
 
     %{cfg: cfg, control: control, port: port}
@@ -89,8 +89,8 @@ defmodule PiDcBridge.InboxTest do
     {:ok, control} = SendControl.start_link(config: cfg, dc: dc, inbox: inbox, name: nil)
 
     on_exit(fn ->
-      if Process.alive?(control), do: GenServer.stop(control)
-      if Process.alive?(dc), do: GenServer.stop(dc)
+      TestHelpers.stop_if_alive(control)
+      TestHelpers.stop_if_alive(dc)
     end)
 
     %{cfg: cfg, dc: dc, control: control, port: port, dc_log: dc_log}
