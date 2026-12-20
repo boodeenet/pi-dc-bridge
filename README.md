@@ -100,6 +100,8 @@ and logs.
 | `--metrics-port` | `METRICS_PORT` | `metrics_port` | `0` | Prometheus metrics port; `0` disables the metrics endpoint |
 | `--metrics-bind` | `METRICS_BIND` | `metrics_bind` | `127.0.0.1` | Bind address for the metrics endpoint (loopback by default) |
 | `--log-level` | `LOG_LEVEL` | `log_level` | `info` | Logger level |
+| `--log-max-no-bytes` | `LOG_MAX_NO_BYTES` | `log_max_no_bytes` | `5242880` | Positive integer size in bytes at which file logging rotates (aliases: `--log-max-bytes` / `LOG_MAX_BYTES` / `log_max_bytes`); applies only when file logging via `LOG_FILE` is enabled |
+| `--log-max-no-files` | `LOG_MAX_NO_FILES` | `log_max_no_files` | `5` | Number of rotated archives kept (aliases: `--log-max-files` / `LOG_MAX_FILES` / `log_max_files`); `0` keeps none; `bridge.log.0` is newest |
 | `--ack` / `--no-ack` | `ACK_ENABLED` | `ack_enabled` | `true` | Replies `Queued.` for queued messages |
 | `--config` | `PI_DC_CONFIG` | | | JSON config file path |
 | | | `commands` | all built-ins | Global command allowlist: `/cd`, `/pwd`, `/abort`, `/stop`, `/mode`, `/new`, `/model`, `/status`, `/help` |
@@ -130,6 +132,8 @@ Example `config.json` (keep it mode `0600`; it may contain the password):
   "metrics_port": 9100,
   "metrics_bind": "127.0.0.1",
   "log_level": "info",
+  "log_max_no_bytes": 5242880,
+  "log_max_no_files": 5,
   "commands": ["/cd", "/pwd", "/abort", "/stop", "/mode", "/new", "/model", "/status", "/help"],
   "external_chat_ids": [43],
   "external_chat_addresses": ["alice@example.org"],
@@ -143,7 +147,11 @@ Example `config.json` (keep it mode `0600`; it may contain the password):
 Validation fails with specific messages for missing `addr`, missing
 `password`/`backup`, bad executable/backup/cwd/data paths, an empty
 allowlist, and invalid `send_control_bind`/`metrics_bind` values (each must
-parse as an IP address). `commands` may be a list or a comma/newline string; each token is
+parse as an IP address). `log_max_no_bytes` and `log_max_no_files` must be
+integers, with bytes `> 0` and files `>= 0`; there is no `infinity` option, so
+file logging always rotates. Rotation only takes effect when `LOG_FILE` (or
+the prod default `bridge.log`) enables file logging, and worst-case disk use
+is `(log_max_no_files + 1) × log_max_no_bytes`. `commands` may be a list or a comma/newline string; each token is
 lowercased, must start with `/`, must be a built-in command, and the list must
 be non-empty. `chats` must be an object keyed by a numeric chat id or an
 address (trimmed/lowercased); each value may only set `cwd` (an existing
@@ -244,6 +252,10 @@ PI_DC_CONFIG=/path/to/config.json \
 LOG_FILE=/path/to/bridge.log \
 /path/to/pi_dc_bridge/bin/pi_dc_bridge start
 ```
+
+Rotation is set through the config file (`log_max_no_bytes`/`log_max_no_files`)
+or `LOG_MAX_NO_BYTES`/`LOG_MAX_NO_FILES` (e.g. via `pi_dc_bridge_env` under
+rc.d), while `LOG_FILE` selects the log path.
 
 The release includes `bin/pi_dc_bridge` and `rel/env.sh.eex` defaults for a
 named node and `RELEASE_COOKIE`. Stop it with `bin/pi_dc_bridge stop` using the

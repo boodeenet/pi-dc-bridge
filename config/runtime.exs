@@ -14,7 +14,8 @@ else
           if(config_env() == :prod, do: "bridge.log", else: nil)
 
       if log_file && log_file != "" do
-        config :logger, :default_handler, config: %{file: String.to_charlist(log_file)}
+        config :logger, :default_handler,
+          config: PiDcBridge.Config.logger_handler_config(cfg, log_file)
       end
 
       config :logger, level: PiDcBridge.Config.log_level(cfg)

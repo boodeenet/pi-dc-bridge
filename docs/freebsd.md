@@ -55,6 +55,14 @@ The rc.d script runs `bin/pi_dc_bridge start` in the foreground under
 directory to `pi_dc_bridge_dir`; `deltachat-rpc-server` stores its account
 database in `accounts/` under that directory, so keep it stable.
 
+Rotated archives (`bridge.log.0`, `bridge.log.1`, …) are created in the same
+directory as the log file (`/var/log/pi_dc_bridge` by default, already
+owned/writable by `_pi_dc_bridge`). Rotation is size-based and bounded by
+`log_max_no_bytes`/`log_max_no_files` from the bridge config (defaults
+`5242880` bytes / `5` archives), or `LOG_MAX_NO_BYTES`/`LOG_MAX_NO_FILES` via
+`pi_dc_bridge_env`. `pi_dc_bridge_log` still only selects the log path; there
+is no new rc.d variable for rotation.
+
 rc.d variables:
 
 | Variable | Default | Meaning |
@@ -74,6 +82,7 @@ cd /usr/local/pi_dc_bridge
 RELEASE_COOKIE="$(cat /usr/local/etc/pi_dc_bridge/cookie)" \
 PI_DC_CONFIG=/usr/local/etc/pi_dc_bridge/config.json \
 LOG_FILE=/var/log/pi_dc_bridge/bridge.log \
+LOG_MAX_NO_BYTES=5242880 LOG_MAX_NO_FILES=5 \
 bin/pi_dc_bridge start
 ```
 

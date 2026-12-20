@@ -21,6 +21,8 @@ out-of-scope list before editing.
 
 ### 2026-12-20
 
+- Log rotation: file logging rotates by size via OTP `logger_std_h` (`max_no_bytes`/`max_no_files`), bounded by `log_max_no_bytes` (default `5242880`, positive integer; no `infinity`) and `log_max_no_files` (default `5`, non-negative; `0` keeps no archives, `.0` newest), configurable via CLI/env/JSON (plus `log_max_bytes`/`log_max_files` aliases) and applied only when `LOG_FILE`/prod `bridge.log` enables file logging. Tests cover parsing/validation and real rotation with capped archives; README/FreeBSD docs updated.
+
 - Reviewer follow-ups on release candidate hardening: head-keeping
   truncated stream buffer, tool-only `Done.` edit retry, Router monitor
   demonitor on resubscribe, single-chmod inbox persist, case-insensitive

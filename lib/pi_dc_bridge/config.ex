@@ -32,6 +32,8 @@ defmodule PiDcBridge.Config do
             metrics_port: 0,
             metrics_bind: "127.0.0.1",
             log_level: "info",
+            log_max_no_bytes: 5 * 1024 * 1024,
+            log_max_no_files: 5,
             ack_enabled: true,
             commands: @all_commands,
             chats: %{},
@@ -103,6 +105,26 @@ defmodule PiDcBridge.Config do
         metrics_port: get.("metrics_port", "metrics-port", "METRICS_PORT", 0),
         metrics_bind: get.("metrics_bind", "metrics-bind", "METRICS_BIND", "127.0.0.1"),
         log_level: get.("log_level", "log-level", "LOG_LEVEL", "info"),
+        log_max_no_bytes:
+          first_present([
+            Map.get(flags, "log-max-no-bytes"),
+            Map.get(flags, "log-max-bytes"),
+            Map.get(env, "LOG_MAX_NO_BYTES"),
+            Map.get(env, "LOG_MAX_BYTES"),
+            Map.get(file_cfg, "log_max_no_bytes"),
+            Map.get(file_cfg, "log_max_bytes"),
+            5 * 1024 * 1024
+          ]),
+        log_max_no_files:
+          first_present([
+            Map.get(flags, "log-max-no-files"),
+            Map.get(flags, "log-max-files"),
+            Map.get(env, "LOG_MAX_NO_FILES"),
+            Map.get(env, "LOG_MAX_FILES"),
+            Map.get(file_cfg, "log_max_no_files"),
+            Map.get(file_cfg, "log_max_files"),
+            5
+          ]),
         ack_enabled: get.("ack_enabled", "ack", "ACK_ENABLED", true),
         commands:
           first_present_including_empty([
@@ -213,6 +235,15 @@ defmodule PiDcBridge.Config do
   @spec log_level(t()) :: atom()
   def log_level(%__MODULE__{log_level: level}) do
     level |> to_string() |> String.downcase() |> String.to_atom()
+  end
+
+  @spec logger_handler_config(t(), String.t()) :: map()
+  def logger_handler_config(%__MODULE__{} = cfg, log_file) do
+    %{
+      file: String.to_charlist(log_file),
+      max_no_bytes: cfg.log_max_no_bytes,
+      max_no_files: cfg.log_max_no_files
+    }
   end
 
   @spec allowlisted?(t(), String.t() | nil) :: boolean()
@@ -486,6 +517,8 @@ defmodule PiDcBridge.Config do
          {:ok, interval} <- parse_int(cfg.progress_min_interval_ms, "progress min interval"),
          {:ok, max_reply} <- parse_int(cfg.max_reply_chars, "max reply chars"),
          {:ok, max_attachment} <- parse_int(cfg.max_attachment_bytes, "max attachment bytes"),
+         {:ok, log_max_no_bytes} <- parse_int(cfg.log_max_no_bytes, "log max no bytes"),
+         {:ok, log_max_no_files} <- parse_int(cfg.log_max_no_files, "log max no files"),
          {:ok, port} <- parse_int(cfg.send_control_port, "send control port"),
          {:ok, metrics_port} <- parse_int(cfg.metrics_port, "metrics port"),
          {:ok, metrics_bind} <- normalize_bind(cfg.metrics_bind, "metrics bind"),
@@ -509,6 +542,12 @@ defmodule PiDcBridge.Config do
         max_attachment <= 0 ->
           {:error, "invalid max attachment bytes: must be greater than 0"}
 
+        log_max_no_bytes <= 0 ->
+          {:error, "invalid log max no bytes: must be greater than 0"}
+
+        log_max_no_files < 0 ->
+          {:error, "invalid log max no files: must not be negative"}
+
         port < 0 or port > 65535 ->
           {:error, "invalid send control port: #{port} is outside 0..65535"}
 
@@ -525,6 +564,8 @@ defmodule PiDcBridge.Config do
                progress_min_interval_ms: interval,
                max_reply_chars: max_reply,
                max_attachment_bytes: max_attachment,
+               log_max_no_bytes: log_max_no_bytes,
+               log_max_no_files: log_max_no_files,
                send_control_port: port,
                metrics_port: metrics_port,
                metrics_bind: metrics_bind,
