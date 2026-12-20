@@ -12,6 +12,8 @@
 #   FAKE_DC_FAIL_METHODS  comma-separated methods that return an RPC error
 #   FAKE_DC_DELAY_METHODS comma-separated methods delayed before handling
 #   FAKE_DC_DELAY_MS      delay in ms for FAKE_DC_DELAY_METHODS
+#   FAKE_DC_FAIL_FILE     file whose contents (comma-separated) replace
+#                         FAKE_DC_FAIL_METHODS on each request
 
 defmodule FakeDcServer do
   def main do
@@ -42,7 +44,8 @@ defmodule FakeDcServer do
         (System.get_env("FAKE_DC_DELAY_METHODS") || "")
         |> String.split(",", trim: true)
         |> MapSet.new(),
-      delay_ms: parse_delay(System.get_env("FAKE_DC_DELAY_MS"))
+      delay_ms: parse_delay(System.get_env("FAKE_DC_DELAY_MS")),
+      fail_file: System.get_env("FAKE_DC_FAIL_FILE")
     }
 
     # Start with account id tracking if preload specifies one.
@@ -60,6 +63,19 @@ defmodule FakeDcServer do
     end
 
     loop(state)
+  end
+
+  defp current_fail_methods(state) do
+    case state.fail_file do
+      path when is_binary(path) ->
+        case File.read(path) do
+          {:ok, contents} -> contents |> String.split(",", trim: true) |> MapSet.new()
+          _ -> state.fail_methods
+        end
+
+      _ ->
+        state.fail_methods
+    end
   end
 
   defp parse_delay(nil), do: 0
@@ -150,7 +166,9 @@ defmodule FakeDcServer do
           Process.sleep(state.delay_ms)
         end
 
-        if MapSet.member?(state.fail_methods, method) do
+        fail_methods = current_fail_methods(state)
+
+        if MapSet.member?(fail_methods, method) do
           reply(req["id"], :error, %{"code" => -32000, "message" => "fake failure"})
           state
         else

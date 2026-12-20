@@ -209,6 +209,41 @@ defmodule PiDcBridge.DCClientTest do
     assert {:error, _} = Task.await(t2, 3_000)
   end
 
+  test "poll errors back off instead of tight looping and recover", %{
+    tmp: tmp,
+    log: log,
+    incoming: incoming
+  } do
+    fail_file = Path.join(tmp, "fail-methods.txt")
+    File.write!(fail_file, "get_next_event")
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_FILE" => fail_file})
+
+    cfg = TestHelpers.make_config(tmp)
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+    on_exit(fn -> if Process.alive?(dc), do: GenServer.stop(dc) end)
+    assert DCClient.account_id(dc) == 1
+    :ok = DCClient.subscribe(dc)
+
+    Process.sleep(1_100)
+
+    count =
+      Enum.count(TestHelpers.log_entries(log), &(&1["method"] == "get_next_event"))
+
+    assert count >= 2
+    assert count < 10, "expected bounded poll retries, got #{count}"
+
+    File.write!(fail_file, "")
+
+    payload =
+      TestHelpers.incoming(10, 601, "recovered", "alice@example.org")
+      |> Map.put("contextId", 1)
+
+    TestHelpers.write_incoming(incoming, payload)
+
+    assert_receive {:dc_event, %{"event" => %{"kind" => "IncomingMsg", "msgId" => 601}}},
+                   6_000
+  end
+
   test "returns RPC errors to caller", %{tmp: tmp} do
     TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_message"})
     cfg = TestHelpers.make_config(tmp)

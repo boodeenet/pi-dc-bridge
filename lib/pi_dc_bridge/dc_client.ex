@@ -144,7 +144,9 @@ defmodule PiDcBridge.DCClient do
         queue: :queue.new(),
         account_id: nil,
         subscribers: MapSet.new(),
-        stopping: false
+        stopping: false,
+        poll_backoff_ms: 250,
+        poll_timer: nil
       }
 
       {:ok, state, {:continue, :setup}}
@@ -214,6 +216,17 @@ defmodule PiDcBridge.DCClient do
     Logger.error("deltachat rpc server exited status=#{status}")
     state = fail_pending_and_queue(state, {:error, {:dc_exited, status}})
     {:stop, {:dc_port_exited, status}, state}
+  end
+
+  def handle_info(:poll_retry, state) do
+    state = %{state | poll_timer: nil}
+
+    if state.stopping or
+         Enum.any?(state.pending, fn {_id, entry} -> entry.kind == :poll end) do
+      {:noreply, state}
+    else
+      {:noreply, send_poll(state)}
+    end
   end
 
   def handle_info(_other, state), do: {:noreply, state}
@@ -340,6 +353,10 @@ defmodule PiDcBridge.DCClient do
   end
 
   defp send_poll(state) do
+    if state.poll_timer, do: Process.cancel_timer(state.poll_timer)
+
+    state = %{state | poll_timer: nil}
+
     if Enum.any?(state.pending, fn {_id, entry} -> entry.kind == :poll end) do
       state
     else
@@ -347,6 +364,13 @@ defmodule PiDcBridge.DCClient do
       write_request(state.port, id, "get_next_event", [])
       %{state | pending: Map.put(state.pending, id, %{kind: :poll})}
     end
+  end
+
+  defp schedule_poll_retry(state) do
+    if state.poll_timer, do: Process.cancel_timer(state.poll_timer)
+    backoff = Map.get(state, :poll_backoff_ms, 250)
+    timer = Process.send_after(self(), :poll_retry, backoff)
+    %{state | poll_timer: timer, poll_backoff_ms: min(backoff * 2, 5_000)}
   end
 
   # Normal serialized calls ----------------------------------------------------
@@ -417,15 +441,20 @@ defmodule PiDcBridge.DCClient do
         state =
           if Map.has_key?(message, "result") do
             broadcast_event(state, Map.fetch!(message, "result"))
-            state
+            %{state | poll_backoff_ms: 250}
           else
             log_dc_error("get_next_event", message["error"])
             Telemetry.execute([:pi_dc_bridge, :dc, :error], %{}, %{method: "get_next_event"})
             state
           end
 
-        # Keep the long poll alive unless the process is stopping.
-        if state.stopping, do: state, else: send_poll(state)
+        # Keep the long poll alive unless the process is stopping. Errors
+        # back off instead of tight-looping; successes re-poll immediately.
+        cond do
+          state.stopping -> state
+          Map.has_key?(message, "result") -> send_poll(state)
+          true -> schedule_poll_retry(state)
+        end
 
       {%{kind: :call, from: from}, pending} ->
         reply =
