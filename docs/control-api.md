@@ -62,10 +62,11 @@ curl -sS -H 'content-type: application/json' \
 
 ### `POST /inbox/register`
 
-Registers an external target at runtime so matching allowlisted messages route
-to the inbox without editing or restarting the bridge config. The pi extension
-calls this automatically for its mapped target after the first successful poll
-and again after a bridge restart.
+Registers or refreshes an external target at runtime so matching allowlisted
+messages route to the inbox without editing or restarting the bridge config.
+The pi extension calls this automatically for its mapped target after the first
+successful poll, refreshes it at most once per minute, and re-registers
+immediately after a bridge restart.
 
 ```sh
 curl -sS -H 'content-type: application/json' \
@@ -85,10 +86,32 @@ curl -sS -H 'content-type: application/json' \
   `{"ok":true,"address":"alice@example.org"}`.
 - Missing or ambiguous targets, invalid values, and malformed JSON return
   `400`; wrong/missing token returns `401`; unavailable inbox returns `500`.
-- Registrations are in-memory and cleared when the bridge/Inbox restarts.
-  Static `external_chat_ids` / `external_chat_addresses` remain useful as the
-  cold-start fallback before the extension has polled. The sender allowlist is
-  still checked first, so registration never bypasses it.
+- Registrations have a 5 minute TTL, reset on every successful register call.
+  They are persisted to `<data_dir>/external_registrations.json` (mode `0600`)
+  and unexpired entries are reloaded across bridge restarts. Entries that
+  expired while the bridge was down are ignored.
+- Static `external_chat_ids` / `external_chat_addresses` remain useful for the
+  first start before the extension has ever registered, or after a
+  registration has expired. The sender allowlist is still checked first, so
+  registration never bypasses it.
+
+### `POST /inbox/unregister`
+
+Removes a runtime registration so matching messages return to normal per-chat
+`Chat` handling. The pi extension calls this on `session_shutdown`; if pi dies
+without shutting down, the registration expires after the 5 minute TTL.
+
+```sh
+curl -sS -H 'content-type: application/json' \
+  -H 'authorization: Bearer change-me' \
+  -d '{"address":"alice@example.org"}' \
+  http://127.0.0.1:4567/inbox/unregister
+```
+
+- Body and response shape are the same as `POST /inbox/register`. Unregistering
+  a target that is not registered is idempotent and returns `200`.
+- Persisted state is updated immediately; invalid/missing targets return `400`,
+  wrong/missing token `401`, unavailable inbox `500`.
 
 ### `GET /inbox?chat_id=<id>&after=<seq>` or `GET /inbox?address=<addr>&after=<seq>`
 
@@ -249,10 +272,12 @@ Configured addresses are trimmed/lowercased before polling and sending.
   and stops on `session_shutdown`. A `200` response with `"chat_id": null`
   (address not seen yet) is accepted and simply yields no messages.
 - After a successful poll the extension calls `POST /inbox/register` for the
-  mapped target and re-registers after an epoch change, so the bridge config
-  does not need the target for a live session. Static
-  `external_chat_ids` / `external_chat_addresses` remain the cold-start
-  fallback before the extension has polled.
+  mapped target when no successful registration happened in the last 60
+  seconds, and re-registers immediately after an epoch change. On
+  `session_shutdown` it calls `POST /inbox/unregister`. If pi crashes, the
+  registration expires after 5 minutes without refresh. Static
+  `external_chat_ids` / `external_chat_addresses` remain the fallback before
+  the extension has ever registered or after expiry.
 - The poll cursor `after` advances only after a successful injection. If
   `sendUserMessage` throws, the same message is retried on the next poll.
 - Polling is idempotent: already-injected sequences are not injected again.
@@ -287,10 +312,10 @@ node scripts/extension_smoke.mjs
 The script runs a fake control API and a fake pi API and checks inbox
 injection order, steer options, idempotent cursor advance, retry after a
 failed injection, one-send-per-settle, notify levels (`high`, `low`, `none`),
-Delta Chat replies at every level, registration and re-registration after an
-epoch change, epoch reset, outage recovery with one log line per outage, and
-that the token never appears in stderr. `mix test` also runs it when `node` is
-on `PATH`.
+Delta Chat replies at every level, registration, re-registration after an
+epoch change, unregister on shutdown, epoch reset, outage recovery with one log
+line per outage, and that the token never appears in stderr. `mix test` also
+runs it when `node` is on `PATH`.
 
 ### Manual live check (tmux)
 

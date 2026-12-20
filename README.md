@@ -157,9 +157,13 @@ deduplicates entries, and rejects invalid entries with
 `chats`/`commands`/`external_chat_ids`/`external_chat_addresses` requires a
 restart. Unknown top-level keys are ignored. The pi extension can also register
 its mapped target at runtime with `POST /inbox/register`, so editing the bridge
-config is not required for a live session; static `external_chat_ids` /
-`external_chat_addresses` remain the cold-start fallback before the extension
-has polled. On first run the bridge creates an account, calls
+config is not required for a live session. Runtime registrations expire after
+5 minutes without refresh and are persisted to
+`<data_dir>/external_registrations.json` (mode `0600`), so unexpired
+registrations survive a bridge restart. Static `external_chat_ids` /
+`external_chat_addresses` remain the fallback for the first start before the
+extension has ever registered, or after a registration has expired. On first
+run the bridge creates an account, calls
 `add_or_update_transport`, optionally imports a backup, and calls `start_io`.
 The account id is persisted in `data_dir/account.id` (`0600`) and reused on
 restart.
@@ -204,10 +208,13 @@ are ignored.
   from a sender address in `external_chat_addresses`, or for a target
   registered at runtime by the pi extension are marked seen and pushed into a
   bounded in-memory inbox keyed by the actual chat id instead of starting a
-  `Chat`, pi port or session. The allowlist (checked first) and command gating
-  are unchanged for normal chats. See [docs/control-api.md](docs/control-api.md)
-  for `GET /inbox` (by `chat_id` or by `address`), `POST /inbox/register`, and
-  the pi extension that consumes it.
+  `Chat`, pi port or session. Runtime registrations have a 5 minute TTL,
+  refresh on extension polls, persist in `data_dir/external_registrations.json`,
+  and are removed on extension shutdown (or expire if pi dies). The allowlist
+  (checked first) and command gating are unchanged for normal chats. See
+  [docs/control-api.md](docs/control-api.md) for `GET /inbox` (by `chat_id` or
+  by `address`), `POST /inbox/register`, `POST /inbox/unregister`, and the pi
+  extension that consumes it.
 - Progress: one message per run is created on the debounce timer from text
   deltas and tool call names, then updated with `send_edit_request` at the
   capped edit rate and finalized at `message_end` / `agent_settled`. Runs
@@ -357,10 +364,14 @@ the file, and within either source an address wins over a chat id; the
 address-targeted, the extension polls `/inbox?address=...` and replies with
 `POST /send {"address": ..., "text": ...}`; otherwise it uses the `chat_id`
 forms. After the first successful poll the extension calls
-`POST /inbox/register` for the mapped target and re-registers after a bridge
-restart, so the bridge config does not need the chat id/address for a live
-session. Static `external_chat_ids`/`external_chat_addresses` are still
-recommended as the cold-start fallback before the extension has polled.
+`POST /inbox/register` for the mapped target, refreshes the registration at
+most once per minute, and re-registers immediately after a bridge restart. On
+`session_shutdown` it calls `POST /inbox/unregister`. The bridge persists
+unexpired registrations so a bridge restart keeps external routing without a
+config entry, and expires registrations after 5 minutes without refresh if pi
+crashes. Static `external_chat_ids`/`external_chat_addresses` are still useful
+for the first start before the extension has ever registered, or after a
+registration has expired.
 
 Keep the local config private and untracked; the token is never logged or
 committed. The extension polls `/inbox` on the configured interval, advances
