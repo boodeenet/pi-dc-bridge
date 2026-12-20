@@ -77,6 +77,29 @@ defmodule PiDcBridge.ExternalRoutingTest do
     refute File.exists?(ctx.pi_log)
   end
 
+  test "router startup does not block on suspended DC and subscribes after resume", ctx do
+    cfg = TestHelpers.make_config(ctx.tmp, %{"EXTERNAL_CHAT_IDS" => "15"})
+    {:ok, inbox} = Inbox.start_link(name: nil)
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+    on_exit(fn ->
+      TestHelpers.stop_all_chats()
+      if Process.alive?(dc), do: GenServer.stop(dc)
+      if Process.alive?(inbox), do: GenServer.stop(inbox)
+    end)
+
+    :sys.suspend(dc)
+    task = Task.async(fn -> TestHelpers.start_router(cfg, dc, inbox: inbox) end)
+    assert {:ok, router} = Task.await(task, 1_000)
+    on_exit(fn -> if Process.alive?(router), do: GenServer.stop(router) end)
+    :sys.resume(dc)
+
+    inject(ctx, 15, 790, "after resume")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.map(Inbox.fetch(inbox, 15, 0).messages, & &1.text) == ["after resume"]
+    end)
+  end
+
   test "runtime registered external targets route to inbox without config", ctx do
     stack = start_stack(ctx)
 
