@@ -13,6 +13,7 @@
 #   pi_dc_bridge_cookie_file="/usr/local/etc/pi_dc_bridge/cookie"
 #   pi_dc_bridge_log="/var/log/pi_dc_bridge/bridge.log"
 #   pi_dc_bridge_env=""          # optional extra KEY=VALUE pairs
+#   pi_dc_bridge_stop_timeout="15"  # seconds before SIGKILL
 #
 # The release runs `bin/pi_dc_bridge start` in the foreground under daemon(8)
 # so rc.subr can track and stop it. RELEASE_COOKIE is read from the cookie
@@ -30,6 +31,7 @@ desc="Delta Chat to pi bridge"
 : ${pi_dc_bridge_cookie_file:="/usr/local/etc/pi_dc_bridge/cookie"}
 : ${pi_dc_bridge_log:="/var/log/pi_dc_bridge/bridge.log"}
 : ${pi_dc_bridge_env:=""}
+: ${pi_dc_bridge_stop_timeout:=15}
 
 command="/usr/sbin/daemon"
 pidfile="/var/run/${name}.pid"
@@ -43,7 +45,7 @@ load_rc_config $name
 
 pi_dc_bridge_start()
 {
-	local cookie
+	local cookie pid
 
 	if [ ! -f "${pi_dc_bridge_cookie_file}" ]; then
 		warn "${pi_dc_bridge_cookie_file} is missing; set RELEASE_COOKIE or create the cookie file"
@@ -57,6 +59,23 @@ pi_dc_bridge_start()
 
 	cd "${pi_dc_bridge_dir}" || return 1
 
+	if [ -f "${pidfile}" ]; then
+		pid="$(cat "${pidfile}" 2>/dev/null || true)"
+		case "${pid}" in
+		''|*[!0-9]*)
+			warn "invalid pid in ${pidfile}; removing stale pidfile"
+			rm -f "${pidfile}"
+			;;
+		*)
+			if kill -0 "${pid}" 2>/dev/null; then
+				warn "${name} already running as pid ${pid}; not starting"
+				return 1
+			fi
+			rm -f "${pidfile}"
+			;;
+		esac
+	fi
+
 	${command} -p "${pidfile}" -u "${pi_dc_bridge_user}" \
 		env \
 		RELEASE_COOKIE="${cookie}" \
@@ -67,10 +86,97 @@ pi_dc_bridge_start()
 		"${pi_dc_bridge_dir}/bin/pi_dc_bridge" start
 }
 
+pi_dc_bridge_wait_stopped()
+{
+	local pid steps limit_steps term_steps
+
+	case "${pi_dc_bridge_stop_timeout}" in
+	''|*[!0-9]*)
+		pi_dc_bridge_stop_timeout=15
+		;;
+	esac
+	limit_steps=$((pi_dc_bridge_stop_timeout * 5))
+	term_steps=25
+	steps=0
+
+	if [ ! -f "${pidfile}" ]; then
+		return 0
+	fi
+
+	pid="$(cat "${pidfile}" 2>/dev/null || true)"
+	case "${pid}" in
+	''|*[!0-9]*)
+		warn "invalid pid in ${pidfile}; removing stale pidfile"
+		rm -f "${pidfile}"
+		return 0
+		;;
+	esac
+
+	# Graceful wait: 0.2s steps for up to pi_dc_bridge_stop_timeout seconds.
+	# Keep tracking the captured pid even if daemon(8) unlinks the pidfile.
+	while [ "${steps}" -lt "${limit_steps}" ]; do
+		if ! kill -0 "${pid}" 2>/dev/null; then
+			sleep 1
+			rm -f "${pidfile}"
+			return 0
+		fi
+		sleep 0.2
+		steps=$((steps + 1))
+	done
+
+	if ! kill -0 "${pid}" 2>/dev/null; then
+		sleep 1
+		rm -f "${pidfile}"
+		return 0
+	fi
+
+	warn "${name} did not exit within ${pi_dc_bridge_stop_timeout}s; sending SIGTERM to pid ${pid}"
+	kill -TERM "${pid}" 2>/dev/null || true
+	steps=0
+	while [ "${steps}" -lt "${term_steps}" ]; do
+		if ! kill -0 "${pid}" 2>/dev/null; then
+			sleep 1
+			rm -f "${pidfile}"
+			return 0
+		fi
+		sleep 0.2
+		steps=$((steps + 1))
+	done
+
+	if ! kill -0 "${pid}" 2>/dev/null; then
+		sleep 1
+		rm -f "${pidfile}"
+		return 0
+	fi
+
+	warn "${name} still running as pid ${pid}; sending SIGKILL"
+	kill -KILL "${pid}" 2>/dev/null || true
+	steps=0
+	while [ "${steps}" -lt "${term_steps}" ]; do
+		if ! kill -0 "${pid}" 2>/dev/null; then
+			sleep 1
+			rm -f "${pidfile}"
+			return 0
+		fi
+		sleep 0.2
+		steps=$((steps + 1))
+	done
+
+	if ! kill -0 "${pid}" 2>/dev/null; then
+		sleep 1
+		rm -f "${pidfile}"
+		return 0
+	fi
+
+	warn "${name} still running as pid ${pid}; leaving ${pidfile}"
+	return 1
+}
+
 pi_dc_bridge_stop()
 {
-	local cookie
+	local cookie pid rpc_ok
 
+	rpc_ok=0
 	if [ -f "${pi_dc_bridge_cookie_file}" ]; then
 		cookie="$(cat "${pi_dc_bridge_cookie_file}")"
 	else
@@ -80,15 +186,29 @@ pi_dc_bridge_stop()
 	cd "${pi_dc_bridge_dir}" || return 1
 
 	if [ -n "${cookie}" ]; then
-		RELEASE_COOKIE="${cookie}" \
-		RELEASE_NODE="${RELEASE_NODE:-pi_dc_bridge@127.0.0.1}" \
-		"${pi_dc_bridge_dir}/bin/pi_dc_bridge" stop && return 0
+		if RELEASE_COOKIE="${cookie}" \
+			RELEASE_NODE="${RELEASE_NODE:-pi_dc_bridge@127.0.0.1}" \
+			"${pi_dc_bridge_dir}/bin/pi_dc_bridge" stop; then
+			rpc_ok=1
+		fi
 	fi
 
-	if [ -f "${pidfile}" ]; then
-		kill "$(cat "${pidfile}")" 2>/dev/null || true
-		rm -f "${pidfile}"
+	if [ "${rpc_ok}" -eq 0 ] && [ -f "${pidfile}" ]; then
+		pid="$(cat "${pidfile}" 2>/dev/null || true)"
+		case "${pid}" in
+		''|*[!0-9]*)
+			warn "invalid pid in ${pidfile}; removing stale pidfile"
+			rm -f "${pidfile}"
+			;;
+		*)
+			if kill -0 "${pid}" 2>/dev/null; then
+				kill -TERM "${pid}" 2>/dev/null || true
+			fi
+			;;
+		esac
 	fi
+
+	pi_dc_bridge_wait_stopped
 }
 
 pi_dc_bridge_status()
