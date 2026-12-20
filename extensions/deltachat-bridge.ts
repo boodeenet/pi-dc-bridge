@@ -47,6 +47,100 @@ const REQUEST_TIMEOUT_MS = 5000;
 const UNREGISTER_TIMEOUT_MS = 1000;
 const REGISTER_REFRESH_MS = 60000;
 const CONFIG_FILENAME = ".pi/agent/deltachat-bridge.json";
+const STATE_FILENAME = ".pi/agent/deltachat-bridge-state.json";
+
+type SavedCursor = { epoch: string; after: number };
+
+let stateTmpCounter = 0;
+
+function resolveStatePath(): string {
+  return (
+    firstEnv(["DELTACHAT_BRIDGE_STATE", "PI_DC_BRIDGE_STATE"]) ||
+    path.join(os.homedir(), STATE_FILENAME)
+  );
+}
+
+function targetKey(cfg: BridgeConfig): string {
+  return cfg.address ? `address:${cfg.address}` : `chat_id:${String(cfg.chatId)}`;
+}
+
+function parseNonNegativeInt(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const n = Number(value.trim());
+    if (Number.isInteger(n) && n >= 0) return n;
+  }
+  return undefined;
+}
+
+function loadState(statePath: string): Map<string, SavedCursor> {
+  const result = new Map<string, SavedCursor>();
+  const file = readLocalFile(statePath);
+  if (Object.keys(file).length === 0) return result;
+  if (file.version !== undefined && file.version !== 1) return result;
+  const targets = file.targets;
+  if (!targets || typeof targets !== "object" || Array.isArray(targets)) return result;
+
+  let sawInvalid = false;
+  for (const [key, entry] of Object.entries(targets as Record<string, unknown>)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      sawInvalid = true;
+      continue;
+    }
+    const record = entry as Record<string, unknown>;
+    // Only epoch/after are read; a `token` field, if present in a stale or
+    // hand-edited file, is deliberately ignored and never echoed.
+    const epoch = record.epoch;
+    const after = parseNonNegativeInt(record.after);
+    if (typeof epoch !== "string" || epoch.trim() === "" || after === undefined) {
+      sawInvalid = true;
+      continue;
+    }
+    result.set(key, { epoch, after });
+  }
+  if (sawInvalid) {
+    process.stderr.write(
+      `[deltachat-bridge] ignoring invalid entries in state file: ${statePath}\n`
+    );
+  }
+  return result;
+}
+
+function saveState(statePath: string, map: Map<string, SavedCursor>): void {
+  let tmpPath: string | null = null;
+  try {
+    const dir = path.dirname(statePath);
+    fs.mkdirSync(dir, { recursive: true });
+    tmpPath = `${statePath}.tmp-${process.pid}-${++stateTmpCounter}`;
+    const payload = JSON.stringify({
+      version: 1,
+      targets: Object.fromEntries(map.entries()),
+    });
+    fs.writeFileSync(tmpPath, payload, { mode: 0o600 });
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {
+      // Best effort; rename below still only exposes the tmp file's mode.
+    }
+    fs.renameSync(tmpPath, statePath);
+    tmpPath = null;
+    try {
+      fs.chmodSync(statePath, 0o600);
+    } catch {
+      // Best effort.
+    }
+  } catch {
+    // Log the path only: exception text could contain file content.
+    process.stderr.write(`[deltachat-bridge] failed to save state file: ${statePath}\n`);
+    if (tmpPath) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
 
 function firstEnv(names: string[]): string | undefined {
   for (const name of names) {
@@ -273,6 +367,20 @@ export default function (pi: ExtensionAPI) {
   let lastRegisterAt: number | null = null;
   let lastRegisterError: string | null = null;
   let stopped = false;
+  let savedByTarget = new Map<string, SavedCursor>();
+  let statePath = resolveStatePath();
+  let stateTargetKey = "";
+
+  const persistCursor = (): void => {
+    if (lastEpoch === null || stateTargetKey === "") return;
+    savedByTarget.set(stateTargetKey, { epoch: lastEpoch, after });
+    saveState(statePath, savedByTarget);
+  };
+
+  const advanceCursor = (seq: number): void => {
+    after = seq;
+    persistCursor();
+  };
 
   const authHeaders = (cfg: BridgeConfig): Record<string, string> => {
     const headers: Record<string, string> = {};
@@ -372,7 +480,29 @@ export default function (pi: ExtensionAPI) {
         }
 
         if (lastEpoch === null) {
+          const saved = savedByTarget.get(stateTargetKey);
+          if (saved && saved.epoch === epoch) {
+            // Reload with the same bridge epoch: the first poll already
+            // used the persisted cursor optimistically (see startPolling),
+            // so this response only contains unseen messages.
+            lastEpoch = epoch;
+            after = saved.after;
+            await registerExternal(cfg);
+            break;
+          }
+          if (saved) {
+            // Epoch changed while away: discard this response (fetched
+            // with the stale cursor) and refetch from 0 in the new epoch.
+            lastEpoch = epoch;
+            after = 0;
+            persistCursor();
+            response = null;
+            lastRegisterAt = null;
+            await registerExternal(cfg);
+            continue;
+          }
           lastEpoch = epoch;
+          after = 0;
           await registerExternal(cfg);
           break;
         }
@@ -381,6 +511,7 @@ export default function (pi: ExtensionAPI) {
           // Bridge restarted: reset the cursor and refetch from the new epoch.
           lastEpoch = epoch;
           after = 0;
+          persistCursor();
           response = null;
           lastRegisterAt = null;
           await registerExternal(cfg);
@@ -422,13 +553,13 @@ export default function (pi: ExtensionAPI) {
           // Advance the cursor immediately after a successful injection,
           // before any stopped guard, so a shutdown during injection does
           // not cause the same message to be reinjected after a restart.
-          after = seq;
+          advanceCursor(seq);
           lastInjectError = null;
           runExternal = true;
           if (stopped) return;
         } else {
           if (stopped) return;
-          after = seq;
+          advanceCursor(seq);
         }
       }
     } catch (error) {
@@ -451,6 +582,19 @@ export default function (pi: ExtensionAPI) {
 
     config = loadConfig();
 
+    if (config) {
+      statePath = resolveStatePath();
+      stateTargetKey = targetKey(config);
+      savedByTarget = loadState(statePath);
+      lastEpoch = null;
+      // Optimistically resume the persisted cursor: the first poll then
+      // carries it directly when the epoch is unchanged. If the epoch
+      // turns out to have changed, pollOnce discards that response and
+      // refetches from 0 (see the `lastEpoch === null` branch there).
+      after = savedByTarget.get(stateTargetKey)?.after ?? 0;
+      lastRegisterAt = null;
+    }
+
     if (!config) {
       process.stderr.write(
         "[deltachat-bridge] not configured: set DELTACHAT_BRIDGE_CHAT_ADDRESS or DELTACHAT_BRIDGE_CHAT_ID and DELTACHAT_BRIDGE_URL or create ~/.pi/agent/deltachat-bridge.json\n"
@@ -471,6 +615,13 @@ export default function (pi: ExtensionAPI) {
   };
 
   const stopPolling = (): void => {
+    // Flush the current cursor before stopping (best effort; saveState
+    // already logs path-only on failure and never throws).
+    try {
+      persistCursor();
+    } catch {
+      // persistCursor/saveState are best-effort by design.
+    }
     stopped = true;
     if (timer) {
       clearInterval(timer);

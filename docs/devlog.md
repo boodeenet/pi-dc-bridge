@@ -9,18 +9,7 @@ deployment.
 
 ## Active milestone
 
-### FreeBSD deployment script and executable hint (2026-12-20)
-
-Acceptance criteria:
-
-- Add an idempotent FreeBSD install script that installs the built release, config, cookie, service user, directories, rc.d script, sysrc vars, and can start the service.
-- Condense docs/freebsd.md around the script and document local `pi`/Node installs under a service user, including PATH via `pi_dc_bridge_env` and choosing `pi_dc_bridge_user` to match project/pi access.
-- Config executable validation error mentions PATH/current environment so service startup failures are actionable.
-- Tests cover script syntax/content and the improved error message; existing tests stay green.
-
-Out of scope:
-
-- Installing Node/pi/deltachat-rpc-server themselves or modifying other users' home directories.
+None.
 
 ## Deferred
 
@@ -30,6 +19,8 @@ Out of scope:
 ## Done
 
 ### 2026-12-20
+
+- Extension cursor persistence: per-target inbox epoch/`after` saved to an atomic mode-`0600` state file (`DELTACHAT_BRIDGE_STATE`/`PI_DC_BRIDGE_STATE`, default `~/.pi/agent/deltachat-bridge-state.json`, no token) so a reload with the same epoch resumes without reinjection, while an epoch change resets to `0`; malformed state falls back safely. Smoke coverage added; docs updated.
 
 - FreeBSD deployment: idempotent `scripts/install-freebsd.sh` (POSIX `sh`; release/config/cookie/service user/dirs/rc.d/sysrc, `--config`/`--release`/`--no-start`), `docs/freebsd.md` condensed around it with local `pi`/Node-under-service-user `pi_dc_bridge_user` and `pi_dc_bridge_env="PATH=..."` guidance, and config executable errors now mention `PATH`/current environment and `pi_dc_bridge_env`; tests cover script syntax/content/help and the error hint.
 

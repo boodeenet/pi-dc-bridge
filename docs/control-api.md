@@ -254,6 +254,7 @@ Environment variables:
 | `DELTACHAT_BRIDGE_NOTIFY` | no | Terminal notification level: `high`, `low` (default), `none` |
 | `DELTACHAT_BRIDGE_LONG_RUN_MS` | no | Long terminal run threshold for `low`, default `60000` |
 | `DELTACHAT_BRIDGE_CONFIG` | no | Local JSON config path |
+| `DELTACHAT_BRIDGE_STATE` | no | Local state file path for the persisted inbox cursor (alias `PI_DC_BRIDGE_STATE`); default `~/.pi/agent/deltachat-bridge-state.json` |
 
 Local JSON file (mode `0600`, untracked, never commit it):
 
@@ -275,7 +276,8 @@ Configured addresses are trimmed/lowercased before polling and sending.
 
 `PI_DC_BRIDGE_URL`, `PI_DC_BRIDGE_TOKEN`, `PI_DC_BRIDGE_CHAT_ADDRESS`,
 `PI_DC_BRIDGE_CHAT_ID`, `PI_DC_BRIDGE_POLL_MS`, `PI_DC_BRIDGE_NOTIFY`,
-`PI_DC_BRIDGE_LONG_RUN_MS`, and `PI_DC_BRIDGE_CONFIG` are accepted as aliases.
+`PI_DC_BRIDGE_LONG_RUN_MS`, `PI_DC_BRIDGE_CONFIG`, and
+`PI_DC_BRIDGE_STATE` are accepted as aliases.
 
 ### Behavior
 
@@ -297,8 +299,18 @@ Configured addresses are trimmed/lowercased before polling and sending.
   after shutdown is unregistered again before the poll returns, so shutdown
   cannot leave a lingering registration.
 - Polling is idempotent: already-injected sequences are not injected again.
+- The extension persists the per-target inbox `epoch`/`after` cursor to a
+  local state file (`DELTACHAT_BRIDGE_STATE` / `PI_DC_BRIDGE_STATE`, default
+  `~/.pi/agent/deltachat-bridge-state.json`), keyed by the mapped address
+  (preferred) or chat id. Writes are atomic (temp file + rename in the same
+  directory) with mode `0600` and never contain the token. On reload the
+  first poll resumes the saved cursor when the bridge epoch is unchanged, so
+  already-seen messages are not refetched or reinjected; a missing,
+  malformed, or incompatible state file is ignored safely and polling starts
+  from `after=0`.
 - When the response `epoch` changes, the extension resets `after` to `0` and
-  refetches from the new epoch.
+  refetches from the new epoch (including when the epoch changed while the
+  extension was reloaded).
 - Incoming text is injected into the running interactive session with
   `pi.sendUserMessage(text, { deliverAs: "steer" })` (idle starts a turn,
   busy steers). It does not open a new session or spawn a bridge `Chat`.
@@ -331,7 +343,10 @@ failed injection, no reinjection when shutdown races an injection, cleanup
 of a registration that completes after shutdown, one-send-per-settle,
 notify levels (`high`, `low`, `none`), Delta Chat replies at every level,
 registration, re-registration after an
-epoch change, unregister on shutdown, epoch reset, outage recovery with one log
+epoch change, unregister on shutdown, epoch reset, cursor persistence across
+an extension reload with the same epoch (no reinjection) and after an epoch
+change (refetch from 0), state-file mode `0600` with no token, safe fallback
+on malformed state, outage recovery with one log
 line per outage, and that the token never appears in stderr. `mix test` also
 runs it when `node` is on `PATH`.
 

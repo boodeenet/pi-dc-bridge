@@ -363,6 +363,7 @@ export DELTACHAT_BRIDGE_CHAT_ADDRESS=alice@example.org  # mapped sender address 
 # or: export DELTACHAT_BRIDGE_CHAT_ID=43        # mapped Delta Chat chat id (fallback)
 export DELTACHAT_BRIDGE_NOTIFY=low             # high, low (default), none
 export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
+# export DELTACHAT_BRIDGE_STATE=~/.pi/agent/deltachat-bridge-state.json  # persisted inbox cursor (default)
 ```
 
 ```json
@@ -395,7 +396,13 @@ registration has expired.
 Keep the local config private and untracked; the token is never logged or
 committed. The extension polls `/inbox` on the configured interval, advances
 `after` only after a successful injection, and resets its cursor when the
-inbox `epoch` changes after a bridge restart. Incoming text is injected with
+inbox `epoch` changes after a bridge restart. The per-target epoch/`after`
+cursor is persisted to an atomic mode-`0600` state file (default
+`~/.pi/agent/deltachat-bridge-state.json`, override with
+`DELTACHAT_BRIDGE_STATE` / `PI_DC_BRIDGE_STATE`, never containing the token)
+so a reload with the same epoch resumes instead of reinjecting seen
+messages, while an epoch change still refetches from `0`; missing or
+malformed state is ignored safely. Incoming text is injected with
 `pi.sendUserMessage(text, { deliverAs: "steer" })`, so it starts a turn when
 idle and steers a busy run. It tracks the latest assistant text from
 `message_end` and, on `agent_settled`, posts that text to `/send` for the
@@ -414,7 +421,8 @@ retries on the next poll interval, and logs the failure to stderr without
 secrets. Repeated identical poll failures are suppressed until polling
 recovers, so a long outage does not spam the terminal.
 
-Isolated smoke test (fake control API and fake pi, no real Delta Chat/model):
+Isolated smoke test (fake control API and fake pi, no real Delta Chat/model;
+includes extension-reload cursor persistence):
 
 ```sh
 node scripts/extension_smoke.mjs
