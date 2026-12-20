@@ -478,6 +478,151 @@ defmodule PiDcBridge.ConfigTest do
     assert msg =~ "invalid max attachment bytes: must be greater than 0"
   end
 
+  test "log rotation defaults", %{tmp: tmp} do
+    assert {:ok, cfg} = Config.load([], TestHelpers.base_env(tmp))
+    assert cfg.log_max_no_bytes == 5_242_880
+    assert cfg.log_max_no_files == 5
+  end
+
+  test "log rotation config precedence", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+    config_path = Path.join(tmp, "log-rotation.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "log_max_no_bytes" => 111_111,
+               "log_max_no_files" => 2
+             })
+
+    env =
+      base
+      |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD"])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    # JSON only
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.log_max_no_bytes == 111_111
+    assert cfg.log_max_no_files == 2
+
+    # env beats JSON
+    env_override =
+      env
+      |> Map.put("LOG_MAX_NO_BYTES", "222222")
+      |> Map.put("LOG_MAX_NO_FILES", "3")
+
+    assert {:ok, cfg} = Config.load([], env_override)
+    assert cfg.log_max_no_bytes == 222_222
+    assert cfg.log_max_no_files == 3
+
+    # flags beat env
+    assert {:ok, cfg} =
+             Config.load(
+               ["--log-max-no-bytes", "333333", "--log-max-no-files", "4"],
+               env_override
+             )
+
+    assert cfg.log_max_no_bytes == 333_333
+    assert cfg.log_max_no_files == 4
+
+    # short aliases work as fallbacks
+    assert {:ok, cfg} =
+             Config.load(
+               ["--log-max-bytes=444444", "--log-max-files=1"],
+               base
+               |> Map.put("LOG_MAX_BYTES", "555555")
+               |> Map.put("LOG_MAX_FILES", "6")
+             )
+
+    assert cfg.log_max_no_bytes == 444_444
+    assert cfg.log_max_no_files == 1
+
+    assert {:ok, cfg} =
+             Config.load(
+               [],
+               base
+               |> Map.put("LOG_MAX_BYTES", "555555")
+               |> Map.put("LOG_MAX_FILES", "6")
+             )
+
+    assert cfg.log_max_no_bytes == 555_555
+    assert cfg.log_max_no_files == 6
+  end
+
+  test "invalid log rotation values rejected", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+
+    for bad <- ["0", "-1", "nope", "1.5", "infinity"] do
+      assert {:error, msg} = Config.load([], Map.put(base, "LOG_MAX_NO_BYTES", bad))
+      assert msg =~ "invalid log max no bytes", "for #{bad}: #{msg}"
+    end
+
+    for bad <- ["-1", "nope", "1.5"] do
+      assert {:error, msg} = Config.load([], Map.put(base, "LOG_MAX_NO_FILES", bad))
+      assert msg =~ "invalid log max no files", "for #{bad}: #{msg}"
+    end
+
+    # 0 files is valid: rotate but keep no archives
+    assert {:ok, cfg} = Config.load([], Map.put(base, "LOG_MAX_NO_FILES", "0"))
+    assert cfg.log_max_no_files == 0
+
+    config_path = Path.join(tmp, "bad-log-rotation.json")
+    work = TestHelpers.work_dir(tmp)
+
+    env =
+      base
+      |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD"])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    check = fn extra, needle ->
+      assert :ok =
+               Config.write_file(
+                 config_path,
+                 %{
+                   "addr" => "bridge@example.org",
+                   "password" => "x",
+                   "allowlist" => "alice@example.org",
+                   "default_cwd" => work
+                 }
+                 |> Map.merge(extra)
+               )
+
+      assert {:error, msg} = Config.load([], env)
+      assert msg =~ needle, "for #{inspect(extra)}: #{msg}"
+    end
+
+    check.(%{"log_max_no_bytes" => 0}, "invalid log max no bytes: must be greater than 0")
+    check.(%{"log_max_no_files" => -1}, "invalid log max no files: must not be negative")
+  end
+
+  test "logger handler config includes rotation settings", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+    assert {:ok, cfg} = Config.load([], base)
+
+    assert Config.logger_handler_config(cfg, "/tmp/bridge.log") == %{
+             file: ~c"/tmp/bridge.log",
+             max_no_bytes: 5_242_880,
+             max_no_files: 5
+           }
+
+    env =
+      base
+      |> Map.put("LOG_MAX_NO_BYTES", "1000")
+      |> Map.put("LOG_MAX_NO_FILES", "2")
+
+    assert {:ok, cfg} = Config.load([], env)
+
+    assert Config.logger_handler_config(cfg, "/tmp/bridge.log") == %{
+             file: ~c"/tmp/bridge.log",
+             max_no_bytes: 1000,
+             max_no_files: 2
+           }
+  end
+
   test "metrics_port and metrics_bind defaults", %{tmp: tmp} do
     assert {:ok, cfg} = Config.load([], TestHelpers.base_env(tmp))
     assert cfg.metrics_port == 0
