@@ -9,7 +9,9 @@ defmodule PiDcBridge.Router do
   use GenServer
   require Logger
 
-  alias PiDcBridge.{Attachment, Chat, Config, DCClient, Inbox}
+  alias PiDcBridge.{Attachment, Chat, Config, DCClient, Inbox, Session}
+
+  @session_prefix_regex ~r/\A@([A-Za-z0-9._-]{1,32})\s+(\S.*)\z/s
 
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name)
@@ -191,7 +193,7 @@ defmodule PiDcBridge.Router do
                 )
             end
           else
-            route_external(state, chat_id, message, address)
+            route_external(state, account_id, chat_id, message, address)
           end
         else
           settings = Config.chat_settings(state.config, chat_id, address)
@@ -210,15 +212,142 @@ defmodule PiDcBridge.Router do
     end
   end
 
-  defp route_external(state, chat_id, message, address) do
+  defp route_external(state, account_id, chat_id, message, address) do
+    active = active_sessions(state, chat_id, address)
+    text = String.trim_trailing(message["text"] || "")
+
+    cond do
+      text == "/sessions" ->
+        send_external_notice(
+          state,
+          account_id,
+          chat_id,
+          "Active sessions: " <> session_list(active)
+        )
+
+      true ->
+        route_external_text(state, account_id, chat_id, message, address, active, text)
+    end
+  end
+
+  defp route_external_text(state, account_id, chat_id, message, address, active, text) do
+    case Regex.run(@session_prefix_regex, text) do
+      [_, name, body] ->
+        candidate = String.downcase(name)
+
+        if candidate in active do
+          push_external(state, chat_id, message, address, candidate, String.trim_leading(body))
+        else
+          send_external_notice(
+            state,
+            account_id,
+            chat_id,
+            unknown_session_text(candidate, active)
+          )
+        end
+
+      _no_prefix_match ->
+        route_external_unprefixed(state, account_id, chat_id, message, address, active, text)
+    end
+  end
+
+  defp route_external_unprefixed(state, account_id, chat_id, message, address, active, text) do
+    cond do
+      String.starts_with?(text, "@") ->
+        token = text |> String.split(~r/\s+/, parts: 2) |> List.first()
+        candidate = token |> String.replace_prefix("@", "") |> String.downcase()
+
+        cond do
+          candidate == "" ->
+            send_external_notice(state, account_id, chat_id, "Usage: @<session> <text>")
+
+          Session.valid?(candidate) and candidate in active ->
+            send_external_notice(state, account_id, chat_id, "Usage: @<session> <text>")
+
+          true ->
+            send_external_notice(
+              state,
+              account_id,
+              chat_id,
+              unknown_session_text(candidate, active)
+            )
+        end
+
+      length(active) == 1 ->
+        push_external(state, chat_id, message, address, List.first(active), text)
+
+      active == [] ->
+        send_external_notice(
+          state,
+          account_id,
+          chat_id,
+          "No active sessions. Prefix messages with @<session> <text> or send /sessions."
+        )
+
+      true ->
+        send_external_notice(
+          state,
+          account_id,
+          chat_id,
+          "Multiple active sessions: #{Enum.join(active, ", ")}. Prefix messages with @<session> <text>."
+        )
+    end
+  end
+
+  defp active_sessions(state, chat_id, address) do
+    sessions =
+      try do
+        Inbox.active_sessions(state.inbox, chat_id, address)
+      catch
+        _kind, _reason -> []
+      end
+
+    # Static config is only a fallback: `default` is synthesised when no
+    # runtime session is registered for this chat/address. Once any runtime
+    # session exists, only those sessions are active.
+    sessions =
+      if sessions == [] and Config.external_chat?(state.config, chat_id, address) do
+        [Session.default()]
+      else
+        sessions
+      end
+
+    sessions |> Enum.uniq() |> Enum.sort()
+  end
+
+  defp session_list([]), do: "none"
+  defp session_list(sessions), do: Enum.join(sessions, ", ")
+
+  defp unknown_session_text(candidate, active) do
+    "Unknown session \"#{candidate}\". Active sessions: #{session_list(active)}."
+  end
+
+  defp send_external_notice(state, account_id, chat_id, text) do
+    try do
+      case DCClient.send_message(state.dc, account_id, chat_id, text) do
+        {:ok, _} ->
+          :ok
+
+        {:error, reason} ->
+          Logger.warning("could not send external notice chat_id=#{chat_id}: #{inspect(reason)}")
+      end
+    catch
+      kind, reason ->
+        Logger.warning(
+          "could not send external notice chat_id=#{chat_id}: #{inspect({kind, reason})}"
+        )
+    end
+  end
+
+  defp push_external(state, chat_id, message, address, session, text) do
     entry = %{
       msg_id: message["id"],
-      text: message["text"] || "",
+      text: text,
       sender: address || ""
     }
 
     try do
-      case Inbox.push(state.inbox, chat_id, entry) do
+      case Inbox.push(state.inbox, chat_id, entry, session) do
         {:ok, _stored} ->
           :ok
 

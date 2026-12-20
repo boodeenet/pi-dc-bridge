@@ -34,7 +34,7 @@ defmodule PiDcBridge.MetricsTest do
     {:ok, pid} = Metrics.start_link(config: cfg, name: nil)
 
     on_exit(fn ->
-      if Process.alive?(pid), do: GenServer.stop(pid)
+      TestHelpers.stop_if_alive(pid)
     end)
 
     %{cfg: cfg, pid: pid, port: Metrics.port(pid)}
@@ -59,7 +59,7 @@ defmodule PiDcBridge.MetricsTest do
   test "metrics_port 0 disables listener", ctx do
     cfg = TestHelpers.make_config(ctx.tmp, %{"METRICS_PORT" => "0"})
     {:ok, pid} = Metrics.start_link(config: cfg, name: nil)
-    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    on_exit(fn -> TestHelpers.stop_if_alive(pid) end)
 
     assert Metrics.port(pid) == nil
 

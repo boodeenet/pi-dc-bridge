@@ -19,7 +19,7 @@ defmodule PiDcBridge.DCClientTest do
   } do
     cfg = TestHelpers.make_config(tmp)
     {:ok, dc} = TestHelpers.start_dc(cfg)
-    on_exit(fn -> if Process.alive?(dc), do: GenServer.stop(dc) end)
+    on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
 
     assert DCClient.account_id(dc) == 1
 
@@ -87,7 +87,7 @@ defmodule PiDcBridge.DCClientTest do
     Process.sleep(100)
 
     {:ok, dc2} = TestHelpers.start_dc(cfg)
-    on_exit(fn -> if Process.alive?(dc2), do: GenServer.stop(dc2) end)
+    on_exit(fn -> TestHelpers.stop_if_alive(dc2) end)
     assert DCClient.account_id(dc2) == 1
 
     entries = TestHelpers.log_entries(log)
@@ -108,7 +108,7 @@ defmodule PiDcBridge.DCClientTest do
       })
 
     {:ok, dc} = TestHelpers.start_dc(cfg)
-    on_exit(fn -> if Process.alive?(dc), do: GenServer.stop(dc) end)
+    on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
     assert DCClient.account_id(dc) == 1
 
     TestHelpers.wait_for_log(log, fn entries ->
@@ -125,7 +125,7 @@ defmodule PiDcBridge.DCClientTest do
   test "download_full_message, save_msg_file and send_message with file", %{tmp: tmp, log: log} do
     cfg = TestHelpers.make_config(tmp)
     {:ok, dc} = TestHelpers.start_dc(cfg)
-    on_exit(fn -> if Process.alive?(dc), do: GenServer.stop(dc) end)
+    on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
 
     assert {:ok, msg_id} =
              DCClient.send_message(dc, 1, 10, "with file",
@@ -220,7 +220,7 @@ defmodule PiDcBridge.DCClientTest do
 
     cfg = TestHelpers.make_config(tmp)
     {:ok, dc} = TestHelpers.start_dc(cfg)
-    on_exit(fn -> if Process.alive?(dc), do: GenServer.stop(dc) end)
+    on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
     assert DCClient.account_id(dc) == 1
     :ok = DCClient.subscribe(dc)
 
@@ -248,7 +248,7 @@ defmodule PiDcBridge.DCClientTest do
     TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_message"})
     cfg = TestHelpers.make_config(tmp)
     {:ok, dc} = TestHelpers.start_dc(cfg)
-    on_exit(fn -> if Process.alive?(dc), do: GenServer.stop(dc) end)
+    on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
 
     assert {:error, {:rpc_error, -32000, "fake failure"}} = DCClient.get_message(dc, 1, 999)
   end

@@ -23,7 +23,7 @@ defmodule PiDcBridge.PiClientTest do
         owner: self()
       )
 
-    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    on_exit(fn -> TestHelpers.stop_if_alive(pid) end)
     pid
   end
 

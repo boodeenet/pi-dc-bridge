@@ -39,6 +39,7 @@ const server = http.createServer((req, res) => {
       chat_id: url.searchParams.get("chat_id"),
       address: url.searchParams.get("address"),
       after: url.searchParams.get("after"),
+      session: url.searchParams.get("session"),
     });
     if (!authorized) {
       res.writeHead(401, { "content-type": "application/json" });
@@ -219,7 +220,16 @@ const TARGET_ENV_NAMES = [
   "PI_DC_BRIDGE_CONFIG",
   "DELTACHAT_BRIDGE_STATE",
   "PI_DC_BRIDGE_STATE",
+  "DELTACHAT_BRIDGE_SESSION",
+  "PI_DC_BRIDGE_SESSION",
 ];
+
+const cleanupDirs = [];
+function freshHomeDir(label) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `deltachat-bridge-smoke-home-${label}-`));
+  cleanupDirs.push(dir);
+  return dir;
+}
 
 let statePathCounter = 0;
 let currentStatePath = null;
@@ -298,6 +308,9 @@ function setEnv(baseUrl, overrides = {}) {
     delete process.env[key];
   }
 
+  if (overrides.session !== undefined) {
+    process.env[overrides.sessionEnv || "DELTACHAT_BRIDGE_SESSION"] = overrides.session;
+  }
   if (overrides.notify !== undefined) {
     process.env.DELTACHAT_BRIDGE_NOTIFY = overrides.notify;
   }
@@ -399,7 +412,7 @@ async function exerciseTarget(mod, baseUrl, { label, envOverrides = {}, epoch, f
   const registrations = state.registrations.map((r) => ({ ...r }));
   await fake.emit("session_shutdown", {});
   const unregistrations = state.unregistrations.map((r) => ({ ...r }));
-  return { fake, queries, sends, registrations, unregistrations, reply };
+  return { fake, queries, sends, registrations, unregistrations, reply, statePath: currentStatePath };
 }
 
 async function main() {
@@ -858,7 +871,7 @@ async function main() {
     // Scenario H: cursor persistence across extension reloads
     // ---------------------------------------------------------------------
     {
-      const key = `chat_id:${CHAT_ID}`;
+      const key = `chat_id:${CHAT_ID}|default`;
 
       // (a) Same-epoch reload: first poll carries the persisted `after`
       // and already-seen messages are not reinjected.
@@ -999,11 +1012,239 @@ async function main() {
       }
     }
 
+    // ---------------------------------------------------------------------
+    // Scenario I: named sessions via env, file keys, invalid fallback
+    // ---------------------------------------------------------------------
+    {
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: "session env",
+        epoch: "epoch-session-env",
+        envOverrides: { session: " Work " },
+      });
+      assert.equal(r.queries[0].session, "work");
+      assert.deepEqual(r.registrations, [{ chat_id: CHAT_ID, session: "work" }]);
+      assert.deepEqual(r.unregistrations, [{ chat_id: CHAT_ID, session: "work" }]);
+      assert.equal(r.sends[0].payload.session, "work");
+      assert.equal(r.sends[0].payload.text, r.reply, "extension must not add the [session] prefix");
+    }
+    {
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: "session alias env",
+        epoch: "epoch-session-alias",
+        envOverrides: { session: "Other", sessionEnv: "PI_DC_BRIDGE_SESSION" },
+      });
+      assert.equal(r.queries[0].session, "other");
+      assert.deepEqual(r.registrations, [{ chat_id: CHAT_ID, session: "other" }]);
+    }
+    for (const key of ["session", "session_name", "sessionName"]) {
+      const cfgPath = writeConfigFile({
+        url: baseUrl,
+        token: TOKEN,
+        poll_ms: 25,
+        [key]: " Work ",
+      });
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: `file session ${key}`,
+        epoch: `epoch-session-file-${key}`,
+        envOverrides: { configPath: cfgPath },
+      });
+      assert.equal(r.queries[0].session, "work", `file key ${key}`);
+      assert.deepEqual(r.registrations, [{ chat_id: CHAT_ID, session: "work" }]);
+      assert.equal(r.sends[0].payload.session, "work");
+    }
+    {
+      // Explicit `default` counts as configured and is sent.
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: "explicit default session",
+        epoch: "epoch-session-default",
+        envOverrides: { session: "default" },
+      });
+      assert.equal(r.queries[0].session, "default");
+      assert.deepEqual(r.registrations, [{ chat_id: CHAT_ID, session: "default" }]);
+      const saved = JSON.parse(fs.readFileSync(r.statePath, "utf8"));
+      assert.deepEqual(Object.keys(saved.targets), [`chat_id:${CHAT_ID}|default`]);
+    }
+    {
+      // Invalid session: warning plus legacy mode (no session field anywhere).
+      const before = stderrLines.length;
+      const r = await exerciseTarget(mod, baseUrl, {
+        label: "invalid session",
+        epoch: "epoch-session-invalid",
+        envOverrides: { session: "bad name!" },
+      });
+      assert.ok(
+        stderrLines.slice(before).some((l) => l.includes("ignoring invalid session name")),
+        "invalid session must warn"
+      );
+      assert.equal(r.queries[0].session, null);
+      assert.deepEqual(r.registrations, [{ chat_id: CHAT_ID }]);
+      assert.deepEqual(r.unregistrations, [{ chat_id: CHAT_ID }]);
+      assert.ok(!("session" in r.sends[0].payload), "legacy send must omit session");
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario J: per-session default state files in one HOME do not clobber
+    // ---------------------------------------------------------------------
+    {
+      const home = freshHomeDir("multi");
+      const prevHome = process.env.HOME;
+      const runDefaultPath = async (session, epoch, label) => {
+        setEnv(baseUrl);
+        delete process.env.DELTACHAT_BRIDGE_STATE;
+        delete process.env.PI_DC_BRIDGE_STATE;
+        process.env.HOME = home;
+        if (session !== undefined) process.env.DELTACHAT_BRIDGE_SESSION = session;
+        resetServer(epoch, [
+          { seq: 1, msg_id: 1901, text: `${label} question`, sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi();
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => fake.injections.length === 1, `${label} injection`);
+        const queries = state.inboxQueries.map((q) => ({ ...q }));
+        await fake.emit("session_shutdown", {});
+        return { fake, queries };
+      };
+      try {
+        const agentDir = path.join(home, ".pi", "agent");
+        const workState = path.join(agentDir, "deltachat-bridge-state.work.json");
+        const otherState = path.join(agentDir, "deltachat-bridge-state.other.json");
+        const defaultState = path.join(agentDir, "deltachat-bridge-state.default.json");
+
+        const w = await runDefaultPath("work", "epoch-home-work", "work home");
+        assert.equal(w.queries[0].session, "work");
+        assert.ok(fs.existsSync(workState), "work session state file");
+        const workContent = fs.readFileSync(workState, "utf8");
+        assert.deepEqual(JSON.parse(workContent).targets, {
+          [`chat_id:${CHAT_ID}|work`]: { epoch: "epoch-home-work", after: 1 },
+        });
+
+        const o = await runDefaultPath("other", "epoch-home-other", "other home");
+        assert.equal(o.queries[0].session, "other");
+        assert.ok(fs.existsSync(otherState), "other session state file");
+        assert.equal(
+          fs.readFileSync(workState, "utf8"),
+          workContent,
+          "other session must not clobber work state"
+        );
+        assert.deepEqual(JSON.parse(fs.readFileSync(otherState, "utf8")).targets, {
+          [`chat_id:${CHAT_ID}|other`]: { epoch: "epoch-home-other", after: 1 },
+        });
+
+        const d = await runDefaultPath(undefined, "epoch-home-default", "default home");
+        assert.equal(d.queries[0].session, null);
+        assert.ok(fs.existsSync(defaultState), "legacy session state file");
+        assert.deepEqual(JSON.parse(fs.readFileSync(defaultState, "utf8")).targets, {
+          [`chat_id:${CHAT_ID}|default`]: { epoch: "epoch-home-default", after: 1 },
+        });
+      } finally {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+        delete process.env.DELTACHAT_BRIDGE_SESSION;
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario K: legacy default state file migrates to per-session file
+    // ---------------------------------------------------------------------
+    {
+      const home = freshHomeDir("legacy");
+      const prevHome = process.env.HOME;
+      const agentDir = path.join(home, ".pi", "agent");
+      fs.mkdirSync(agentDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(agentDir, "deltachat-bridge-state.json"),
+        JSON.stringify({
+          version: 1,
+          targets: { [`chat_id:${CHAT_ID}`]: { epoch: "epoch-legacy-migrate", after: 1 } },
+        })
+      );
+      try {
+        setEnv(baseUrl);
+        delete process.env.DELTACHAT_BRIDGE_STATE;
+        delete process.env.PI_DC_BRIDGE_STATE;
+        delete process.env.DELTACHAT_BRIDGE_SESSION;
+        process.env.HOME = home;
+        resetServer("epoch-legacy-migrate", [
+          { seq: 1, msg_id: 2001, text: "already seen legacy", sender: "alice@example.org" },
+          { seq: 2, msg_id: 2002, text: "new legacy message", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi();
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "new legacy message"),
+          "legacy migration injection"
+        );
+        assert.equal(state.inboxQueries[0].after, "1", "legacy cursor must resume");
+        assert.equal(state.inboxQueries[0].session, null);
+        await sleep(60);
+        assert.deepEqual(fake.injections.map((i) => i.text), ["new legacy message"]);
+        await fake.emit("session_shutdown", {});
+        const migrated = path.join(agentDir, "deltachat-bridge-state.default.json");
+        assert.ok(fs.existsSync(migrated), "legacy state must migrate to per-session default file");
+        assert.deepEqual(JSON.parse(fs.readFileSync(migrated, "utf8")).targets, {
+          [`chat_id:${CHAT_ID}|default`]: { epoch: "epoch-legacy-migrate", after: 2 },
+        });
+      } finally {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario L: explicit shared state file keeps per-session keys under
+    // sequential use (processes run one after another here; concurrent
+    // processes sharing one explicit path can clobber each other, so use
+    // distinct paths per process); legacy keys without a suffix resume
+    // as `default`
+    // ---------------------------------------------------------------------
+    {
+      const sp = freshStatePath("shared");
+      await exerciseTarget(mod, baseUrl, {
+        label: "shared work",
+        epoch: "epoch-shared",
+        envOverrides: { session: "work", statePath: sp },
+      });
+      await exerciseTarget(mod, baseUrl, {
+        label: "shared other",
+        epoch: "epoch-shared",
+        envOverrides: { session: "other", statePath: sp },
+      });
+      const saved = JSON.parse(fs.readFileSync(sp, "utf8"));
+      assert.deepEqual(saved.targets[`chat_id:${CHAT_ID}|work`], { epoch: "epoch-shared", after: 1 });
+      assert.deepEqual(saved.targets[`chat_id:${CHAT_ID}|other`], { epoch: "epoch-shared", after: 1 });
+
+      const sp2 = writeStateFile({
+        version: 1,
+        targets: { [`chat_id:${CHAT_ID}`]: { epoch: "epoch-explicit-legacy", after: 1 } },
+      });
+      setEnv(baseUrl, { statePath: sp2 });
+      resetServer("epoch-explicit-legacy", [
+        { seq: 2, msg_id: 2101, text: "explicit legacy resumed", sender: "alice@example.org" },
+      ]);
+      const fake = createFakePi();
+      mod.default(fake.pi);
+      await fake.emit("session_start");
+      await waitFor(
+        () => fake.injections.some((i) => i.text === "explicit legacy resumed"),
+        "explicit legacy key injection"
+      );
+      assert.equal(state.inboxQueries[0].after, "1");
+      await fake.emit("session_shutdown", {});
+      assert.deepEqual(JSON.parse(fs.readFileSync(sp2, "utf8")).targets, {
+        [`chat_id:${CHAT_ID}|default`]: { epoch: "epoch-explicit-legacy", after: 2 },
+      });
+    }
+
     assert.ok(
       stderrLines.every((line) => !line.includes(TOKEN)),
       "stderr must not contain the token"
     );
   } finally {
+    for (const dir of cleanupDirs) {
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
     for (const p of createdStatePaths) deleteStateFile(p);
     process.stderr.write = originalStderrWrite;
   }

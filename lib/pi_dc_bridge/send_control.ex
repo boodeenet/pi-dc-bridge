@@ -10,7 +10,7 @@ defmodule PiDcBridge.SendControl do
   use GenServer
   require Logger
 
-  alias PiDcBridge.{Config, DCClient, Inbox, Json, Telemetry}
+  alias PiDcBridge.{Config, DCClient, Inbox, Json, Session, Telemetry}
 
   @max_request_bytes 64 * 1024
 
@@ -241,9 +241,10 @@ defmodule PiDcBridge.SendControl do
   defp dispatch("POST", "/inbox/register", headers, body, _dc, config, inbox) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
+         {:ok, session} <- parse_session_param(payload),
          {:ok, target} <- parse_register_target(payload),
-         :ok <- register_external(inbox, target) do
-      {200, target_response(target)}
+         :ok <- register_external(inbox, target, session || Session.default()) do
+      {200, target_response(target, session || Session.default())}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
     end
@@ -252,9 +253,10 @@ defmodule PiDcBridge.SendControl do
   defp dispatch("POST", "/inbox/unregister", headers, body, _dc, config, inbox) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
+         {:ok, session} <- parse_session_param(payload),
          {:ok, target} <- parse_register_target(payload),
-         :ok <- unregister_external(inbox, target) do
-      {200, target_response(target)}
+         :ok <- unregister_external(inbox, target, session || Session.default()) do
+      {200, target_response(target, session || Session.default())}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
     end
@@ -263,19 +265,32 @@ defmodule PiDcBridge.SendControl do
   defp dispatch("POST", "/send", headers, body, dc, config, _inbox) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
+         {:ok, session} <- parse_session_param(payload),
          {:ok, text, file_info} <- validate_send(payload, config),
+         text = prefix_session_text(text, session),
          text = truncate_send_text(text, config),
          {:ok, chat_id} <- resolve_target(payload, dc, config),
          {:ok, msg_id} <- send_message(dc, chat_id, text, file_info, config) do
       response = %{"ok" => true, "chat_id" => chat_id, "message_id" => msg_id}
 
       response =
-        if file_info do
-          response
-          |> Map.put("filename", file_info.filename)
-          |> Map.put("bytes", file_info.bytes)
-        else
-          response
+        cond do
+          file_info && session ->
+            response
+            |> Map.put("filename", file_info.filename)
+            |> Map.put("bytes", file_info.bytes)
+            |> Map.put("session", session)
+
+          file_info ->
+            response
+            |> Map.put("filename", file_info.filename)
+            |> Map.put("bytes", file_info.bytes)
+
+          session ->
+            Map.put(response, "session", session)
+
+          true ->
+            response
         end
 
       {200, response}
@@ -291,9 +306,11 @@ defmodule PiDcBridge.SendControl do
   defp handle_inbox_query(query, headers, dc, config, inbox) do
     with :ok <- authorize(headers, config),
          {:ok, params} <- parse_query(query),
+         {:ok, session} <- parse_session_param(params),
          {:ok, target} <- parse_inbox_target(params),
          {:ok, after_seq} <- parse_after_param(params),
-         {:ok, response} <- fetch_inbox(inbox, dc, target, after_seq) do
+         {:ok, response} <-
+           fetch_inbox(inbox, dc, target, after_seq, session || Session.default()) do
       {200, response}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
@@ -399,13 +416,45 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp target_response({:chat_id, chat_id}), do: %{"ok" => true, "chat_id" => chat_id}
-  defp target_response({:address, address}), do: %{"ok" => true, "address" => address}
+  defp target_response({:chat_id, chat_id}, session),
+    do: %{"ok" => true, "chat_id" => chat_id, "session" => session}
 
-  defp register_external(inbox, target) do
+  defp target_response({:address, address}, session),
+    do: %{"ok" => true, "address" => address, "session" => session}
+
+  # Absent `session` is legacy (`nil`); present-but-blank/invalid (including
+  # an explicit JSON `null`, which decodes to `nil`) is a 400. Query params
+  # are always strings, so `?session=` arrives as `""` and is likewise 400;
+  # only a genuinely absent key stays legacy.
+  defp parse_session_param(params) when is_map(params) do
+    cond do
+      not Map.has_key?(params, "session") ->
+        {:ok, nil}
+
+      is_nil(Map.get(params, "session")) ->
+        {:error, 400, "invalid session"}
+
+      true ->
+        case Session.parse_optional(Map.get(params, "session")) do
+          {:ok, session} -> {:ok, session}
+          :error -> {:error, 400, "invalid session"}
+        end
+    end
+  end
+
+  defp parse_session_param(_params), do: {:error, 400, "invalid session"}
+
+  defp prefix_session_text(text, session) when is_binary(text) and not is_nil(session) do
+    if String.trim(text) == "", do: text, else: "[" <> session <> "] " <> text
+  end
+
+  defp prefix_session_text(text, _session), do: text
+
+  defp register_external(inbox, target, session) do
     try do
-      case Inbox.register(inbox, target) do
+      case Inbox.register(inbox, target, session) do
         :ok -> :ok
+        {:error, :invalid_session} -> {:error, 400, "invalid session"}
         {:error, _reason} -> {:error, 400, "invalid target"}
       end
     catch
@@ -413,10 +462,11 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp unregister_external(inbox, target) do
+  defp unregister_external(inbox, target, session) do
     try do
-      case Inbox.unregister(inbox, target) do
+      case Inbox.unregister(inbox, target, session) do
         :ok -> :ok
+        {:error, :invalid_session} -> {:error, 400, "invalid session"}
         {:error, _reason} -> {:error, 400, "invalid target"}
       end
     catch
@@ -437,28 +487,28 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp fetch_inbox(inbox, _dc, {:chat_id, chat_id}, after_seq) do
+  defp fetch_inbox(inbox, _dc, {:chat_id, chat_id}, after_seq, session) do
     try do
-      {:ok, Inbox.fetch(inbox, chat_id, after_seq)}
+      {:ok, Inbox.fetch(inbox, chat_id, after_seq, session)}
     catch
       _kind, _reason -> {:error, 500, "inbox unavailable"}
     end
   end
 
-  defp fetch_inbox(inbox, dc, {:address, address}, after_seq) do
+  defp fetch_inbox(inbox, dc, {:address, address}, after_seq, session) do
     # Existing-only resolution: polling by address must never create a chat
     # (only /send may). Before any contact/chat exists for the address we
     # return a null chat_id with an empty page so clients can keep polling.
     case resolve_existing_chat_id(dc, address) do
       nil ->
         try do
-          {:ok, %{chat_id: nil, epoch: Inbox.epoch(inbox), messages: []}}
+          {:ok, %{chat_id: nil, session: session, epoch: Inbox.epoch(inbox), messages: []}}
         catch
           _kind, _reason -> {:error, 500, "inbox unavailable"}
         end
 
       chat_id ->
-        fetch_inbox(inbox, dc, {:chat_id, chat_id}, after_seq)
+        fetch_inbox(inbox, dc, {:chat_id, chat_id}, after_seq, session)
     end
   end
 

@@ -28,8 +28,8 @@ defmodule PiDcBridge.AttachmentTest do
 
     on_exit(fn ->
       TestHelpers.stop_all_chats()
-      if Process.alive?(router), do: GenServer.stop(router)
-      if Process.alive?(dc), do: GenServer.stop(dc)
+      TestHelpers.stop_if_alive(router)
+      TestHelpers.stop_if_alive(dc)
     end)
 
     %{cfg: cfg, dc: dc, router: router}

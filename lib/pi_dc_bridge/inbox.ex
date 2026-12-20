@@ -12,12 +12,22 @@ defmodule PiDcBridge.Inbox do
   restart and reset their cursor. Runtime registrations have a TTL and are
   persisted to `storage_path` when configured: unexpired registrations survive
   a bridge restart and expire when the owning extension stops refreshing them.
+
+  Entries and registrations are keyed by named session (see
+  `PiDcBridge.Session`); the legacy unnamed session is `"default"`. Queues
+  are per `(chat_id, session)` while sequence numbers stay globally
+  monotonic, so a cursor (`after`) on one session never sees another
+  session's messages. Persistence format v2 nests expiry timestamps by
+  session (`chat_ids`/`addresses` map a target to a `session -> expires_at`
+  object); the pre-session format (integer expiry per target) is migrated
+  to session `"default"` on load and rewritten as v2 on the next persist
+  (not on load).
   """
 
   use GenServer
   require Logger
 
-  alias PiDcBridge.Json
+  alias PiDcBridge.{Json, Session}
 
   @default_max_messages 100
   @default_registration_ttl_ms 300_000
@@ -34,38 +44,96 @@ defmodule PiDcBridge.Inbox do
       else: GenServer.start_link(__MODULE__, opts)
   end
 
-  @spec push(GenServer.server(), integer(), map() | keyword()) :: {:ok, map()} | {:error, term()}
-  def push(server \\ __MODULE__, chat_id, entry) do
-    GenServer.call(server, {:push, chat_id, entry})
+  @spec push(GenServer.server(), integer(), map() | keyword(), String.t() | nil) ::
+          {:ok, map()} | {:error, term()}
+  def push(server \\ __MODULE__, chat_id, entry, session \\ Session.default()) do
+    case Session.normalize(session) do
+      {:ok, session} -> GenServer.call(server, {:push, chat_id, entry, session})
+      :error -> {:error, :invalid_session}
+    end
   end
 
-  @spec fetch(GenServer.server(), integer(), integer()) :: map()
-  def fetch(server \\ __MODULE__, chat_id, after_seq) do
-    GenServer.call(server, {:fetch, chat_id, after_seq})
+  @spec fetch(GenServer.server(), integer(), integer(), String.t() | nil) :: map()
+  def fetch(server \\ __MODULE__, chat_id, after_seq, session \\ Session.default()) do
+    normalized =
+      case Session.normalize(session) do
+        {:ok, session} -> session
+        :error -> nil
+      end
+
+    GenServer.call(server, {:fetch, chat_id, after_seq, normalized})
   end
 
   @spec epoch(GenServer.server()) :: String.t()
   def epoch(server \\ __MODULE__), do: GenServer.call(server, :epoch)
 
-  @spec register(GenServer.server(), {:chat_id, integer()} | {:address, String.t()}) ::
+  @spec register(
+          GenServer.server(),
+          {:chat_id, integer()} | {:address, String.t()},
+          String.t() | nil
+        ) ::
           :ok | {:error, term()}
-  def register(server \\ __MODULE__, target) do
-    GenServer.call(server, {:register, target})
+  def register(server \\ __MODULE__, target, session \\ Session.default()) do
+    case Session.normalize(session) do
+      {:ok, session} -> GenServer.call(server, {:register, target, session})
+      :error -> {:error, :invalid_session}
+    end
   end
 
-  @spec unregister(GenServer.server(), {:chat_id, integer()} | {:address, String.t()}) ::
+  @spec unregister(
+          GenServer.server(),
+          {:chat_id, integer()} | {:address, String.t()},
+          String.t() | nil
+        ) ::
           :ok | {:error, term()}
-  def unregister(server \\ __MODULE__, target) do
-    GenServer.call(server, {:unregister, target})
+  def unregister(server \\ __MODULE__, target, session \\ Session.default()) do
+    case Session.normalize(session) do
+      {:ok, session} -> GenServer.call(server, {:unregister, target, session})
+      :error -> {:error, :invalid_session}
+    end
   end
 
-  @spec registered_external?(GenServer.server(), integer() | String.t() | nil, String.t() | nil) ::
-          boolean()
-  def registered_external?(server \\ __MODULE__, chat_id, address) do
+  @spec registered_external?(
+          GenServer.server(),
+          integer() | String.t() | nil,
+          String.t() | nil,
+          String.t() | nil
+        ) :: boolean()
+  def registered_external?(server \\ __MODULE__, chat_id, address, session \\ nil) do
+    normalized =
+      case session do
+        nil ->
+          nil
+
+        _ ->
+          case Session.normalize(session) do
+            {:ok, value} -> value
+            :error -> :invalid
+          end
+      end
+
+    if normalized == :invalid do
+      false
+    else
+      try do
+        GenServer.call(server, {:registered_external?, chat_id, address, normalized})
+      catch
+        _kind, _reason -> false
+      end
+    end
+  end
+
+  @doc """
+  Sorted names of sessions with an unexpired registration matching the chat
+  id or sender address. Expired registrations are pruned first.
+  """
+  @spec active_sessions(GenServer.server(), integer() | String.t() | nil, String.t() | nil) ::
+          [String.t()]
+  def active_sessions(server \\ __MODULE__, chat_id, address) do
     try do
-      GenServer.call(server, {:registered_external?, chat_id, address})
+      GenServer.call(server, {:active_sessions, chat_id, address})
     catch
-      _kind, _reason -> false
+      _kind, _reason -> []
     end
   end
 
@@ -125,7 +193,7 @@ defmodule PiDcBridge.Inbox do
     {:reply, state.epoch, state}
   end
 
-  def handle_call({:push, chat_id, entry}, _from, state) do
+  def handle_call({:push, chat_id, entry, session}, _from, state) do
     entry = normalize_entry(entry)
     seq = state.next_seq
 
@@ -136,60 +204,68 @@ defmodule PiDcBridge.Inbox do
       sender: entry.sender
     }
 
-    existing = Map.get(state.chats, chat_id, [])
+    key = {chat_id, session}
+    existing = Map.get(state.chats, key, [])
     updated = keep_recent(existing ++ [stored], state.max_messages)
 
     state = %{
       state
-      | chats: Map.put(state.chats, chat_id, updated),
+      | chats: Map.put(state.chats, key, updated),
         next_seq: seq + 1
     }
 
     {:reply, {:ok, stored}, state}
   end
 
-  def handle_call({:fetch, chat_id, after_seq}, _from, state) do
+  def handle_call({:fetch, chat_id, after_seq, session}, _from, state) do
     messages =
-      state.chats
-      |> Map.get(chat_id, [])
-      |> Enum.filter(&(&1.seq > after_seq))
+      if session do
+        state.chats
+        |> Map.get({chat_id, session}, [])
+        |> Enum.filter(&(&1.seq > after_seq))
+      else
+        []
+      end
 
-    response = %{chat_id: chat_id, epoch: state.epoch, messages: messages}
+    response = %{chat_id: chat_id, session: session, epoch: state.epoch, messages: messages}
     {:reply, response, state}
   end
 
-  def handle_call({:register, {:chat_id, chat_id}}, _from, state)
+  def handle_call({:register, {:chat_id, chat_id}, session}, _from, state)
       when is_integer(chat_id) and chat_id > 0 do
     now = now_ms()
-    existed? = Map.has_key?(state.external_chat_ids, chat_id)
+    key = {chat_id, session}
+    pruned_ids = prune_expired(state.external_chat_ids, now)
+    # Compute existence after pruning so re-registration after expiry
+    # counts as new and force-persists immediately.
+    existed? = Map.has_key?(pruned_ids, key)
 
     state = %{
       state
-      | external_chat_ids:
-          state.external_chat_ids
-          |> prune_expired(now)
-          |> Map.put(chat_id, now + state.registration_ttl_ms),
+      | external_chat_ids: Map.put(pruned_ids, key, now + state.registration_ttl_ms),
         external_addresses: prune_expired(state.external_addresses, now)
     }
 
     {:reply, :ok, maybe_persist(state, now, not existed?)}
   end
 
-  def handle_call({:register, {:address, address}}, _from, state) when is_binary(address) do
+  def handle_call({:register, {:address, address}, session}, _from, state)
+      when is_binary(address) do
     normalized = address |> String.trim() |> String.downcase()
 
     if normalized == "" do
       {:reply, {:error, :invalid_address}, state}
     else
       now = now_ms()
-      existed? = Map.has_key?(state.external_addresses, normalized)
+      key = {normalized, session}
+      pruned_addresses = prune_expired(state.external_addresses, now)
+      # Compute existence after pruning so re-registration after expiry
+      # counts as new and force-persists immediately.
+      existed? = Map.has_key?(pruned_addresses, key)
 
       state = %{
         state
-        | external_addresses:
-            state.external_addresses
-            |> prune_expired(now)
-            |> Map.put(normalized, now + state.registration_ttl_ms),
+        | external_addresses: Map.put(pruned_addresses, key, now + state.registration_ttl_ms),
           external_chat_ids: prune_expired(state.external_chat_ids, now)
       }
 
@@ -197,24 +273,26 @@ defmodule PiDcBridge.Inbox do
     end
   end
 
-  def handle_call({:register, _target}, _from, state) do
+  def handle_call({:register, _target, _session}, _from, state) do
     {:reply, {:error, :invalid_target}, state}
   end
 
-  def handle_call({:unregister, {:chat_id, chat_id}}, _from, state)
+  def handle_call({:unregister, {:chat_id, chat_id}, session}, _from, state)
       when is_integer(chat_id) and chat_id > 0 do
     now = now_ms()
 
     state = %{
       state
-      | external_chat_ids: state.external_chat_ids |> prune_expired(now) |> Map.delete(chat_id),
+      | external_chat_ids:
+          state.external_chat_ids |> prune_expired(now) |> Map.delete({chat_id, session}),
         external_addresses: prune_expired(state.external_addresses, now)
     }
 
     {:reply, :ok, maybe_persist(state, now, true)}
   end
 
-  def handle_call({:unregister, {:address, address}}, _from, state) when is_binary(address) do
+  def handle_call({:unregister, {:address, address}, session}, _from, state)
+      when is_binary(address) do
     normalized = address |> String.trim() |> String.downcase()
 
     if normalized == "" do
@@ -225,7 +303,7 @@ defmodule PiDcBridge.Inbox do
       state = %{
         state
         | external_addresses:
-            state.external_addresses |> prune_expired(now) |> Map.delete(normalized),
+            state.external_addresses |> prune_expired(now) |> Map.delete({normalized, session}),
           external_chat_ids: prune_expired(state.external_chat_ids, now)
       }
 
@@ -233,16 +311,16 @@ defmodule PiDcBridge.Inbox do
     end
   end
 
-  def handle_call({:unregister, _target}, _from, state) do
+  def handle_call({:unregister, _target, _session}, _from, state) do
     {:reply, {:error, :invalid_target}, state}
   end
 
-  def handle_call({:registered_external?, chat_id, address}, _from, state) do
+  def handle_call({:registered_external?, chat_id, address, session}, _from, state) do
     now = now_ms()
 
     id_match =
       case parse_chat_id(chat_id) do
-        {:ok, id} -> unexpired?(Map.get(state.external_chat_ids, id), now)
+        {:ok, id} -> registration_match?(state.external_chat_ids, id, session, now)
         :error -> false
       end
 
@@ -252,13 +330,45 @@ defmodule PiDcBridge.Inbox do
           normalized = value |> String.trim() |> String.downcase()
 
           normalized != "" and
-            unexpired?(Map.get(state.external_addresses, normalized), now)
+            registration_match?(state.external_addresses, normalized, session, now)
 
         _ ->
           false
       end
 
     {:reply, id_match or address_match, state}
+  end
+
+  def handle_call({:active_sessions, chat_id, address}, _from, state) do
+    now = now_ms()
+
+    chat_ids = prune_expired(state.external_chat_ids, now)
+    addresses = prune_expired(state.external_addresses, now)
+
+    parsed_id =
+      case parse_chat_id(chat_id) do
+        {:ok, id} -> id
+        :error -> nil
+      end
+
+    normalized_address =
+      case address do
+        value when is_binary(value) ->
+          value |> String.trim() |> String.downcase()
+
+        _ ->
+          ""
+      end
+
+    sessions =
+      []
+      |> collect_sessions(chat_ids, parsed_id)
+      |> collect_sessions(addresses, normalized_address)
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    state = %{state | external_chat_ids: chat_ids, external_addresses: addresses}
+    {:reply, sessions, state}
   end
 
   @impl true
@@ -331,13 +441,35 @@ defmodule PiDcBridge.Inbox do
     end
   end
 
+  defp registration_match?(registrations, key, nil, now) do
+    Enum.any?(registrations, fn
+      {{target, _session}, expires_at} -> target == key and unexpired?(expires_at, now)
+      _ -> false
+    end)
+  end
+
+  defp registration_match?(registrations, key, session, now) do
+    unexpired?(Map.get(registrations, {key, session}), now)
+  end
+
+  defp collect_sessions(acc, _registrations, nil), do: acc
+  defp collect_sessions(acc, _registrations, ""), do: acc
+
+  defp collect_sessions(acc, registrations, target) do
+    Enum.reduce(registrations, acc, fn
+      {{key, session}, _expires_at}, inner_acc when key == target ->
+        [session | inner_acc]
+
+      _entry, inner_acc ->
+        inner_acc
+    end)
+  end
+
   defp persist(state) do
     data = %{
-      "chat_ids" =>
-        Map.new(state.external_chat_ids, fn {chat_id, expires_at} ->
-          {Integer.to_string(chat_id), expires_at}
-        end),
-      "addresses" => state.external_addresses
+      "version" => 2,
+      "chat_ids" => nest_registrations(state.external_chat_ids, &Integer.to_string/1),
+      "addresses" => nest_registrations(state.external_addresses, & &1)
     }
 
     path = state.storage_path
@@ -387,11 +519,27 @@ defmodule PiDcBridge.Inbox do
     end
   end
 
+  defp nest_registrations(registrations, key_to_string) do
+    Enum.reduce(registrations, %{}, fn {{target, session}, expires_at}, acc ->
+      key = key_to_string.(target)
+      inner = acc |> Map.get(key, %{}) |> Map.put(session, expires_at)
+      Map.put(acc, key, inner)
+    end)
+  end
+
   defp decode_registrations(binary, now) do
     case Json.decode(binary) do
-      map when is_map(map) ->
+      %{"version" => 2} = map ->
         {parse_registered_ids(Map.get(map, "chat_ids"), now),
          parse_registered_addresses(Map.get(map, "addresses"), now)}
+
+      %{} = map ->
+        if Map.get(map, "version") in [nil, 1] do
+          {parse_registered_ids(Map.get(map, "chat_ids"), now),
+           parse_registered_addresses(Map.get(map, "addresses"), now)}
+        else
+          {%{}, %{}}
+        end
 
       _ ->
         {%{}, %{}}
@@ -402,14 +550,35 @@ defmodule PiDcBridge.Inbox do
       {%{}, %{}}
   end
 
-  defp parse_registered_ids(map, now) when is_map(map) do
-    Enum.reduce(map, %{}, fn {key, expires_at}, acc ->
-      with {:ok, chat_id} <- parse_chat_id(key),
-           true <- chat_id > 0,
-           true <- unexpired?(expires_at, now) do
-        Map.put(acc, chat_id, expires_at)
+  # Each value is either a legacy integer expiry (session `"default"`) or a
+  # v2/v1-tolerant `session -> expiry` object. Invalid sessions/values and
+  # expired entries are skipped.
+  defp session_expiries(value, now) when is_integer(value) do
+    if unexpired?(value, now), do: [{Session.default(), value}], else: []
+  end
+
+  defp session_expiries(value, now) when is_map(value) do
+    Enum.flat_map(value, fn {session, expires_at} ->
+      if Session.valid?(session) and unexpired?(expires_at, now) do
+        [{session |> String.trim() |> String.downcase(), expires_at}]
       else
-        _ -> acc
+        []
+      end
+    end)
+  end
+
+  defp session_expiries(_value, _now), do: []
+
+  defp parse_registered_ids(map, now) when is_map(map) do
+    Enum.reduce(map, %{}, fn {key, value}, acc ->
+      case parse_chat_id(key) do
+        {:ok, chat_id} when chat_id > 0 ->
+          Enum.reduce(session_expiries(value, now), acc, fn {session, expires_at}, inner ->
+            Map.put(inner, {chat_id, session}, expires_at)
+          end)
+
+        _ ->
+          acc
       end
     end)
   end
@@ -417,13 +586,15 @@ defmodule PiDcBridge.Inbox do
   defp parse_registered_ids(_map, _now), do: %{}
 
   defp parse_registered_addresses(map, now) when is_map(map) do
-    Enum.reduce(map, %{}, fn {key, expires_at}, acc ->
+    Enum.reduce(map, %{}, fn {key, value}, acc ->
       normalized = key |> to_string() |> String.trim() |> String.downcase()
 
-      if normalized != "" and unexpired?(expires_at, now) do
-        Map.put(acc, normalized, expires_at)
-      else
+      if normalized == "" do
         acc
+      else
+        Enum.reduce(session_expiries(value, now), acc, fn {session, expires_at}, inner ->
+          Map.put(inner, {normalized, session}, expires_at)
+        end)
       end
     end)
   end
