@@ -91,6 +91,27 @@ defmodule PiDcBridge.PiClientTest do
              "type" => "message_update",
              "assistantMessageEvent" => %{"type" => "toolcall_delta", "delta" => "{}"}
            }) in [nil, ""]
+
+    assert PiClient.event_text_delta(%{
+             "type" => "message_update",
+             "assistantMessageEvent" => %{"type" => "thinking_delta", "delta" => "secret"},
+             "message" => %{"content" => [%{"type" => "text", "text" => "should not leak"}]}
+           }) == nil
+
+    assert PiClient.event_text_delta(%{
+             "type" => "message_update",
+             "assistantMessageEvent" => %{"type" => "toolcall_delta", "delta" => "{}"},
+             "message" => %{"content" => [%{"type" => "text", "text" => "should not leak"}]}
+           }) == nil
+  end
+
+  test "command and port return errors after owner exit", %{tmp: tmp} do
+    pid = start_pi(tmp)
+    assert is_port(PiClient.port(pid))
+    GenServer.stop(pid)
+    Process.sleep(50)
+    assert {:error, _} = PiClient.command(pid, "prompt", %{"message" => "hi"})
+    assert {:error, _} = PiClient.port(pid)
   end
 
   test "sends steer, follow_up, abort, and clear_queue commands", %{tmp: tmp, log: log} do
