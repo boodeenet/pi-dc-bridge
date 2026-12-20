@@ -160,6 +160,8 @@ defmodule PiDcBridge.InboxTest do
     assert :ok = Inbox.register(inbox, {:address, "Alice@Example.ORG"})
     assert File.exists?(path)
     assert File.stat!(path).mode |> Bitwise.band(0o777) == 0o600
+    assert Path.wildcard(Path.join(Path.dirname(path), ".tmp.*")) == []
+    assert Path.wildcard(path <> ".tmp.*") == []
 
     Process.sleep(40)
     assert :ok = Inbox.register(inbox, {:chat_id, 15})
@@ -182,6 +184,12 @@ defmodule PiDcBridge.InboxTest do
 
     assert :ok = Inbox.unregister(inbox2, {:chat_id, 15})
     refute Inbox.registered_external?(inbox2, 15, nil)
+    assert File.stat!(path).mode |> Bitwise.band(0o777) == 0o600
+    assert Path.wildcard(path <> ".tmp.*") == []
+    assert :ok = Inbox.register(inbox2, {:chat_id, 15})
+    assert File.stat!(path).mode |> Bitwise.band(0o777) == 0o600
+    assert Path.wildcard(path <> ".tmp.*") == []
+    assert :ok = Inbox.unregister(inbox2, {:chat_id, 15})
     GenServer.stop(inbox2)
 
     inbox3 =

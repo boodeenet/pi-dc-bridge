@@ -345,7 +345,15 @@ defmodule PiDcBridge.Inbox do
 
     try do
       File.mkdir_p!(Path.dirname(path))
-      File.write!(tmp, Json.encode!(data) <> "\n", [:binary])
+      {:ok, fd} = File.open(tmp, [:write, :binary, :exclusive])
+      File.chmod(tmp, 0o600)
+
+      try do
+        :ok = IO.binwrite(fd, Json.encode!(data) <> "\n")
+      after
+        File.close(fd)
+      end
+
       File.chmod(tmp, 0o600)
       File.rename!(tmp, path)
       File.chmod(path, 0o600)
