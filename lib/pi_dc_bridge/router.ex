@@ -11,6 +11,8 @@ defmodule PiDcBridge.Router do
 
   alias PiDcBridge.{Attachment, Chat, Config, DCClient, Inbox, Session}
 
+  @session_prefix_regex ~r/\A@([A-Za-z0-9._-]{1,32})\s+(\S.*)\z/s
+
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name)
 
@@ -229,9 +231,8 @@ defmodule PiDcBridge.Router do
   end
 
   defp route_external_text(state, account_id, chat_id, message, address, active, text) do
-    cond do
-      Regex.match?(~r/\A@([A-Za-z0-9._-]{1,32})\s+(\S.*)\z/s, text) ->
-        [_, name, body] = Regex.run(~r/\A@([A-Za-z0-9._-]{1,32})\s+(\S.*)\z/s, text)
+    case Regex.run(@session_prefix_regex, text) do
+      [_, name, body] ->
         candidate = String.downcase(name)
 
         if candidate in active do
@@ -245,19 +246,31 @@ defmodule PiDcBridge.Router do
           )
         end
 
+      _no_prefix_match ->
+        route_external_unprefixed(state, account_id, chat_id, message, address, active, text)
+    end
+  end
+
+  defp route_external_unprefixed(state, account_id, chat_id, message, address, active, text) do
+    cond do
       String.starts_with?(text, "@") ->
         token = text |> String.split(~r/\s+/, parts: 2) |> List.first()
         candidate = token |> String.replace_prefix("@", "") |> String.downcase()
 
-        if Session.valid?(candidate) do
-          send_external_notice(state, account_id, chat_id, "Usage: @<session> <text>")
-        else
-          send_external_notice(
-            state,
-            account_id,
-            chat_id,
-            unknown_session_text(candidate, active)
-          )
+        cond do
+          candidate == "" ->
+            send_external_notice(state, account_id, chat_id, "Usage: @<session> <text>")
+
+          Session.valid?(candidate) and candidate in active ->
+            send_external_notice(state, account_id, chat_id, "Usage: @<session> <text>")
+
+          true ->
+            send_external_notice(
+              state,
+              account_id,
+              chat_id,
+              unknown_session_text(candidate, active)
+            )
         end
 
       length(active) == 1 ->
@@ -289,14 +302,17 @@ defmodule PiDcBridge.Router do
         _kind, _reason -> []
       end
 
+    # Static config is only a fallback: `default` is synthesised when no
+    # runtime session is registered for this chat/address. Once any runtime
+    # session exists, only those sessions are active.
     sessions =
-      if Config.external_chat?(state.config, chat_id, address) do
-        Enum.uniq([Session.default() | sessions])
+      if sessions == [] and Config.external_chat?(state.config, chat_id, address) do
+        [Session.default()]
       else
         sessions
       end
 
-    Enum.sort(sessions)
+    sessions |> Enum.uniq() |> Enum.sort()
   end
 
   defp session_list([]), do: "none"

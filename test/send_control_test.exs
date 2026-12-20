@@ -448,20 +448,34 @@ defmodule PiDcBridge.SendControlTest do
         "session" => "work"
       })
 
-    TestHelpers.wait_until!(fn -> length(send_msgs(ctx.dc_log)) >= 4 end)
+    # Whitespace-only text on a file-only send stays untagged.
+    {200, resp} =
+      post_send(s.port, %{
+        "chat_id" => 10,
+        "text" => "   ",
+        "file" => path,
+        "session" => "work"
+      })
+
+    assert resp["session"] == "work"
+
+    TestHelpers.wait_until!(fn -> length(send_msgs(ctx.dc_log)) >= 5 end)
 
     assert send_msgs(ctx.dc_log) == [
              [1, 10, %{"text" => "plain"}],
              [1, 10, %{"text" => "[default] tagged"}],
              [1, 10, %{"text" => "", "file" => path, "filename" => "note.txt"}],
-             [1, 10, %{"text" => "[work] with file", "file" => path, "filename" => "note.txt"}]
+             [1, 10, %{"text" => "[work] with file", "file" => path, "filename" => "note.txt"}],
+             [1, 10, %{"text" => "   ", "file" => path, "filename" => "note.txt"}]
            ]
   end
 
   test "invalid session on /send is 400 and sends nothing", ctx do
     s = start_control(ctx)
 
-    for session <- ["", "   ", "bad name!", String.duplicate("a", 33), 42, true] do
+    # `nil` encodes as JSON `null`: an explicit null is invalid, unlike an
+    # absent `session` key (legacy, covered by the tagging test above).
+    for session <- ["", "   ", "bad name!", String.duplicate("a", 33), 42, true, nil] do
       {status, response} =
         post_send(s.port, %{"chat_id" => 10, "text" => "hi", "session" => session})
 

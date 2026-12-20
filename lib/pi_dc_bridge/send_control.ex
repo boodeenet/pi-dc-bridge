@@ -422,22 +422,30 @@ defmodule PiDcBridge.SendControl do
   defp target_response({:address, address}, session),
     do: %{"ok" => true, "address" => address, "session" => session}
 
-  # Absent `session` is legacy (`nil`); present-but-blank/invalid is a 400.
+  # Absent `session` is legacy (`nil`); present-but-blank/invalid (including
+  # an explicit JSON `null`, which decodes to `nil`) is a 400. Query params
+  # are always strings, so `?session=` arrives as `""` and is likewise 400;
+  # only a genuinely absent key stays legacy.
   defp parse_session_param(params) when is_map(params) do
-    if Map.has_key?(params, "session") do
-      case Session.parse_optional(Map.get(params, "session")) do
-        {:ok, session} -> {:ok, session}
-        :error -> {:error, 400, "invalid session"}
-      end
-    else
-      {:ok, nil}
+    cond do
+      not Map.has_key?(params, "session") ->
+        {:ok, nil}
+
+      is_nil(Map.get(params, "session")) ->
+        {:error, 400, "invalid session"}
+
+      true ->
+        case Session.parse_optional(Map.get(params, "session")) do
+          {:ok, session} -> {:ok, session}
+          :error -> {:error, 400, "invalid session"}
+        end
     end
   end
 
   defp parse_session_param(_params), do: {:error, 400, "invalid session"}
 
   defp prefix_session_text(text, session) when is_binary(text) and not is_nil(session) do
-    if text == "", do: text, else: "[" <> session <> "] " <> text
+    if String.trim(text) == "", do: text, else: "[" <> session <> "] " <> text
   end
 
   defp prefix_session_text(text, _session), do: text

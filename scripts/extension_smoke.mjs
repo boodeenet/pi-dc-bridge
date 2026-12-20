@@ -1193,8 +1193,11 @@ async function main() {
     }
 
     // ---------------------------------------------------------------------
-    // Scenario L: explicit shared state file keeps per-session keys; legacy
-    // keys without a suffix resume as `default`
+    // Scenario L: explicit shared state file keeps per-session keys under
+    // sequential use (processes run one after another here; concurrent
+    // processes sharing one explicit path can clobber each other, so use
+    // distinct paths per process); legacy keys without a suffix resume
+    // as `default`
     // ---------------------------------------------------------------------
     {
       const sp = freshStatePath("shared");

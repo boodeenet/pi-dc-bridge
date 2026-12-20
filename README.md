@@ -225,8 +225,11 @@ are ignored.
   only when exactly one session is active (otherwise the bridge replies
   listing the sessions, without guessing, and pushes nothing), and unknown
   sessions get a clear reply. The legacy unnamed session displays as
-  `default` and can be addressed with `@default`; static external chats
-  keep that legacy routing. Runtime registrations are per session, have a
+  `default` and can be addressed with `@default`; static external entries
+  are only a fallback `default` when no runtime session is registered for
+  the chat/address — once a runtime session registers, only the runtime
+  sessions are active (register `default` explicitly to keep legacy
+  routing alongside named sessions). Runtime registrations are per session, have a
   5 minute TTL, refresh on extension polls, persist in
   `data_dir/external_registrations.json`, and are removed on extension
   shutdown (or expire if pi dies). External
@@ -419,10 +422,12 @@ inbox `epoch` changes after a bridge restart. The per-target epoch/`after`
 cursor is persisted to an atomic mode-`0600` state file (default
 `~/.pi/agent/deltachat-bridge-state.<session>.json` — `default` for legacy
 sessions — override with `DELTACHAT_BRIDGE_STATE` / `PI_DC_BRIDGE_STATE`,
-never containing the token), keyed by target plus `|<session>`, so multiple
-extension processes (named sessions) do not clobber each other's cursors;
-an existing legacy `deltachat-bridge-state.json` is migrated once to the
-per-session default file. A reload with the same epoch resumes instead of
+never containing the token), keyed by target plus `|<session>`. The default
+per-session state files are safe for concurrent sessions, while an explicit
+shared `DELTACHAT_BRIDGE_STATE` path is only safe for sequential use (each
+process writes its whole in-memory map) — give concurrent processes distinct
+paths. An existing legacy `deltachat-bridge-state.json` is migrated once to
+the per-session default file. A reload with the same epoch resumes instead of
 reinjecting seen messages, while an epoch change still refetches from `0`;
 missing or malformed state is ignored safely. Incoming text is injected with
 `pi.sendUserMessage(text, { deliverAs: "steer" })`, so it starts a turn when

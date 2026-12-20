@@ -589,6 +589,37 @@ defmodule PiDcBridge.InboxTest do
     refute inspect(decoded) =~ "bad name"
   end
 
+  test "re-registering after expiry force-persists immediately", ctx do
+    path = Path.join(ctx.tmp, "external_registrations_reregister.json")
+
+    # Long persist interval: only a forced persist (a registration that did
+    # not exist after pruning expired entries) writes the file promptly.
+    inbox =
+      start_inbox(
+        storage_path: path,
+        registration_ttl_ms: 80,
+        persist_interval_ms: 60_000
+      )
+
+    assert :ok = Inbox.register(inbox, {:chat_id, 15}, "work")
+
+    first_expiry = Json.decode(File.read!(path))["chat_ids"]["15"]["work"]
+
+    assert is_integer(first_expiry)
+
+    Process.sleep(110)
+    refute Inbox.registered_external?(inbox, 15, nil, "work")
+
+    # The expired entry still sits in the file with its old expiry; the
+    # re-registration must rewrite it now, not after the persist interval.
+    assert :ok = Inbox.register(inbox, {:chat_id, 15}, "work")
+    assert Inbox.registered_external?(inbox, 15, nil, "work")
+
+    second_expiry = Json.decode(File.read!(path))["chat_ids"]["15"]["work"]
+
+    assert second_expiry > first_expiry
+  end
+
   test "unknown persistence version is ignored safely", ctx do
     path = Path.join(ctx.tmp, "external_registrations_unknown.json")
     future = System.system_time(:millisecond) + 60_000
@@ -669,5 +700,44 @@ defmodule PiDcBridge.InboxTest do
     assert {200, body} = post.("/inbox/unregister", %{"chat_id" => 15, "session" => "work"})
     assert body == %{"ok" => true, "chat_id" => 15, "session" => "work"}
     refute Inbox.registered_external?(inbox, 15, nil, "work")
+  end
+
+  test "explicit null session is 400 on register, inbox and send", ctx do
+    inbox = start_inbox()
+    c = start_control(ctx, inbox)
+
+    # `session: null` in JSON is an explicit (invalid) value, not the legacy
+    # absent key, so every session-aware endpoint rejects it.
+    for {method, path, payload} <- [
+          {"POST", "/inbox/register", %{"chat_id" => 15, "session" => nil}},
+          {"POST", "/inbox/unregister", %{"chat_id" => 15, "session" => nil}},
+          {"POST", "/send", %{"chat_id" => 15, "text" => "hi", "session" => nil}}
+        ] do
+      {status, body} =
+        TestHelpers.http_request(c.port, method, path, Json.encode!(payload), [])
+
+      assert status == 400, "expected 400 for #{path} session=null, got #{status}"
+      assert Json.decode(body) == %{"ok" => false, "error" => "invalid session"}
+    end
+
+    refute Inbox.registered_external?(inbox, 15, nil, "default")
+
+    # Query-string inbox: an explicitly present but empty `session=` is the
+    # query equivalent of an explicit invalid value (never legacy-absent).
+    assert {400, body} = get_inbox_raw(c.port, "/inbox?chat_id=10&after=0&session=")
+    assert body == %{"ok" => false, "error" => "invalid session"}
+
+    # Absent session stays legacy on the same endpoints.
+    {status, raw} =
+      TestHelpers.http_request(
+        c.port,
+        "POST",
+        "/inbox/register",
+        Json.encode!(%{"chat_id" => 15}),
+        []
+      )
+
+    assert status == 200
+    assert Json.decode(raw) == %{"ok" => true, "chat_id" => 15, "session" => "default"}
   end
 end

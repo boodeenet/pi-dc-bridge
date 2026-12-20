@@ -101,8 +101,10 @@ function targetKey(cfg: BridgeConfig): string {
 }
 
 // Legacy cursor keys had no `|session` suffix; they belong to `default`.
+// Only a well-formed `|<session>` suffix counts as already normalized;
+// a stray `|` elsewhere (e.g. in a hand-edited key) does not.
 function normalizeStateKey(key: string): string {
-  return key.includes("|") ? key : `${key}|${DEFAULT_SESSION}`;
+  return /\|[a-z0-9._-]{1,32}$/.test(key) ? key : `${key}|${DEFAULT_SESSION}`;
 }
 
 function parseNonNegativeInt(value: unknown): number | undefined {
@@ -450,7 +452,9 @@ export default function (pi: ExtensionAPI) {
       const legacyPath = path.join(os.homedir(), STATE_FILENAME);
       if (legacyPath !== resolved && fs.existsSync(legacyPath)) {
         const legacy = loadState(legacyPath);
-        saveState(resolved, legacy);
+        // Only write the migrated file when there is actually a cursor
+        // to migrate; an empty/malformed legacy file creates nothing.
+        if (legacy.size > 0) saveState(resolved, legacy);
         return legacy;
       }
     }

@@ -58,10 +58,12 @@ curl -sS -H 'content-type: application/json' \
   readable, regular file within `max_attachment_bytes`.
 - Optional `session` names the external pi session the send belongs to:
   trimmed/lowercased, it must match `[a-z0-9._-]{1,32}`; an invalid or
-  present-but-empty value returns `400` with `{"ok":false,"error":"invalid session"}`.
-  When a session is supplied and the text is non-empty, the text is tagged
-  `[session] ` before truncation (file-only sends with empty text are not
-  tagged). Omitting `session` keeps the legacy unprefixed behavior.
+  present-but-empty value (including an explicit JSON `null`) returns `400`
+  with `{"ok":false,"error":"invalid session"}`.
+  When a session is supplied and the text is non-empty after trimming, the
+  text is tagged `[session] ` before truncation (file-only sends with empty
+  or whitespace-only text are not tagged). Omitting `session` keeps the
+  legacy unprefixed behavior.
 - Text longer than `max_reply_chars` is truncated to that many characters
   plus a `… (truncated)` suffix before sending; log lines and the
   `chars` telemetry measurement reflect the truncated text actually sent
@@ -100,8 +102,8 @@ curl -sS -H 'content-type: application/json' \
 - Body must contain exactly one of `chat_id` (positive integer) or `address`
   (trimmed/lowercased email-style address), plus an optional `session`
   (trimmed/lowercased `[a-z0-9._-]{1,32}`; absent means the legacy
-  `default` session; present-but-blank/invalid returns `400` with
-  `{"ok":false,"error":"invalid session"}`).
+  `default` session; present-but-blank/invalid — including an explicit
+  JSON `null` — returns `400` with `{"ok":false,"error":"invalid session"}`).
 - Success returns `200` with `{"ok":true,"chat_id":43,"session":"default"}` or
   `{"ok":true,"address":"alice@example.org","session":"default"}` (the
   `session` always echoes the effective, normalized session).
@@ -119,9 +121,10 @@ curl -sS -H 'content-type: application/json' \
   the `default` session and rewritten as v2 on the next persist; unknown
   versions are ignored safely.
 - Static `external_chat_ids` / `external_chat_addresses` remain useful for the
-  first start before the extension has ever registered, or after a
-  registration has expired. The sender allowlist is still checked first, so
-  registration never bypasses it.
+  first start before the extension has ever registered, or after all
+  registrations for the chat/address have expired (the fallback applies only
+  while no runtime session is registered). The sender allowlist is still
+  checked first, so registration never bypasses it.
 
 ### `POST /inbox/unregister`
 
@@ -170,7 +173,8 @@ Request parameters — exactly one target is required:
   first poll.
 - `session` (optional): trimmed/lowercased `[a-z0-9._-]{1,32}` naming the
   external session whose queue to poll. Absent means the legacy `default`
-  session; present-but-blank/invalid returns `400` with
+  session; present-but-blank/invalid (including an explicit JSON `null` or
+  empty query value) returns `400` with
   `{"ok":false,"error":"invalid session"}`. Each session has its own queue
   and cursor, so poll per session.
 
@@ -241,9 +245,12 @@ Behavior:
 
 Several named external sessions can share one Delta Chat chat. The router
 computes the chat's active sessions from unexpired runtime registrations
-for the chat id or sender address (static `external_chat_ids` /
-`external_chat_addresses` entries count as the legacy `default` session),
-sorted ascending, and then:
+for the chat id or sender address, sorted ascending. Static
+`external_chat_ids` / `external_chat_addresses` entries are a fallback
+only: they count as the legacy `default` session solely when no runtime
+session is registered for the chat/address. Once any runtime session is
+registered, only the runtime sessions are active (register `default`
+explicitly to keep legacy routing alongside named sessions), and then:
 
 - `@<session> <text>` pushes the stripped text to that session's queue
   (no `Chat`/pi process is started). Legacy sessions are addressed as
@@ -252,10 +259,13 @@ sorted ascending, and then:
 - An unknown `@<session>` (including a malformed leading `@token`) is not
   guessed at: the bridge replies
   `Unknown session "<name>". Active sessions: <list>.`
-- Exact `/sessions` replies `Active sessions: default, work` (or
-  `Active sessions: none` when no session is active) and pushes nothing.
+- Exact `/sessions` replies `Active sessions: default, work` and pushes
+  nothing. (`Active sessions: none` is a defensive/race-only reply: routing
+  here normally implies a static fallback or a live registration, so an
+  empty active list can only occur if registrations expire between the
+  external-chat check and routing, or the inbox is unavailable.)
 - Unprefixed text is pushed only when exactly one session is active. With
-  none it replies `No active sessions. Prefix messages with @<session> <text> or send /sessions.`;
+  none (defensive/race-only, as above) it replies `No active sessions. Prefix messages with @<session> <text> or send /sessions.`;
   with several it replies `Multiple active sessions: <list>. Prefix messages with @<session> <text>.`
   and pushes nothing.
 
@@ -354,8 +364,9 @@ is still sent as a session.
   seconds, and re-registers immediately after an epoch change. On
   `session_shutdown` it calls `POST /inbox/unregister`. If pi crashes, the
   registration expires after 5 minutes without refresh. Static
-  `external_chat_ids` / `external_chat_addresses` remain the fallback before
-  the extension has ever registered or after expiry.
+  `external_chat_ids` / `external_chat_addresses` remain the fallback
+  (`default`) before the extension has ever registered or after all
+  registrations expire — only while no runtime session is registered.
 - The poll cursor `after` advances only after a successful injection —
   immediately on success, even if `session_shutdown` raced the injection, so
   a restarted session does not reinject it. If `sendUserMessage` throws, the
@@ -368,9 +379,12 @@ is still sent as a session.
   `~/.pi/agent/deltachat-bridge-state.<session>.json`, where `<session>` is
   the configured session or `default`), keyed by the mapped address
   (preferred) or chat id plus `|<session>` (e.g. `chat_id:42|work`; legacy
-  keys without a suffix load as `|default`). An explicit state path is used
-  verbatim but still keeps per-session keys, so several extension processes
-  sharing one explicit file do not clobber each other's cursors. Writes are
+  keys without a suffix load as `|default`). The default per-session state
+  files are safe for concurrent sessions. An explicit state path is used
+  verbatim but still keys per session; however, processes sharing one
+  explicit file can clobber each other (each writes its whole in-memory
+  map), so a shared explicit path is only safe for sequential use — give
+  concurrent processes distinct paths. Writes are
   atomic (temp file + rename in the same directory) with mode `0600` and
   never contain the token. On reload the first poll resumes the saved cursor
   when the bridge epoch is unchanged, so already-seen messages are not
@@ -427,8 +441,8 @@ line per outage, named-session wiring (env/file keys, normalization,
 invalid-name legacy fallback, `session` on register/unregister/inbox/send),
 per-session default state files that do not clobber each other, legacy
 state-file migration to `...state.default.json`, an explicit shared state
-file keeping per-session cursor keys, and that the token never appears in
-stderr. `mix test` also runs it when `node` is on `PATH`.
+file keeping per-session cursor keys under sequential use, and that the
+token never appears in stderr. `mix test` also runs it when `node` is on `PATH`.
 
 ### Manual live check (tmux)
 

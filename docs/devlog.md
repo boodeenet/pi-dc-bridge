@@ -43,6 +43,13 @@ Out of scope:
   legacy state migration, target+session cursor keys, session on all
   requests. Smoke and Elixir regression tests added; docs updated.
 
+- Named-session review fixes: static external entries are now only a
+  `default` fallback when no runtime session is registered; explicit
+  `session: null` is 400; re-registration after expiry force-persists;
+  bare/unknown `@` tokens reply usage/unknown correctly; whitespace-only
+  file sends stay untagged; shared explicit state files documented as
+  sequential-only. Regression tests added.
+
 - rc.d restart stop wait: `pi_dc_bridge_stop` now waits (0.2s polls up to `pi_dc_bridge_stop_timeout`, default 15s) for the pid to exit and clears stale pidfile before returning, with SIGTERM/SIGKILL fallback, so `service pi_dc_bridge restart` (as root) no longer races `daemon(8)`'s pidfile lock or the control port; `start` removes dead/invalid stale pidfiles but never a live one. Tests cover wait/cleanup/invalid-pid safety and `sh -n`; FreeBSD docs updated.
 
 - Extension cursor persistence: per-target inbox epoch/`after` saved to an atomic mode-`0600` state file (`DELTACHAT_BRIDGE_STATE`/`PI_DC_BRIDGE_STATE`, default `~/.pi/agent/deltachat-bridge-state.json`, no token) so a reload with the same epoch resumes without reinjection, while an epoch change resets to `0`; malformed state falls back safely. Smoke coverage added; docs updated.

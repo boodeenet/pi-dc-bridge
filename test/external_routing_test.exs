@@ -281,13 +281,20 @@ defmodule PiDcBridge.ExternalRoutingTest do
     assert sent_texts(ctx, 30) == []
   end
 
-  test "/sessions lists active sessions sorted, none when empty, without pushing", ctx do
+  test "/sessions lists active sessions sorted without pushing", ctx do
     stack = start_stack(ctx, %{"EXTERNAL_CHAT_IDS" => "31"})
 
+    # No runtime registrations yet: the static entry is the `default`
+    # fallback, so it is listed.
     inject(ctx, 31, 810, "/sessions")
     wait_for_notice(ctx, 31, "Active sessions: default")
+    assert Inbox.active_sessions(stack.inbox, 99, "nobody@example.org") == []
 
+    # Register `default` explicitly alongside `work` to list both; a named
+    # runtime registration alone suppresses the static fallback (covered by
+    # the regression test below).
     :ok = Inbox.register(stack.inbox, {:chat_id, 31}, "work")
+    :ok = Inbox.register(stack.inbox, {:chat_id, 31})
     inject(ctx, 31, 811, "/sessions")
     wait_for_notice(ctx, 31, "Active sessions: default, work")
 
@@ -296,16 +303,40 @@ defmodule PiDcBridge.ExternalRoutingTest do
     assert chat_pid(31) == nil
     refute File.exists?(ctx.pi_log)
 
-    # Runtime-only chat with no registrations at all: static config absent,
-    # but a message arriving while another session is registered via address
-    # is external; unregistering everything leaves no route, so use a fresh
-    # stack-level check through /sessions on the static chat after expiry is
-    # covered by the empty-list wording via a chat with no active session:
-    # register a third chat by address, then expire by unregistering.
     :ok = Inbox.register(stack.inbox, {:address, "alice@example.org"}, "solo")
     inject(ctx, 32, 812, "/sessions", "alice@example.org")
     wait_for_notice(ctx, 32, "Active sessions: solo")
     assert Inbox.fetch(stack.inbox, 32, 0, "solo").messages == []
+  end
+
+  test "static external chat with named runtime session uses only that session", ctx do
+    stack = start_stack(ctx, %{"EXTERNAL_CHAT_IDS" => "38"})
+    :ok = Inbox.register(stack.inbox, {:chat_id, 38}, "work")
+
+    # Runtime registrations exist, so the static `default` fallback is not
+    # synthesised: only `work` is active.
+    assert Inbox.active_sessions(stack.inbox, 38, "alice@example.org") == ["work"]
+
+    inject(ctx, 38, 870, "/sessions")
+    wait_for_notice(ctx, 38, "Active sessions: work")
+
+    # Unprefixed text routes to the sole runtime session, not to `default`.
+    inject(ctx, 38, 871, "hello only work")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.map(Inbox.fetch(stack.inbox, 38, 0, "work").messages, & &1.text) ==
+        ["hello only work"]
+    end)
+
+    assert Inbox.fetch(stack.inbox, 38, 0).messages == []
+
+    inject(ctx, 38, 872, "@default legacy hello")
+    wait_for_notice(ctx, 38, ~s(Unknown session "default". Active sessions: work.))
+
+    assert Inbox.fetch(stack.inbox, 38, 0).messages == []
+    assert chat_pid(38) == nil
+    assert DynamicSupervisor.which_children(PiDcBridge.ChatSupervisor) == []
+    refute File.exists?(ctx.pi_log)
   end
 
   test "unprefixed routes only when exactly one session is active", ctx do
@@ -348,7 +379,10 @@ defmodule PiDcBridge.ExternalRoutingTest do
 
   test "unknown session, bad token and prefix without body replies", ctx do
     stack = start_stack(ctx, %{"EXTERNAL_CHAT_IDS" => "36"})
+    # Explicit `default` (plus `work`): the static fallback alone would be
+    # suppressed by the named registration, listing only `work`.
     :ok = Inbox.register(stack.inbox, {:chat_id, 36}, "work")
+    :ok = Inbox.register(stack.inbox, {:chat_id, 36})
 
     inject(ctx, 36, 850, "@nope hi there")
     wait_for_notice(ctx, 36, ~s(Unknown session "nope". Active sessions: default, work.))
@@ -358,6 +392,14 @@ defmodule PiDcBridge.ExternalRoutingTest do
 
     inject(ctx, 36, 852, "@work")
     wait_for_notice(ctx, 36, "Usage: @<session> <text>")
+
+    # Bare `@` is a usage error, and a valid-but-unknown token with no body
+    # reports the unknown session rather than usage.
+    inject(ctx, 36, 853, "@")
+    wait_for_notice(ctx, 36, "Usage: @<session> <text>")
+
+    inject(ctx, 36, 854, "@nope")
+    wait_for_notice(ctx, 36, ~s(Unknown session "nope". Active sessions: default, work.))
 
     Process.sleep(120)
     assert Inbox.fetch(stack.inbox, 36, 0).messages == []

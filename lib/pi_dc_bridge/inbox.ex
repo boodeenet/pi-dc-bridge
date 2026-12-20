@@ -20,7 +20,8 @@ defmodule PiDcBridge.Inbox do
   session's messages. Persistence format v2 nests expiry timestamps by
   session (`chat_ids`/`addresses` map a target to a `session -> expires_at`
   object); the pre-session format (integer expiry per target) is migrated
-  to session `"default"` on load and rewritten as v2.
+  to session `"default"` on load and rewritten as v2 on the next persist
+  (not on load).
   """
 
   use GenServer
@@ -234,14 +235,14 @@ defmodule PiDcBridge.Inbox do
       when is_integer(chat_id) and chat_id > 0 do
     now = now_ms()
     key = {chat_id, session}
-    existed? = Map.has_key?(state.external_chat_ids, key)
+    pruned_ids = prune_expired(state.external_chat_ids, now)
+    # Compute existence after pruning so re-registration after expiry
+    # counts as new and force-persists immediately.
+    existed? = Map.has_key?(pruned_ids, key)
 
     state = %{
       state
-      | external_chat_ids:
-          state.external_chat_ids
-          |> prune_expired(now)
-          |> Map.put(key, now + state.registration_ttl_ms),
+      | external_chat_ids: Map.put(pruned_ids, key, now + state.registration_ttl_ms),
         external_addresses: prune_expired(state.external_addresses, now)
     }
 
@@ -257,14 +258,14 @@ defmodule PiDcBridge.Inbox do
     else
       now = now_ms()
       key = {normalized, session}
-      existed? = Map.has_key?(state.external_addresses, key)
+      pruned_addresses = prune_expired(state.external_addresses, now)
+      # Compute existence after pruning so re-registration after expiry
+      # counts as new and force-persists immediately.
+      existed? = Map.has_key?(pruned_addresses, key)
 
       state = %{
         state
-        | external_addresses:
-            state.external_addresses
-            |> prune_expired(now)
-            |> Map.put(key, now + state.registration_ttl_ms),
+        | external_addresses: Map.put(pruned_addresses, key, now + state.registration_ttl_ms),
           external_chat_ids: prune_expired(state.external_chat_ids, now)
       }
 
