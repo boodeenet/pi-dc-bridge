@@ -17,37 +17,57 @@ node and `RELEASE_COOKIE`, and the rc.d script at
 `_build/prod/rel/pi_dc_bridge/etc/rc.d/pi_dc_bridge` (overlay source:
 `rel/overlays/etc/rc.d/pi_dc_bridge`).
 
-Install the release and enable the service:
+Install it with the idempotent install script (`scripts/freebsd_install.sh`
+is a symlink to the same script):
 
 ```sh
-pw useradd -n _pi_dc_bridge -c "pi_dc_bridge service" -s /sbin/nologin -m
-mkdir -p /usr/local/pi_dc_bridge /usr/local/etc/pi_dc_bridge /var/log/pi_dc_bridge
-cp -a _build/prod/rel/pi_dc_bridge/. /usr/local/pi_dc_bridge/
-
-install -m 600 config.json /usr/local/etc/pi_dc_bridge/config.json
-openssl rand -hex 32 > /usr/local/etc/pi_dc_bridge/cookie
-chmod 600 /usr/local/etc/pi_dc_bridge/cookie
-
-mkdir -p /usr/local/pi_dc_bridge/accounts /usr/local/pi_dc_bridge/data
-chown -R _pi_dc_bridge /usr/local/pi_dc_bridge
-chmod 700 /usr/local/pi_dc_bridge/accounts /usr/local/pi_dc_bridge/data 2>/dev/null || true
-chown -R _pi_dc_bridge /usr/local/etc/pi_dc_bridge
-chown _pi_dc_bridge /usr/local/etc/pi_dc_bridge/config.json /usr/local/etc/pi_dc_bridge/cookie
-chmod 600 /usr/local/etc/pi_dc_bridge/config.json /usr/local/etc/pi_dc_bridge/cookie
-chown -R _pi_dc_bridge /var/log/pi_dc_bridge
-chmod 700 /var/log/pi_dc_bridge
-touch /var/log/pi_dc_bridge/bridge.log
-chown _pi_dc_bridge /var/log/pi_dc_bridge/bridge.log
-chmod 600 /var/log/pi_dc_bridge/bridge.log
-
-cp /usr/local/pi_dc_bridge/etc/rc.d/pi_dc_bridge /usr/local/etc/rc.d/
-sysrc pi_dc_bridge_enable=YES
-sysrc pi_dc_bridge_dir=/usr/local/pi_dc_bridge
-sysrc pi_dc_bridge_config=/usr/local/etc/pi_dc_bridge/config.json
-sysrc pi_dc_bridge_cookie_file=/usr/local/etc/pi_dc_bridge/cookie
-sysrc pi_dc_bridge_log=/var/log/pi_dc_bridge/bridge.log
-service pi_dc_bridge start
+scripts/install-freebsd.sh [--config config.json] [--release DIR] [--no-start]
 ```
+
+Run from the repository root. The script, run as root, installs/updates the
+release and rc.d script, creates the service user/directories/log file and
+`sysrc` variables, installs `config.json` and a random cookie (`0600`) only
+if they are missing — existing config, cookie, `accounts/` and `data/` are
+never overwritten — and starts the service unless `--no-start` is given.
+`--release` defaults to `_build/prod/rel/pi_dc_bridge` and `--config` to
+`./config.json`. The rc.d variables below can be overridden in the
+environment of the script, e.g.
+`pi_dc_bridge_user=svc_user scripts/install-freebsd.sh --config config.json`.
+
+## Local `pi`, Node, and service user
+
+The script does not install `deltachat-rpc-server`, `pi` or Node, and it does
+not modify any other user's home directory. `pi` is commonly a Node program
+installed for one user (e.g. under `/home/svc_user/.local/bin`), so the service
+must run as a user that can execute it, reach its home/config, and access the
+project (`default_cwd`) it works in:
+
+- Set `pi_dc_bridge_user` to that user (default `_pi_dc_bridge`), either in
+  the install script environment or afterwards with
+  `sysrc pi_dc_bridge_user=svc_user`.
+- Put user-local tool directories first on `PATH` via `pi_dc_bridge_env`,
+  e.g. `sysrc pi_dc_bridge_env="PATH=/home/svc_user/.local/bin:/usr/local/bin:/usr/bin:/bin"`
+  (adjust the home directory to the service user). Alternatively install
+  `pi`/Node for the service user or on a shared path.
+- `pi_dc_bridge_env` is a space-separated list of `KEY=VALUE` pairs, expanded
+  unquoted on the rc.d command line, so a `PATH=...` entry overrides the
+  service `PATH` and propagates to the child `pi`/`deltachat-rpc-server`
+  ports. Quote it for `sysrc`/the shell as above; no extra quoting inside
+  the value.
+- Restart after changing these: `service pi_dc_bridge restart`.
+
+If executable validation fails, the startup error in the log now keeps the
+`bad path: <label> executable not found or not executable: <path>` prefix and
+adds an actionable hint. For a bare name it says it was not found on `PATH`
+and to check `PATH` in the current environment and set
+`pi_dc_bridge_env="PATH=..."` for `pi_dc_bridge_user` under the FreeBSD
+service; for a path containing `/` it mentions checking the path/permissions
+and current environment. Check `bridge.log` (next section) for the message.
+"Executable not found" under `service` is usually a `PATH`/service-user
+problem (`PATH` via `pi_dc_bridge_env`, or a service user that cannot traverse
+the install/home), not a missing repo binary.
+
+## The rc.d script
 
 The rc.d script runs `bin/pi_dc_bridge start` in the foreground under
 `daemon(8)`, exports `RELEASE_COOKIE` from the cookie file, and sets
@@ -57,7 +77,7 @@ database in `accounts/` under that directory, so keep it stable.
 
 Rotated archives (`bridge.log.0`, `bridge.log.1`, …) are created in the same
 directory as the log file (`/var/log/pi_dc_bridge` by default, already
-owned/writable by `_pi_dc_bridge`). Rotation is size-based and bounded by
+owned/writable by the service user). Rotation is size-based and bounded by
 `log_max_no_bytes`/`log_max_no_files` from the bridge config (defaults
 `5242880` bytes / `5` archives), or `LOG_MAX_NO_BYTES`/`LOG_MAX_NO_FILES` via
 `pi_dc_bridge_env`. `pi_dc_bridge_log` still only selects the log path; there
@@ -68,14 +88,14 @@ rc.d variables:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `pi_dc_bridge_enable` | | Set to `YES` to enable |
-| `pi_dc_bridge_user` | `_pi_dc_bridge` | User to run the bridge as |
+| `pi_dc_bridge_user` | `_pi_dc_bridge` | User to run the bridge as; choose a user that can access the project and any local `pi`/Node install |
 | `pi_dc_bridge_dir` | `/usr/local/pi_dc_bridge` | Release directory |
 | `pi_dc_bridge_config` | `/usr/local/etc/pi_dc_bridge/config.json` | Bridge config file |
 | `pi_dc_bridge_cookie_file` | `/usr/local/etc/pi_dc_bridge/cookie` | `RELEASE_COOKIE` file |
 | `pi_dc_bridge_log` | `/var/log/pi_dc_bridge/bridge.log` | Logger output file |
-| `pi_dc_bridge_env` | empty | Extra `KEY=VALUE` pairs passed to the release |
+| `pi_dc_bridge_env` | empty | Extra space-separated `KEY=VALUE` pairs passed to the release, e.g. `PATH=/home/<user>/.local/bin:/usr/local/bin:/usr/bin:/bin` |
 
-Without the rc.d script, the equivalent manual command is:
+Manual equivalent, without the rc.d script:
 
 ```sh
 cd /usr/local/pi_dc_bridge

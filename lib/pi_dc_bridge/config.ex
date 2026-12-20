@@ -1050,7 +1050,17 @@ defmodule PiDcBridge.Config do
     if executable?(path) do
       :ok
     else
-      {:error, "bad path: #{label} executable not found or not executable: #{path}"}
+      hint =
+        if String.contains?(path, "/") do
+          " (check the path and its permissions and the current environment; " <>
+            "for the FreeBSD service, set pi_dc_bridge_env=\"PATH=...\" and " <>
+            "pi_dc_bridge_user to a user that can execute it)"
+        else
+          " (not found on PATH; check PATH in the current environment and, " <>
+            "for the FreeBSD service, set pi_dc_bridge_env=\"PATH=...\" for pi_dc_bridge_user)"
+        end
+
+      {:error, "bad path: #{label} executable not found or not executable: #{path}#{hint}"}
     end
   end
 

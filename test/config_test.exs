@@ -43,6 +43,9 @@ defmodule PiDcBridge.ConfigTest do
              Config.load([], Map.put(base, "PI_BIN", Path.join(tmp, "no-pi")))
 
     assert msg =~ "bad path: pi executable"
+    assert msg =~ "PATH"
+    assert msg =~ "pi_dc_bridge_env"
+    assert msg =~ "current environment"
 
     assert {:error, msg} =
              Config.load([], Map.put(base, "DEFAULT_CWD", Path.join(tmp, "no-dir")))
@@ -54,6 +57,26 @@ defmodule PiDcBridge.ConfigTest do
 
     assert {:error, msg} = Config.load([], Map.put(base, "DATA_DIR", not_dir))
     assert msg =~ "bad path: data dir"
+  end
+
+  test "missing bare-name executable error mentions PATH and pi_dc_bridge_env", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+
+    assert {:error, msg} =
+             Config.load(
+               [],
+               base
+               |> Map.put("PI_BIN", "definitely-not-a-real-pi")
+               |> Map.put("PATH", "/nonexistent")
+             )
+
+    assert msg =~
+             "bad path: pi executable not found or not executable: definitely-not-a-real-pi"
+
+    assert msg =~ "not found on PATH"
+    assert msg =~ "PATH"
+    assert msg =~ "pi_dc_bridge_env"
+    assert msg =~ "current environment"
   end
 
   test "empty allowlist is rejected", %{tmp: tmp} do
