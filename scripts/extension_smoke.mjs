@@ -217,7 +217,52 @@ const TARGET_ENV_NAMES = [
   "PI_DC_BRIDGE_NOTIFY",
   "PI_DC_BRIDGE_LONG_RUN_MS",
   "PI_DC_BRIDGE_CONFIG",
+  "DELTACHAT_BRIDGE_STATE",
+  "PI_DC_BRIDGE_STATE",
 ];
+
+let statePathCounter = 0;
+let currentStatePath = null;
+const createdStatePaths = [];
+
+function freshStatePath(label = "missing") {
+  const p = path.join(
+    os.tmpdir(),
+    `deltachat-bridge-smoke-state-${process.pid}-${++statePathCounter}-${label}.json`
+  );
+  createdStatePaths.push(p);
+  return p;
+}
+
+function deleteStateFile(p) {
+  if (!p) return;
+  try {
+    fs.unlinkSync(p);
+  } catch {
+    // ignore missing/already-cleaned files
+  }
+  try {
+    const dir = path.dirname(p);
+    const base = path.basename(p);
+    for (const name of fs.readdirSync(dir)) {
+      if (name.startsWith(`${base}.tmp-`)) {
+        try {
+          fs.unlinkSync(path.join(dir, name));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function writeStateFile(content) {
+  const p = freshStatePath("written");
+  fs.writeFileSync(p, typeof content === "string" ? content : JSON.stringify(content));
+  return p;
+}
 
 function setEnv(baseUrl, overrides = {}) {
   for (const key of TARGET_ENV_NAMES) delete process.env[key];
@@ -227,6 +272,15 @@ function setEnv(baseUrl, overrides = {}) {
   process.env.DELTACHAT_BRIDGE_CONFIG =
     overrides.configPath ||
     path.join(os.tmpdir(), `deltachat-bridge-smoke-missing-${process.pid}.json`);
+  // Per-scenario isolated state file (missing by default) so scenarios do
+  // not inherit each other's cursors; reload scenarios pass the same
+  // statePath for both instances explicitly.
+  currentStatePath = overrides.statePath || freshStatePath();
+  if (overrides.statePathEnv) {
+    process.env[overrides.statePathEnv] = currentStatePath;
+  } else {
+    process.env.DELTACHAT_BRIDGE_STATE = currentStatePath;
+  }
 
   if (overrides.chatAddress !== undefined) {
     process.env[overrides.chatAddressEnv || "DELTACHAT_BRIDGE_CHAT_ADDRESS"] =
@@ -253,6 +307,20 @@ function setEnv(baseUrl, overrides = {}) {
 }
 
 function resetServer(epoch, messages = []) {
+  // Clear any leftover atomic-write temp siblings for the current state
+  // file; the state file itself is isolated per setEnv (fresh path) or
+  // intentionally shared (reload scenarios), so it is not deleted here.
+  if (currentStatePath) {
+    try {
+      const dir = path.dirname(currentStatePath);
+      const base = path.basename(currentStatePath);
+      for (const name of fs.readdirSync(dir)) {
+        if (name.startsWith(`${base}.tmp-`)) {
+          try { fs.unlinkSync(path.join(dir, name)); } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+  }
   state.epoch = epoch;
   state.messages = messages;
   state.failInbox = false;
@@ -277,6 +345,37 @@ function writeConfigFile(obj) {
   );
   fs.writeFileSync(p, JSON.stringify(obj));
   return p;
+}
+
+async function exerciseReload(mod, baseUrl, { statePath, firstWait, setupSecond, secondWait, secondLabel = "reload second run" } = {}) {
+  const sp = statePath || freshStatePath("reload");
+  setEnv(baseUrl, { statePath: sp });
+  const first = createFakePi();
+  mod.default(first.pi);
+  await first.emit("session_start");
+  if (firstWait) {
+    await waitFor(() => firstWait(first), "reload first run");
+  } else {
+    await waitFor(() => first.injections.length >= 1, "reload first injection");
+  }
+  await first.emit("session_shutdown", {});
+  if (setupSecond) await setupSecond();
+  const reqMark = state.inboxRequests.length;
+  const qMark = state.inboxQueries.length;
+  setEnv(baseUrl, { statePath: sp });
+  const second = createFakePi();
+  mod.default(second.pi);
+  await second.emit("session_start");
+  if (secondWait) {
+    await waitFor(() => secondWait(second, state.inboxQueries.slice(qMark)), secondLabel);
+  }
+  return {
+    statePath: sp,
+    first,
+    second,
+    secondQueries: state.inboxQueries.slice(qMark).map((q) => ({ ...q })),
+    secondRequests: state.inboxRequests.slice(reqMark),
+  };
 }
 
 async function exerciseTarget(mod, baseUrl, { label, envOverrides = {}, epoch, forceNullChatId = false, text }) {
@@ -755,11 +854,157 @@ async function main() {
       state.registerDelayMs = 0;
     }
 
+    // ---------------------------------------------------------------------
+    // Scenario H: cursor persistence across extension reloads
+    // ---------------------------------------------------------------------
+    {
+      const key = `chat_id:${CHAT_ID}`;
+
+      // (a) Same-epoch reload: first poll carries the persisted `after`
+      // and already-seen messages are not reinjected.
+      resetServer("epoch-reload", [
+        { seq: 1, msg_id: 1101, text: "reload first", sender: "alice@example.org" },
+        { seq: 2, msg_id: 1102, text: "reload second", sender: "alice@example.org" },
+      ]);
+      const r = await exerciseReload(mod, baseUrl, {
+        firstWait: (f) => f.injections.length === 2 && state.inboxRequests.includes(2),
+        secondWait: (_f, queries) => queries.length >= 2,
+      });
+      await sleep(120);
+      assert.equal(r.second.injections.length, 0, "same-epoch reload must not reinject");
+      assert.equal(r.secondQueries[0].after, "2", "reload must resume saved after cursor");
+      assert.ok(!r.secondRequests.includes(0), "reload must not refetch from 0");
+      const mode = fs.statSync(r.statePath).mode & 0o777;
+      assert.equal(mode, 0o600, "state file mode must be 0600");
+      const content = fs.readFileSync(r.statePath, "utf8");
+      assert.ok(!content.includes(TOKEN), "state file must not contain the token");
+      assert.deepEqual(JSON.parse(content), {
+        version: 1,
+        targets: { [key]: { epoch: "epoch-reload", after: 2 } },
+      });
+      assert.ok(
+        !fs.readdirSync(path.dirname(r.statePath)).some((n) => n.startsWith(`${path.basename(r.statePath)}.tmp-`)),
+        "no leftover temp state file"
+      );
+      await r.second.emit("session_shutdown", {});
+
+      // (b) Epoch change while away: cursor resets to 0 (refetch) and
+      // new-epoch messages are injected.
+      resetServer("epoch-reload-old", [
+        { seq: 1, msg_id: 1201, text: "old epoch message", sender: "alice@example.org" },
+      ]);
+      const r2 = await exerciseReload(mod, baseUrl, {
+        firstWait: (f) => f.injections.length === 1 && state.inboxRequests.includes(1),
+        setupSecond: () => {
+          state.epoch = "epoch-reload-new";
+          state.messages = [
+            { seq: 1, msg_id: 1202, text: "new epoch after reload", sender: "alice@example.org" },
+          ];
+        },
+        secondWait: (f) => f.injections.some((i) => i.text === "new epoch after reload"),
+        secondLabel: "new epoch reload injection",
+      });
+      assert.deepEqual(r2.second.injections.map((i) => i.text), ["new epoch after reload"]);
+      assert.ok(r2.secondRequests.includes(0), "epoch change must refetch from 0");
+      const saved2 = JSON.parse(fs.readFileSync(r2.statePath, "utf8"));
+      assert.deepEqual(saved2.targets[key], { epoch: "epoch-reload-new", after: 1 });
+      await r2.second.emit("session_shutdown", {});
+
+      // (c) Malformed/legacy state is ignored safely and polling starts at 0.
+      const malformedCases = [
+        ["not json", "{not json"],
+        ["array top level", []],
+        ["targets array", { version: 1, targets: [] }],
+        ["negative after", { version: 1, targets: { [key]: { epoch: "epoch-reload-bad", after: -1 } } }],
+        ["fractional after", { version: 1, targets: { [key]: { epoch: "epoch-reload-bad", after: 1.5 } } }],
+        ["non-numeric after", { version: 1, targets: { [key]: { epoch: "epoch-reload-bad", after: "nope" } } }],
+        ["empty epoch", { version: 1, targets: { [key]: { epoch: "", after: 5 } } }],
+        ["numeric epoch", { version: 1, targets: { [key]: { epoch: 7, after: 5 } } }],
+        ["entry not object", { version: 1, targets: { [key]: 42 } }],
+        ["wrong version", { version: 99, targets: { [key]: { epoch: "epoch-reload-bad", after: 5 } } }],
+      ];
+      for (const [label, stateContent] of malformedCases) {
+        const sp = writeStateFile(stateContent);
+        setEnv(baseUrl, { statePath: sp });
+        resetServer("epoch-reload-bad", [
+          { seq: 1, msg_id: 1301, text: `bad state ${label}`, sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi();
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === `bad state ${label}`),
+          `malformed state (${label}) fallback injection`
+        );
+        assert.equal(state.inboxQueries[0].after, "0", `malformed state (${label}) must start at 0`);
+        await fake.emit("session_shutdown", {});
+      }
+
+      // `after: 0` is a valid saved cursor.
+      {
+        const sp = writeStateFile({ version: 1, targets: { [key]: { epoch: "epoch-reload-zero", after: 0 } } });
+        setEnv(baseUrl, { statePath: sp });
+        resetServer("epoch-reload-zero", [
+          { seq: 1, msg_id: 1401, text: "zero cursor message", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi();
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => fake.injections.some((i) => i.text === "zero cursor message"), "zero cursor injection");
+        assert.equal(state.inboxQueries[0].after, "0");
+        await fake.emit("session_shutdown", {});
+      }
+
+      // An entry carrying a `token` field: token is ignored (never read,
+      // logged, or rewritten) while the valid cursor still resumes.
+      {
+        const stateToken = "state-file-token-must-not-leak";
+        const sp = writeStateFile({
+          version: 1,
+          targets: { [key]: { epoch: "epoch-reload-tok", after: 1, token: stateToken } },
+        });
+        setEnv(baseUrl, { statePath: sp });
+        resetServer("epoch-reload-tok", [
+          { seq: 1, msg_id: 1501, text: "already seen", sender: "alice@example.org" },
+          { seq: 2, msg_id: 1502, text: "after saved cursor", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi();
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => fake.injections.some((i) => i.text === "after saved cursor"), "token-state resume injection");
+        await sleep(60);
+        assert.deepEqual(fake.injections.map((i) => i.text), ["after saved cursor"]);
+        assert.equal(state.inboxQueries[0].after, "1");
+        await fake.emit("session_shutdown", {});
+        const rewritten = fs.readFileSync(sp, "utf8");
+        assert.ok(!rewritten.includes(stateToken), "state token must not be rewritten");
+        assert.ok(!rewritten.includes(TOKEN), "state file must not contain the bridge token");
+        assert.equal(fs.statSync(sp).mode & 0o777, 0o600);
+        assert.ok(stderrLines.every((line) => !line.includes(stateToken)), "stderr must not contain state token");
+      }
+
+      // PI_DC_BRIDGE_STATE alias resolves the same state file.
+      {
+        const sp = writeStateFile({ version: 1, targets: { [key]: { epoch: "epoch-reload-alias", after: 1 } } });
+        setEnv(baseUrl, { statePath: sp, statePathEnv: "PI_DC_BRIDGE_STATE" });
+        resetServer("epoch-reload-alias", [
+          { seq: 2, msg_id: 1601, text: "alias resumed message", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi();
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => fake.injections.some((i) => i.text === "alias resumed message"), "state alias injection");
+        assert.equal(state.inboxQueries[0].after, "1");
+        await fake.emit("session_shutdown", {});
+      }
+    }
+
     assert.ok(
       stderrLines.every((line) => !line.includes(TOKEN)),
       "stderr must not contain the token"
     );
   } finally {
+    for (const p of createdStatePaths) deleteStateFile(p);
     process.stderr.write = originalStderrWrite;
   }
 
