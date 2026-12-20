@@ -286,7 +286,6 @@ defmodule PiDcBridge.PiClient do
     {:stop, {:pi_exited, status}, state}
   end
 
-
   def handle_info(_other, state), do: {:noreply, state}
 
   @impl true
@@ -314,7 +313,6 @@ defmodule PiDcBridge.PiClient do
 
     %{state | pending: %{}}
   end
-
 
   defp handle_line("", state), do: state
 

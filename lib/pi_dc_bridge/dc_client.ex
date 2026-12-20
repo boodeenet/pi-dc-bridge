@@ -184,7 +184,6 @@ defmodule PiDcBridge.DCClient do
     {:reply, :ok, %{state | subscribers: MapSet.put(state.subscribers, pid)}}
   end
 
-
   def handle_call({:unsubscribe, pid}, _from, state) do
     {:reply, :ok, %{state | subscribers: MapSet.delete(state.subscribers, pid)}}
   end

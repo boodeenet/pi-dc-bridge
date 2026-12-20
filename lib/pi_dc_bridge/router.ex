@@ -178,8 +178,13 @@ defmodule PiDcBridge.Router do
                    chat_id,
                    "attachments are not supported in external chats"
                  ) do
-              {:ok, _} -> :ok
-              {:error, reason} -> Logger.warning("could not send external attachment feedback chat_id=#{chat_id}: #{inspect(reason)}")
+              {:ok, _} ->
+                :ok
+
+              {:error, reason} ->
+                Logger.warning(
+                  "could not send external attachment feedback chat_id=#{chat_id}: #{inspect(reason)}"
+                )
             end
           else
             route_external(state, chat_id, message, address)

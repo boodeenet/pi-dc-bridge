@@ -113,6 +113,7 @@ defmodule PiDcBridge.ExternalRoutingTest do
     cfg = TestHelpers.make_config(ctx.tmp, %{"EXTERNAL_CHAT_IDS" => "15"})
     {:ok, inbox} = Inbox.start_link(name: nil)
     {:ok, dc} = TestHelpers.start_dc(cfg)
+
     on_exit(fn ->
       TestHelpers.stop_all_chats()
       if Process.alive?(dc), do: GenServer.stop(dc)

@@ -556,6 +556,7 @@ defmodule PiDcBridge.ChatTest do
 
     TestHelpers.wait_until!(fn ->
       pid = chat_pid(10)
+
       pid != nil and :sys.get_state(pid).run != nil and
         String.length(:sys.get_state(pid).run.buffer) > 0
     end)
@@ -579,7 +580,11 @@ defmodule PiDcBridge.ChatTest do
     original_pi_bin = stack.cfg.pi_bin
 
     :sys.replace_state(pid, fn state ->
-      %{state | pi: nil, config: %{state.config | pi_bin: Path.join(ctx.tmp, "missing-pi-binary")}}
+      %{
+        state
+        | pi: nil,
+          config: %{state.config | pi_bin: Path.join(ctx.tmp, "missing-pi-binary")}
+      }
     end)
 
     if old_pi, do: GenServer.stop(old_pi)
@@ -589,7 +594,10 @@ defmodule PiDcBridge.ChatTest do
 
     TestHelpers.wait_until!(fn -> Chat.info(pid).queue_len == 1 end)
     assert Chat.info(pid).status == :idle
-    refute Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t =~ "pi process unavailable" end)
+
+    refute Enum.any?(sent_messages(ctx.dc_log), fn {c, t} ->
+             c == 10 and t =~ "pi process unavailable"
+           end)
 
     :sys.replace_state(pid, fn state ->
       %{state | config: %{state.config | pi_bin: original_pi_bin}}
@@ -603,7 +611,10 @@ defmodule PiDcBridge.ChatTest do
     )
 
     Process.sleep(200)
-    assert Enum.count(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t == "Echo: preserved" end) == 1
+
+    assert Enum.count(sent_messages(ctx.dc_log), fn {c, t} ->
+             c == 10 and t == "Echo: preserved"
+           end) == 1
   end
 
   test "emits telemetry for run duration and failures", ctx do

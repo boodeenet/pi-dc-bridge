@@ -726,9 +726,7 @@ defmodule PiDcBridge.Chat do
       end
 
     if state.pi == nil do
-      Logger.warning(
-        "pi process unavailable chat_id=#{state.chat_id}; preserving queued message"
-      )
+      Logger.warning("pi process unavailable chat_id=#{state.chat_id}; preserving queued message")
 
       %{state | status: :idle, queue: :queue.in_r({orig_text, msg_id, attachment}, state.queue)}
     else
