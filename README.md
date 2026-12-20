@@ -168,9 +168,10 @@ deduplicates entries, and rejects invalid entries with
 restart. Unknown top-level keys are ignored. The pi extension can also register
 its mapped target at runtime with `POST /inbox/register`, so editing the bridge
 config is not required for a live session. Runtime registrations expire after
-5 minutes without refresh and are persisted to
-`<data_dir>/external_registrations.json` (mode `0600`), so unexpired
-registrations survive a bridge restart. Static `external_chat_ids` /
+5 minutes without refresh and are persisted per session to
+`<data_dir>/external_registrations.json` (mode `0600`, format v2 nested by
+session; the pre-session integer-expiry format migrates to the `default`
+session on load), so unexpired registrations survive a bridge restart. Static `external_chat_ids` /
 `external_chat_addresses` remain the fallback for the first start before the
 extension has ever registered, or after a registration has expired. On first
 run the bridge creates an account, calls
@@ -218,9 +219,17 @@ are ignored.
   from a sender address in `external_chat_addresses`, or for a target
   registered at runtime by the pi extension are marked seen and pushed into a
   bounded in-memory inbox keyed by the actual chat id instead of starting a
-  `Chat`, pi port or session. Runtime registrations have a 5 minute TTL,
-  refresh on extension polls, persist in `data_dir/external_registrations.json`,
-  and are removed on extension shutdown (or expire if pi dies). External
+  `Chat`, pi port or session. Several named pi sessions can share one chat:
+  `@<session> <text>` routes the stripped text to that session's queue,
+  `/sessions` replies with the active session list, unprefixed text routes
+  only when exactly one session is active (otherwise the bridge replies
+  listing the sessions, without guessing, and pushes nothing), and unknown
+  sessions get a clear reply. The legacy unnamed session displays as
+  `default` and can be addressed with `@default`; static external chats
+  keep that legacy routing. Runtime registrations are per session, have a
+  5 minute TTL, refresh on extension polls, persist in
+  `data_dir/external_registrations.json`, and are removed on extension
+  shutdown (or expire if pi dies). External
   messages with attachments are not pushed to the inbox; the bridge replies
   `attachments are not supported in external chats` instead. The allowlist
   (checked first) and command gating are unchanged for normal chats. See
@@ -363,7 +372,8 @@ export DELTACHAT_BRIDGE_CHAT_ADDRESS=alice@example.org  # mapped sender address 
 # or: export DELTACHAT_BRIDGE_CHAT_ID=43        # mapped Delta Chat chat id (fallback)
 export DELTACHAT_BRIDGE_NOTIFY=low             # high, low (default), none
 export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
-# export DELTACHAT_BRIDGE_STATE=~/.pi/agent/deltachat-bridge-state.json  # persisted inbox cursor (default)
+# export DELTACHAT_BRIDGE_SESSION=work       # optional named session ([a-z0-9._-]{1,32}); unset = legacy default
+# export DELTACHAT_BRIDGE_STATE=~/.pi/agent/deltachat-bridge-state.work.json  # persisted inbox cursor (default is per-session)
 ```
 
 ```json
@@ -371,6 +381,7 @@ export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
   "url": "http://127.0.0.1:4567",
   "token": "change-me",
   "address": "alice@example.org",
+  "session": "work",
   "poll_ms": 2000,
   "notify": "low",
   "long_run_ms": 60000
@@ -380,7 +391,15 @@ export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
 The file may also use `chat_address` or `chatAddress` for the address, or
 `chat_id` instead of an address. Environment variables take precedence over
 the file, and within either source an address wins over a chat id; the
-`PI_DC_BRIDGE_CHAT_ADDRESS` / `PI_DC_BRIDGE_CHAT_ID` aliases work too. When
+`PI_DC_BRIDGE_CHAT_ADDRESS` / `PI_DC_BRIDGE_CHAT_ID` aliases work too. The
+optional session name uses the file keys `session` / `session_name` /
+`sessionName` or `DELTACHAT_BRIDGE_SESSION` / `PI_DC_BRIDGE_SESSION`
+(trimmed/lowercased `[a-z0-9._-]{1,32}`; invalid names warn and fall back
+to legacy mode). With a session configured, the extension sends it on
+every inbox/register/unregister/send request; `/send` replies (including
+terminal notifications) are tagged `[session] ` by the bridge before
+truncation. Without one, no `session` field is sent and behavior is the
+legacy single-session (`default`) one. When
 address-targeted, the extension polls `/inbox?address=...` and replies with
 `POST /send {"address": ..., "text": ...}`; otherwise it uses the `chat_id`
 forms. After the first successful poll the extension calls
@@ -398,11 +417,14 @@ committed. The extension polls `/inbox` on the configured interval, advances
 `after` only after a successful injection, and resets its cursor when the
 inbox `epoch` changes after a bridge restart. The per-target epoch/`after`
 cursor is persisted to an atomic mode-`0600` state file (default
-`~/.pi/agent/deltachat-bridge-state.json`, override with
-`DELTACHAT_BRIDGE_STATE` / `PI_DC_BRIDGE_STATE`, never containing the token)
-so a reload with the same epoch resumes instead of reinjecting seen
-messages, while an epoch change still refetches from `0`; missing or
-malformed state is ignored safely. Incoming text is injected with
+`~/.pi/agent/deltachat-bridge-state.<session>.json` — `default` for legacy
+sessions — override with `DELTACHAT_BRIDGE_STATE` / `PI_DC_BRIDGE_STATE`,
+never containing the token), keyed by target plus `|<session>`, so multiple
+extension processes (named sessions) do not clobber each other's cursors;
+an existing legacy `deltachat-bridge-state.json` is migrated once to the
+per-session default file. A reload with the same epoch resumes instead of
+reinjecting seen messages, while an epoch change still refetches from `0`;
+missing or malformed state is ignored safely. Incoming text is injected with
 `pi.sendUserMessage(text, { deliverAs: "steer" })`, so it starts a turn when
 idle and steers a busy run. It tracks the latest assistant text from
 `message_end` and, on `agent_settled`, posts that text to `/send` for the
@@ -422,7 +444,8 @@ secrets. Repeated identical poll failures are suppressed until polling
 recovers, so a long outage does not spam the terminal.
 
 Isolated smoke test (fake control API and fake pi, no real Delta Chat/model;
-includes extension-reload cursor persistence):
+includes extension-reload cursor persistence and named-session wiring,
+per-session state files, and legacy state migration):
 
 ```sh
 node scripts/extension_smoke.mjs

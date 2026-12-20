@@ -56,12 +56,19 @@ curl -sS -H 'content-type: application/json' \
   directly, including for groups.
 - `text` is required unless a `file` is given. `file` must be an absolute,
   readable, regular file within `max_attachment_bytes`.
+- Optional `session` names the external pi session the send belongs to:
+  trimmed/lowercased, it must match `[a-z0-9._-]{1,32}`; an invalid or
+  present-but-empty value returns `400` with `{"ok":false,"error":"invalid session"}`.
+  When a session is supplied and the text is non-empty, the text is tagged
+  `[session] ` before truncation (file-only sends with empty text are not
+  tagged). Omitting `session` keeps the legacy unprefixed behavior.
 - Text longer than `max_reply_chars` is truncated to that many characters
   plus a `… (truncated)` suffix before sending; log lines and the
-  `chars` telemetry measurement reflect the truncated text actually sent.
+  `chars` telemetry measurement reflect the truncated text actually sent
+  (including any `[session] ` tag).
 - Responses: `200` with
   `{"ok":true,"chat_id":<id>,"message_id":<id>}` plus `filename` and `bytes`
-  for file sends; `400` for malformed requests/files; `401` for bad auth;
+  for file sends, and `session` only when one was supplied; `400` for malformed requests/files; `401` for bad auth;
   `403` for non-allowlisted targets; `404` for unknown contact addresses;
   `413` for oversized files; `500` for Delta Chat send failures.
 - Sends are logged with chat id, message id and character count (plus
@@ -91,15 +98,26 @@ curl -sS -H 'content-type: application/json' \
 ```
 
 - Body must contain exactly one of `chat_id` (positive integer) or `address`
-  (trimmed/lowercased email-style address).
-- Success returns `200` with `{"ok":true,"chat_id":43}` or
-  `{"ok":true,"address":"alice@example.org"}`.
+  (trimmed/lowercased email-style address), plus an optional `session`
+  (trimmed/lowercased `[a-z0-9._-]{1,32}`; absent means the legacy
+  `default` session; present-but-blank/invalid returns `400` with
+  `{"ok":false,"error":"invalid session"}`).
+- Success returns `200` with `{"ok":true,"chat_id":43,"session":"default"}` or
+  `{"ok":true,"address":"alice@example.org","session":"default"}` (the
+  `session` always echoes the effective, normalized session).
 - Missing or ambiguous targets, invalid values, and malformed JSON return
   `400`; wrong/missing token returns `401`; unavailable inbox returns `500`.
+- Registrations are per session: the same target may be registered by
+  several sessions at once, each with its own TTL, and unregistering one
+  session never removes another's registration.
 - Registrations have a 5 minute TTL, reset on every successful register call.
   They are persisted to `<data_dir>/external_registrations.json` (mode `0600`)
+  in format v2 — `{"version":2,"chat_ids":{"<id>":{"<session>":<expiry_ms>}},"addresses":{"<addr>":{"<session>":<expiry_ms>}}}` —
   and unexpired entries are reloaded across bridge restarts. Entries that
-  expired while the bridge was down are ignored.
+  expired while the bridge was down are ignored. The pre-session format
+  (a bare integer expiry per target, no `version`) is migrated on load to
+  the `default` session and rewritten as v2 on the next persist; unknown
+  versions are ignored safely.
 - Static `external_chat_ids` / `external_chat_addresses` remain useful for the
   first start before the extension has ever registered, or after a
   registration has expired. The sender allowlist is still checked first, so
@@ -118,8 +136,10 @@ curl -sS -H 'content-type: application/json' \
   http://127.0.0.1:4567/inbox/unregister
 ```
 
-- Body and response shape are the same as `POST /inbox/register`. Unregistering
-  a target that is not registered is idempotent and returns `200`.
+- Body and response shape are the same as `POST /inbox/register`, including
+  the optional per-session `session` (absent means `default`). Unregistering
+  only removes that session's registration; unregistering a target/session
+  that is not registered is idempotent and returns `200`.
 - Persisted state is updated immediately; invalid/missing targets return `400`,
   wrong/missing token `401`, unavailable inbox `500`.
 
@@ -148,6 +168,11 @@ Request parameters — exactly one target is required:
 - `address`: sender email address (trimmed/lowercased before lookup).
 - `after` (required): non-negative integer sequence cursor. Use `0` for the
   first poll.
+- `session` (optional): trimmed/lowercased `[a-z0-9._-]{1,32}` naming the
+  external session whose queue to poll. Absent means the legacy `default`
+  session; present-but-blank/invalid returns `400` with
+  `{"ok":false,"error":"invalid session"}`. Each session has its own queue
+  and cursor, so poll per session.
 
 Supplying both `chat_id` and `address`, neither, an empty/malformed address,
 or an invalid `after` returns `400`.
@@ -165,6 +190,7 @@ Response (`200`) shape:
 ```json
 {
   "chat_id": 43,
+  "session": "default",
   "epoch": "9f2c1d7a4b6e8c01",
   "messages": [
     {
@@ -185,22 +211,24 @@ Response (`200`) shape:
 
 Behavior:
 
-- Each pushed message gets a monotonically increasing `seq`; `after` returns
-  only messages with `seq > after` in order.
-- Every chat retains only the most recent 100 messages; oldest messages are
-  dropped first.
+- Each pushed message gets a globally monotonically increasing `seq`
+  (across chats and sessions); `after` returns only messages with
+  `seq > after` from the requested session's queue, in order. The response
+  always carries `session` (`default` when omitted).
+- Every `(chat_id, session)` queue retains only the most recent 100
+  messages; oldest messages are dropped first.
 - `epoch` is a bridge-instance id. A bridge restart resets sequences and
   changes `epoch`; clients must reset `after` to `0` when `epoch` changes.
 - The `address` form uses existing-only lookup (`lookup_contact_id_by_addr`,
   then `get_chat_id_by_contact_id`): it never calls
   `create_chat_by_contact_id` (only `POST /send` by address may create a
   chat). If no contact/chat exists for the address yet, it returns `200`
-  with `{"chat_id": null, "epoch": <epoch>, "messages": []}` so clients can
-  keep polling before the first message arrives.
+  with `{"chat_id": null, "session": <session>, "epoch": <epoch>, "messages": []}`
+  so clients can keep polling before the first message arrives.
 - Missing/invalid parameters return `400` with `ok: false` and a specific
   error (`missing chat_id or address`, `invalid chat_id`, `invalid address`,
-  `missing after`, `invalid after`, or an ambiguous-target error when both
-  `chat_id` and `address` are given).
+  `missing after`, `invalid after`, `invalid session`, or an
+  ambiguous-target error when both `chat_id` and `address` are given).
 - Wrong/missing token returns `401` when `send_control_token` is configured.
 - An unavailable inbox process returns `500` (`inbox unavailable`) without
   killing the listener.
@@ -208,6 +236,32 @@ Behavior:
   marks the message seen and replies `attachments are not supported in
   external chats`. Progress edits/streaming for external chats remain out
   of scope.
+
+### Routing between named sessions in one chat
+
+Several named external sessions can share one Delta Chat chat. The router
+computes the chat's active sessions from unexpired runtime registrations
+for the chat id or sender address (static `external_chat_ids` /
+`external_chat_addresses` entries count as the legacy `default` session),
+sorted ascending, and then:
+
+- `@<session> <text>` pushes the stripped text to that session's queue
+  (no `Chat`/pi process is started). Legacy sessions are addressed as
+  `@default`. A `@<token>` with no following text replies
+  `Usage: @<session> <text>`.
+- An unknown `@<session>` (including a malformed leading `@token`) is not
+  guessed at: the bridge replies
+  `Unknown session "<name>". Active sessions: <list>.`
+- Exact `/sessions` replies `Active sessions: default, work` (or
+  `Active sessions: none` when no session is active) and pushes nothing.
+- Unprefixed text is pushed only when exactly one session is active. With
+  none it replies `No active sessions. Prefix messages with @<session> <text> or send /sessions.`;
+  with several it replies `Multiple active sessions: <list>. Prefix messages with @<session> <text>.`
+  and pushes nothing.
+
+Replies to `@<session>` sends are tagged by the bridge, not the extension:
+`POST /send` with a `session` prefixes non-empty text `[session] ` before
+truncation, logging and telemetry.
 
 ## External pi extension (tmux/TUI)
 
@@ -254,7 +308,9 @@ Environment variables:
 | `DELTACHAT_BRIDGE_NOTIFY` | no | Terminal notification level: `high`, `low` (default), `none` |
 | `DELTACHAT_BRIDGE_LONG_RUN_MS` | no | Long terminal run threshold for `low`, default `60000` |
 | `DELTACHAT_BRIDGE_CONFIG` | no | Local JSON config path |
-| `DELTACHAT_BRIDGE_STATE` | no | Local state file path for the persisted inbox cursor (alias `PI_DC_BRIDGE_STATE`); default `~/.pi/agent/deltachat-bridge-state.json` |
+| `DELTACHAT_BRIDGE_STATE` | no | Local state file path for the persisted inbox cursor (alias `PI_DC_BRIDGE_STATE`); default `~/.pi/agent/deltachat-bridge-state.<session>.json` (see Behavior) |
+| `DELTACHAT_BRIDGE_SESSION` | no | Named external session for this pi process: trimmed/lowercased `[a-z0-9._-]{1,32}` (alias `PI_DC_BRIDGE_SESSION`); unset keeps legacy `default` behavior and sends no `session` field |
+| `PI_DC_BRIDGE_SESSION` | no | Alias of `DELTACHAT_BRIDGE_SESSION` |
 
 Local JSON file (mode `0600`, untracked, never commit it):
 
@@ -263,6 +319,7 @@ Local JSON file (mode `0600`, untracked, never commit it):
   "url": "http://127.0.0.1:4567",
   "token": "change-me",
   "address": "alice@example.org",
+  "session": "work",
   "poll_ms": 2000,
   "notify": "low",
   "long_run_ms": 60000
@@ -273,11 +330,18 @@ The file may use `address`, `chat_address`, or `chatAddress` for the mapped
 address, or `chat_id` for the fallback chat-id form. Precedence: environment
 over file (as a source), and within a source an address wins over a chat id.
 Configured addresses are trimmed/lowercased before polling and sending.
+The optional session name uses the file keys `session`, `session_name`, or
+`sessionName`, or the `DELTACHAT_BRIDGE_SESSION` / `PI_DC_BRIDGE_SESSION`
+environment variables (environment wins over file). It is trimmed and
+lowercased and must match `[a-z0-9._-]{1,32}`; an invalid name logs
+`ignoring invalid session name; using legacy mode` to stderr and falls back
+to legacy (unnamed/`default`) behavior. An explicitly configured `"default"`
+is still sent as a session.
 
 `PI_DC_BRIDGE_URL`, `PI_DC_BRIDGE_TOKEN`, `PI_DC_BRIDGE_CHAT_ADDRESS`,
 `PI_DC_BRIDGE_CHAT_ID`, `PI_DC_BRIDGE_POLL_MS`, `PI_DC_BRIDGE_NOTIFY`,
-`PI_DC_BRIDGE_LONG_RUN_MS`, `PI_DC_BRIDGE_CONFIG`, and
-`PI_DC_BRIDGE_STATE` are accepted as aliases.
+`PI_DC_BRIDGE_LONG_RUN_MS`, `PI_DC_BRIDGE_CONFIG`,
+`PI_DC_BRIDGE_STATE`, and `PI_DC_BRIDGE_SESSION` are accepted as aliases.
 
 ### Behavior
 
@@ -301,13 +365,25 @@ Configured addresses are trimmed/lowercased before polling and sending.
 - Polling is idempotent: already-injected sequences are not injected again.
 - The extension persists the per-target inbox `epoch`/`after` cursor to a
   local state file (`DELTACHAT_BRIDGE_STATE` / `PI_DC_BRIDGE_STATE`, default
-  `~/.pi/agent/deltachat-bridge-state.json`), keyed by the mapped address
-  (preferred) or chat id. Writes are atomic (temp file + rename in the same
-  directory) with mode `0600` and never contain the token. On reload the
-  first poll resumes the saved cursor when the bridge epoch is unchanged, so
-  already-seen messages are not refetched or reinjected; a missing,
-  malformed, or incompatible state file is ignored safely and polling starts
-  from `after=0`.
+  `~/.pi/agent/deltachat-bridge-state.<session>.json`, where `<session>` is
+  the configured session or `default`), keyed by the mapped address
+  (preferred) or chat id plus `|<session>` (e.g. `chat_id:42|work`; legacy
+  keys without a suffix load as `|default`). An explicit state path is used
+  verbatim but still keeps per-session keys, so several extension processes
+  sharing one explicit file do not clobber each other's cursors. Writes are
+  atomic (temp file + rename in the same directory) with mode `0600` and
+  never contain the token. On reload the first poll resumes the saved cursor
+  when the bridge epoch is unchanged, so already-seen messages are not
+  refetched or reinjected; a missing, malformed, or incompatible state file
+  is ignored safely and polling starts from `after=0`. When the new default
+  per-session file is missing but the legacy
+  `~/.pi/agent/deltachat-bridge-state.json` exists, it is migrated once
+  into `...state.default.json` (keys rewritten with `|default`).
+- When a session is configured the extension sends it on every request —
+  `GET /inbox?...&session=...`, register/unregister bodies, and every
+  `/send` (replies and terminal notifications) — without ever prefixing
+  text itself (the bridge applies the `[session] ` tag). Without a
+  configured session no `session` field is sent anywhere (legacy mode).
 - When the response `epoch` changes, the extension resets `after` to `0` and
   refetches from the new epoch (including when the epoch changed while the
   extension was reloaded).
@@ -347,8 +423,12 @@ epoch change, unregister on shutdown, epoch reset, cursor persistence across
 an extension reload with the same epoch (no reinjection) and after an epoch
 change (refetch from 0), state-file mode `0600` with no token, safe fallback
 on malformed state, outage recovery with one log
-line per outage, and that the token never appears in stderr. `mix test` also
-runs it when `node` is on `PATH`.
+line per outage, named-session wiring (env/file keys, normalization,
+invalid-name legacy fallback, `session` on register/unregister/inbox/send),
+per-session default state files that do not clobber each other, legacy
+state-file migration to `...state.default.json`, an explicit shared state
+file keeping per-session cursor keys, and that the token never appears in
+stderr. `mix test` also runs it when `node` is on `PATH`.
 
 ### Manual live check (tmux)
 

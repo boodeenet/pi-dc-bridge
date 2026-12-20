@@ -9,7 +9,20 @@ deployment.
 
 ## Active milestone
 
-None.
+### Multiplex named external pi sessions in one Delta Chat chat (2026-12-20)
+
+Acceptance criteria:
+
+- Extension config gains optional session name (`session`/`session_name`/`sessionName` file keys; `DELTACHAT_BRIDGE_SESSION`/`PI_DC_BRIDGE_SESSION` env; normalized `[a-z0-9._-]{1,32}`). Existing configs without a session keep legacy single-session behavior.
+- Registration/unregistration, inbox fetch, and `/send` are session-aware in the control API and Inbox: `POST /inbox/register|unregister` and `POST /send` accept optional `session`; `GET /inbox` accepts optional `session`; entries and cursors are per session; registrations expire and persist per session with migration from the current persisted format. Invalid session names return 400.
+- Router external chat routing: `@<session> <text>` routes stripped text to that active session; exact `/sessions` replies with active session list; unprefixed text routes when exactly one session is active, otherwise bridge replies listing sessions without guessing; unknown session gets a clear reply; legacy unnamed session displays as `default` and can be addressed with `@default`.
+- Outbound `/send` with a session prefixes non-empty text with `[session] ` before truncation/log/telemetry. Terminal notifications and replies from the extension carry the session tag.
+- Extension polls/registers/sends with its session, persists cursor keyed by target+session, and defaults to a per-session state file so multiple extension processes do not clobber each other.
+- Tests cover Inbox session storage/filtering/persistence/migration, Router routing/commands/ambiguity, SendControl session params/tagging/truncation, and extension smoke session wiring; docs updated.
+
+Out of scope:
+
+- Group-chat address-keyed routing, per-session notifications in separate DC chats, and UI for session listing beyond `/sessions`.
 
 ## Deferred
 
@@ -19,6 +32,16 @@ None.
 ## Done
 
 ### 2026-12-20
+
+- Named external sessions: shared session normalizer (`default` legacy);
+  Inbox queues/registrations keyed by session with v2 persistence and
+  legacy-format migration; control API `session` params on
+  register/unregister/inbox/send (400 `invalid session`), `[session] `
+  outbound prefix before truncation/log/telemetry; Router `@<session>`
+  routing, `/sessions`, ambiguity/unknown replies; extension session
+  config/env, per-session state file (`...state.<session>.json`) with
+  legacy state migration, target+session cursor keys, session on all
+  requests. Smoke and Elixir regression tests added; docs updated.
 
 - rc.d restart stop wait: `pi_dc_bridge_stop` now waits (0.2s polls up to `pi_dc_bridge_stop_timeout`, default 15s) for the pid to exit and clears stale pidfile before returning, with SIGTERM/SIGKILL fallback, so `service pi_dc_bridge restart` (as root) no longer races `daemon(8)`'s pidfile lock or the control port; `start` removes dead/invalid stale pidfiles but never a live one. Tests cover wait/cleanup/invalid-pid safety and `sh -n`; FreeBSD docs updated.
 
