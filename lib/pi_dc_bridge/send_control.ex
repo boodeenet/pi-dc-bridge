@@ -264,6 +264,7 @@ defmodule PiDcBridge.SendControl do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
          {:ok, text, file_info} <- validate_send(payload, config),
+         text = truncate_send_text(text, config),
          {:ok, chat_id} <- resolve_target(payload, dc, config),
          {:ok, msg_id} <- send_message(dc, chat_id, text, file_info, config) do
       response = %{"ok" => true, "chat_id" => chat_id, "message_id" => msg_id}
@@ -584,8 +585,23 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
+  defp truncate_send_text(text, config) when is_binary(text) do
+    max = Map.get(config, :max_reply_chars) || 4000
+
+    if String.length(text) > max do
+      String.slice(text, 0, max) <> "\n\u2026 (truncated)"
+    else
+      text
+    end
+  end
+
+  defp truncate_send_text(text, _config), do: text
+
   defp resolve_target(payload, dc, config) do
     cond do
+      not is_nil(payload["chat_id"]) and not is_nil(payload["address"]) ->
+        {:error, 400, "ambiguous target: specify exactly one of chat_id or address"}
+
       not is_nil(payload["chat_id"]) ->
         resolve_chat_id(payload["chat_id"], dc, config)
 
@@ -641,6 +657,7 @@ defmodule PiDcBridge.SendControl do
 
   defp single_chat_address_allowlisted?(dc, chat_id, config) do
     with {:ok, account_id} <- current_account(dc),
+         {:ok, %{"chatType" => "Single"}} <- DCClient.get_basic_chat_info(dc, account_id, chat_id),
          {:ok, contact_ids} <- DCClient.get_chat_contacts(dc, account_id, chat_id),
          ids when is_list(ids) <- contact_ids,
          [contact_id] <- Enum.reject(ids, &(&1 == 1)),

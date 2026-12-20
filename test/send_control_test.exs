@@ -16,6 +16,10 @@ defmodule PiDcBridge.SendControlTest do
         %{"id" => 55, "address" => "alice@example.org", "name" => "Alice"},
         %{"id" => 77, "address" => "bob@example.org", "name" => "Bob"}
       ],
+      "chats" => [
+        %{"id" => 10, "chatType" => "Single", "name" => "Alice"},
+        %{"id" => 20, "chatType" => "Group", "name" => "Group chat"}
+      ],
       "chat_contacts" => %{"10" => [1, 55], "20" => [1, 55, 77]}
     }
 
@@ -112,6 +116,64 @@ defmodule PiDcBridge.SendControlTest do
     assert response["error"] =~ "unknown contact"
 
     assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "rejects ambiguous target with both chat_id and address", ctx do
+    s = start_control(ctx)
+
+    {status, response} =
+      post_send(s.port, %{"chat_id" => 10, "address" => "alice@example.org", "text" => "hi"})
+
+    assert status == 400
+    assert response["error"] =~ "ambiguous target"
+    assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "rejects address-derived group chat but keeps numeric allowlist group", ctx do
+    # alice is allowlisted only; chat 20 is a group (preload chatType Group)
+    # whose contacts include alice, so address-derived allowlisting must fail.
+    s = start_control(ctx)
+    {status, _} = post_send(s.port, %{"chat_id" => 20, "text" => "group"})
+    assert status == 403
+  end
+
+  test "outbound text is truncated to max_reply_chars with bounded telemetry chars", ctx do
+    s = start_control(ctx, %{"MAX_REPLY_CHARS" => "10"})
+    test_pid = self()
+    id = "send-truncate-#{System.unique_integer([:positive])}"
+
+    :ok =
+      Telemetry.attach(id, fn event, measurements, metadata ->
+        send(test_pid, {:telemetry, event, measurements, metadata})
+      end)
+
+    on_exit(fn -> Telemetry.detach(id) end)
+
+    long = String.duplicate("a", 50)
+    {status, _} = post_send(s.port, %{"chat_id" => 10, "text" => long})
+    assert status == 200
+
+    TestHelpers.wait_until!(fn -> send_msgs(ctx.dc_log) != [] end)
+    [[1, 10, %{"text" => sent_text}]] = send_msgs(ctx.dc_log)
+    assert String.ends_with?(sent_text, "(truncated)")
+    assert String.starts_with?(sent_text, String.duplicate("a", 10))
+    assert sent_text == String.duplicate("a", 10) <> "\n\u2026 (truncated)"
+
+    assert_receive {:telemetry, [:pi_dc_bridge, :send, :outbound], %{chars: chars}, _meta},
+                   2_000
+
+    assert chars == String.length(sent_text)
+  end
+
+  test "/health is unauthenticated when token configured while /send requires auth", ctx do
+    s = start_control(ctx, %{"SEND_CONTROL_TOKEN" => "sekret-token"})
+
+    {status, body} = TestHelpers.http_request(s.port, "GET", "/health", "", [])
+    assert status == 200
+    assert Json.decode(body)["ok"] == true
+
+    {status, _} = post_send(s.port, %{"chat_id" => 10, "text" => "no auth"})
+    assert status == 401
   end
 
   test "numeric allowlist entry permits that chat id directly", ctx do
