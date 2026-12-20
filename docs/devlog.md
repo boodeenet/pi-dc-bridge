@@ -20,6 +20,8 @@ None.
 
 ### 2026-12-20
 
+- rc.d restart stop wait: `pi_dc_bridge_stop` now waits (0.2s polls up to `pi_dc_bridge_stop_timeout`, default 15s) for the pid to exit and clears stale pidfile before returning, with SIGTERM/SIGKILL fallback, so `service pi_dc_bridge restart` (as root) no longer races `daemon(8)`'s pidfile lock or the control port; `start` removes dead/invalid stale pidfiles but never a live one. Tests cover wait/cleanup/invalid-pid safety and `sh -n`; FreeBSD docs updated.
+
 - Extension cursor persistence: per-target inbox epoch/`after` saved to an atomic mode-`0600` state file (`DELTACHAT_BRIDGE_STATE`/`PI_DC_BRIDGE_STATE`, default `~/.pi/agent/deltachat-bridge-state.json`, no token) so a reload with the same epoch resumes without reinjection, while an epoch change resets to `0`; malformed state falls back safely. Smoke coverage added; docs updated.
 
 - FreeBSD deployment: idempotent `scripts/install-freebsd.sh` (POSIX `sh`; release/config/cookie/service user/dirs/rc.d/sysrc, `--config`/`--release`/`--no-start`), `docs/freebsd.md` condensed around it with local `pi`/Node-under-service-user `pi_dc_bridge_user` and `pi_dc_bridge_env="PATH=..."` guidance, and config executable errors now mention `PATH`/current environment and `pi_dc_bridge_env`; tests cover script syntax/content/help and the error hint.

@@ -7,16 +7,69 @@ defmodule PiDcBridge.RcScriptTest do
     content = File.read!(@script)
     run_pos = :binary.match(content, ~s(run_rc_command "$1")) |> elem(0)
 
-    for fun <- ~w(pi_dc_bridge_start pi_dc_bridge_stop pi_dc_bridge_status) do
+    for fun <-
+          ~w(pi_dc_bridge_start pi_dc_bridge_stop pi_dc_bridge_wait_stopped pi_dc_bridge_status) do
       pos = content |> :binary.match("#{fun}()") |> elem(0)
       assert pos < run_pos, "#{fun} must be defined before run_rc_command"
     end
 
     refute content =~ "djinn"
     assert content =~ ~s(pi_dc_bridge_user:="_pi_dc_bridge")
+    assert content =~ ~s(: ${pi_dc_bridge_stop_timeout:=15})
+    assert content =~ ~s(extra_commands="status")
 
     if System.find_executable("sh") do
       assert {_, 0} = System.cmd("sh", ["-n", @script])
     end
+  end
+
+  test "stop waits for exit with TERM/KILL fallback and pidfile cleanup" do
+    content = File.read!(@script)
+    stop = function_body(content, "pi_dc_bridge_stop")
+    wait = function_body(content, "pi_dc_bridge_wait_stopped")
+    start = function_body(content, "pi_dc_bridge_start")
+
+    # Stop tries the graceful RPC path first, then TERM fallback, then waits.
+    assert stop =~ ~s(bin/pi_dc_bridge" stop)
+    assert stop =~ "pi_dc_bridge_wait_stopped"
+    assert stop =~ "rpc_ok"
+
+    # Wait polls the captured pid in bounded 0.2s steps, then TERM, then KILL.
+    assert wait =~ ~s(kill -0 "${pid}")
+    assert wait =~ "sleep 0.2"
+    assert wait =~ "sleep 1"
+    assert wait =~ "pi_dc_bridge_stop_timeout"
+    assert wait =~ ~s(kill -TERM "${pid}")
+    assert wait =~ ~s(kill -KILL "${pid}")
+    assert wait =~ ~s(rm -f "${pidfile}")
+
+    # Start cleans a stale/invalid pidfile before daemon(8), but a live pid
+    # is a hard stop, never removed.
+    assert start =~ ~s(rm -f "${pidfile}")
+    assert start =~ "already running as pid"
+    rm_pos = :binary.match(start, ~s(rm -f "${pidfile}")) |> elem(0)
+    daemon_pos = :binary.match(start, ~s(${command} -p)) |> elem(0)
+    assert rm_pos < daemon_pos
+  end
+
+  test "pid values are validated before any kill (invalid-kill safety)" do
+    content = File.read!(@script)
+
+    for fun <- ~w(pi_dc_bridge_start pi_dc_bridge_stop pi_dc_bridge_wait_stopped) do
+      body = function_body(content, fun)
+      assert body =~ "*[!0-9]*", "#{fun} must guard against empty/non-numeric pid"
+      refute body =~ ~s(kill "$(cat), "#{fun} must not kill unvalidated pidfile content"
+    end
+
+    if System.find_executable("sh") do
+      assert {_, 0} = System.cmd("sh", ["-n", @script])
+    end
+  end
+
+  defp function_body(content, name) do
+    start = content |> :binary.match("#{name}()") |> elem(0)
+    rest = binary_part(content, start, byte_size(content) - start)
+    end_pos = rest |> :binary.match("\n}") |> elem(0)
+    binary_part(rest, 0, end_pos + 2)
   end
 end

@@ -83,6 +83,18 @@ owned/writable by the service user). Rotation is size-based and bounded by
 `pi_dc_bridge_env`. `pi_dc_bridge_log` still only selects the log path; there
 is no new rc.d variable for rotation.
 
+Run `service pi_dc_bridge start|stop|restart` as root. `stop` first asks the
+VM to exit gracefully (`bin/pi_dc_bridge stop`), then waits — polling every
+0.2s for up to `pi_dc_bridge_stop_timeout` seconds (default 15) — for the pid
+to actually die and the pidfile to be cleared before returning, so `restart`
+no longer races `daemon(8)`'s pidfile lock ("process already running") or the
+still-bound control port. If the process has not exited by then, `stop` sends
+`SIGTERM`, waits briefly again, and finally `SIGKILL` as a fallback. A stale
+pidfile (dead or invalid pid) is removed on both `stop` and `start`; a live
+pidfile is never removed, and a process that survives even `SIGKILL` keeps its
+pidfile so `start` refuses to double-start. Check state with
+`service pi_dc_bridge status` and `bridge.log` if a stop times out.
+
 rc.d variables:
 
 | Variable | Default | Meaning |
@@ -94,6 +106,7 @@ rc.d variables:
 | `pi_dc_bridge_cookie_file` | `/usr/local/etc/pi_dc_bridge/cookie` | `RELEASE_COOKIE` file |
 | `pi_dc_bridge_log` | `/var/log/pi_dc_bridge/bridge.log` | Logger output file |
 | `pi_dc_bridge_env` | empty | Extra space-separated `KEY=VALUE` pairs passed to the release, e.g. `PATH=/home/<user>/.local/bin:/usr/local/bin:/usr/bin:/bin` |
+| `pi_dc_bridge_stop_timeout` | 15 | Seconds to wait for graceful shutdown before SIGTERM/SIGKILL on stop/restart |
 
 Manual equivalent, without the rc.d script:
 
