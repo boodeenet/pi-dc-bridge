@@ -290,7 +290,7 @@ defmodule PiDcBridge.Config do
         Map.get(chats, key)
 
       match?(n when is_integer(n), parse_digits(key)) ->
-        Map.get(chats, parse_digits(key)) || Map.get(chats, String.to_atom(key))
+        Map.get(chats, parse_digits(key))
 
       true ->
         nil
@@ -358,6 +358,10 @@ defmodule PiDcBridge.Config do
 
   defp parse_flags(["--no-ack" | rest], acc) do
     parse_flags(rest, Map.put(acc, "ack", "false"))
+  end
+
+  defp parse_flags(["--ack" | rest], acc) do
+    parse_flags(rest, Map.put(acc, "ack", "true"))
   end
 
   defp parse_flags(["--" <> flag | rest], acc) do
@@ -484,7 +488,8 @@ defmodule PiDcBridge.Config do
          {:ok, max_attachment} <- parse_int(cfg.max_attachment_bytes, "max attachment bytes"),
          {:ok, port} <- parse_int(cfg.send_control_port, "send control port"),
          {:ok, metrics_port} <- parse_int(cfg.metrics_port, "metrics port"),
-         {:ok, metrics_bind} <- normalize_metrics_bind(cfg.metrics_bind),
+         {:ok, metrics_bind} <- normalize_bind(cfg.metrics_bind, "metrics bind"),
+         {:ok, send_control_bind} <- normalize_bind(cfg.send_control_bind, "send control bind"),
          {:ok, ack} <- parse_bool(cfg.ack_enabled),
          {:ok, commands} <- parse_commands(cfg.commands),
          {:ok, chats} <- parse_chats(cfg.chats, commands),
@@ -523,6 +528,7 @@ defmodule PiDcBridge.Config do
                send_control_port: port,
                metrics_port: metrics_port,
                metrics_bind: metrics_bind,
+               send_control_bind: send_control_bind,
                ack_enabled: ack,
                commands: commands,
                chats: chats,
@@ -590,15 +596,15 @@ defmodule PiDcBridge.Config do
   defp parse_int(value, label),
     do: {:error, "invalid #{label}: #{inspect(value)} is not an integer"}
 
-  defp normalize_metrics_bind(value) do
+  defp normalize_bind(value, label) do
     bind = value |> to_string() |> String.trim()
 
     case :inet.parse_address(String.to_charlist(bind)) do
       {:ok, _ip} -> {:ok, bind}
-      _ -> {:error, "invalid metrics bind: #{inspect(bind)} is not an IP address"}
+      _ -> {:error, "invalid #{label}: #{inspect(bind)} is not an IP address"}
     end
   rescue
-    _ -> {:error, "invalid metrics bind: #{inspect(value)} is not an IP address"}
+    _ -> {:error, "invalid #{label}: #{inspect(value)} is not an IP address"}
   end
 
   defp parse_bool(value) when is_boolean(value), do: {:ok, value}
@@ -751,7 +757,11 @@ defmodule PiDcBridge.Config do
   end
 
   defp parse_external_chat_ids(nil), do: {:ok, []}
-  defp parse_external_chat_ids(value) when is_integer(value), do: {:ok, [value]}
+
+  defp parse_external_chat_ids(value) when is_integer(value) and value > 0, do: {:ok, [value]}
+
+  defp parse_external_chat_ids(value) when is_integer(value),
+    do: {:error, "invalid external chat id: #{inspect(value)} must be greater than 0"}
 
   defp parse_external_chat_ids(value) when is_binary(value) do
     value
@@ -772,10 +782,13 @@ defmodule PiDcBridge.Config do
   defp parse_external_chat_id_tokens(tokens) do
     Enum.reduce_while(tokens, {:ok, []}, fn token, {:ok, acc} ->
       case parse_integer(token) do
-        {:ok, id} ->
+        {:ok, id} when id > 0 ->
           if id in acc,
             do: {:cont, {:ok, acc}},
             else: {:cont, {:ok, acc ++ [id]}}
+
+        {:ok, id} ->
+          {:halt, {:error, "invalid external chat id: #{inspect(id)} must be greater than 0"}}
 
         :error ->
           {:halt, {:error, "invalid external chat id: #{inspect(token)} is not an integer"}}

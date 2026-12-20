@@ -142,9 +142,13 @@ defmodule PiDcBridge.Chat do
         delta = PiClient.event_text_delta(event) || ""
         tool = PiClient.event_tool_name(event)
 
+        {buffer, truncated} =
+          append_buffer(run.buffer, delta, state.config.max_reply_chars)
+
         run = %{
           run
-          | buffer: run.buffer <> delta,
+          | buffer: buffer,
+            buffer_truncated: Map.get(run, :buffer_truncated, false) or truncated,
             tool_names: add_tool(run.tool_names, tool)
         }
 
@@ -264,6 +268,13 @@ defmodule PiDcBridge.Chat do
     state =
       if state.pi == nil do
         restart_pi_or_retry(state)
+      else
+        state
+      end
+
+    state =
+      if state.pi != nil and state.status == :idle and :queue.len(state.queue) > 0 do
+        start_next_from_queue(state)
       else
         state
       end
@@ -706,11 +717,11 @@ defmodule PiDcBridge.Chat do
         reply(state, "attachment download failed: #{format_error(reason)}")
 
       {:ok, effective_text, prompt_opts} ->
-        do_start_run(state, effective_text, msg_id, prompt_opts)
+        do_start_run(state, text, msg_id, attachment, effective_text, prompt_opts)
     end
   end
 
-  defp do_start_run(state, text, _msg_id, prompt_opts) do
+  defp do_start_run(state, orig_text, msg_id, attachment, text, prompt_opts) do
     state =
       if state.pi == nil do
         restart_pi_or_retry(state)
@@ -719,7 +730,9 @@ defmodule PiDcBridge.Chat do
       end
 
     if state.pi == nil do
-      reply(state, "pi process unavailable")
+      Logger.warning("pi process unavailable chat_id=#{state.chat_id}; preserving queued message")
+
+      %{state | status: :idle, queue: :queue.in_r({orig_text, msg_id, attachment}, state.queue)}
     else
       ref = make_ref()
 
@@ -727,6 +740,7 @@ defmodule PiDcBridge.Chat do
         ref: ref,
         started_at: now_ms(),
         buffer: "",
+        buffer_truncated: false,
         final_text: nil,
         tool_names: [],
         progress_msg_id: nil,
@@ -858,9 +872,41 @@ defmodule PiDcBridge.Chat do
 
       text = String.trim(text || "")
 
+      # Fallback buffer keeps only the head once capped; surface the same
+      # truncation marker truncate/2 would add for an over-long final text.
+      text =
+        if Map.get(run, :buffer_truncated, false) and text != "" and
+             text == String.trim(run.buffer || "") and
+             not String.ends_with?(text, "(truncated)") do
+          text <> "\n… (truncated)"
+        else
+          text
+        end
+
       run =
         if text == "" do
-          %{run | final_reply_sent: true, finalized: true}
+          if run.progress_msg_id do
+            case edit_text(state, run.progress_msg_id, "Done.") do
+              :ok ->
+                %{
+                  run
+                  | final_reply_sent: true,
+                    finalized: true,
+                    final_msg_id: run.progress_msg_id
+                }
+
+              {:error, reason} ->
+                Logger.error(
+                  "could not edit empty final progress chat_id=#{state.chat_id}: #{inspect(reason)}"
+                )
+
+                # Not sent: leave final_reply_sent/finalized false so the
+                # agent_settled finalization can retry the edit.
+                run
+            end
+          else
+            %{run | final_reply_sent: true, finalized: true}
+          end
         else
           truncated = truncate(state.config, text)
 
@@ -998,8 +1044,21 @@ defmodule PiDcBridge.Chat do
       |> then(fn parts -> if text == "", do: parts, else: parts ++ [text] end)
 
     case parts do
-      [] -> ""
-      parts -> truncate(config, Enum.join(parts, "\n\n"))
+      [] ->
+        ""
+
+      parts ->
+        joined = Enum.join(parts, "\n\n")
+
+        joined =
+          if Map.get(run, :buffer_truncated, false) and text != "" and
+               not String.ends_with?(joined, "(truncated)") do
+            joined <> "\n… (truncated)"
+          else
+            joined
+          end
+
+        truncate(config, joined)
     end
   end
 
@@ -1077,6 +1136,22 @@ defmodule PiDcBridge.Chat do
   defp add_tool(tools, _), do: tools
 
   defp put_run(state, run), do: %{state | run: run}
+
+  # Keeps the head of the stream (not the tail) so a long run's final
+  # fallback reply starts with the beginning of the answer. Returns
+  # {buffer, truncated?}; the caller ORs the flag into the run so the
+  # final/progress text can carry the truncation marker.
+  defp append_buffer(buffer, delta, max) when is_integer(max) and max > 0 do
+    combined = buffer <> delta
+
+    if String.length(combined) > max do
+      {String.slice(combined, 0, max), true}
+    else
+      {combined, false}
+    end
+  end
+
+  defp append_buffer(buffer, delta, _max), do: {buffer <> delta, false}
 
   defp truncate(config, text) do
     max = config.max_reply_chars

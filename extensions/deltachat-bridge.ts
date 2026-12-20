@@ -272,6 +272,7 @@ export default function (pi: ExtensionAPI) {
   let lastInjectError: string | null = null;
   let lastRegisterAt: number | null = null;
   let lastRegisterError: string | null = null;
+  let stopped = false;
 
   const authHeaders = (cfg: BridgeConfig): Record<string, string> => {
     const headers: Record<string, string> = {};
@@ -289,6 +290,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   const registerExternal = async (cfg: BridgeConfig): Promise<void> => {
+    if (stopped) return;
     const now = Date.now();
     if (lastRegisterAt !== null && now - lastRegisterAt < REGISTER_REFRESH_MS) return;
 
@@ -302,6 +304,14 @@ export default function (pi: ExtensionAPI) {
         { method: "POST", headers, body: JSON.stringify(body) },
         "register"
       );
+      if (stopped) {
+        // Shutdown raced this registration: the server may now hold a
+        // registration whose response landed after session_shutdown
+        // already unregistered. Undo it (idempotent) before returning so
+        // shutdown cannot leave a lingering 5-minute registration.
+        await unregisterExternal(cfg);
+        return;
+      }
       lastRegisterAt = Date.now();
       lastRegisterError = null;
     } catch (error) {
@@ -347,7 +357,7 @@ export default function (pi: ExtensionAPI) {
 
   const pollOnce = async (): Promise<void> => {
     const cfg = config;
-    if (!cfg || polling) return;
+    if (!cfg || polling || stopped) return;
     polling = true;
 
     try {
@@ -355,6 +365,7 @@ export default function (pi: ExtensionAPI) {
 
       for (let attempt = 0; attempt < 2; attempt++) {
         response = await fetchInbox(cfg, after);
+        if (stopped) return;
         const epoch = response && typeof response.epoch === "string" ? response.epoch : "";
         if (!epoch) {
           throw new Error("inbox response missing epoch");
@@ -380,7 +391,7 @@ export default function (pi: ExtensionAPI) {
         break;
       }
 
-      if (!response) return;
+      if (!response || stopped) return;
 
       lastPollError = null;
 
@@ -388,12 +399,14 @@ export default function (pi: ExtensionAPI) {
       messages.sort((a: any, b: any) => (a?.seq ?? 0) - (b?.seq ?? 0));
 
       for (const message of messages) {
+        if (stopped) return;
         const seq = typeof message?.seq === "number" ? message.seq : null;
         if (seq === null || seq <= after) continue;
 
         const text = typeof message.text === "string" ? message.text : "";
 
         if (text.trim() !== "") {
+          if (stopped) return;
           try {
             await Promise.resolve(pi.sendUserMessage(text, { deliverAs: "steer" }));
           } catch (error) {
@@ -406,11 +419,17 @@ export default function (pi: ExtensionAPI) {
             return;
           }
 
+          // Advance the cursor immediately after a successful injection,
+          // before any stopped guard, so a shutdown during injection does
+          // not cause the same message to be reinjected after a restart.
+          after = seq;
           lastInjectError = null;
           runExternal = true;
+          if (stopped) return;
+        } else {
+          if (stopped) return;
+          after = seq;
         }
-
-        after = seq;
       }
     } catch (error) {
       const detail = failureDetail(error, cfg.token);
@@ -424,6 +443,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   const startPolling = (): void => {
+    stopped = false;
     if (timer) {
       clearInterval(timer);
       timer = null;
@@ -451,6 +471,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   const stopPolling = (): void => {
+    stopped = true;
     if (timer) {
       clearInterval(timer);
       timer = null;
@@ -485,6 +506,7 @@ export default function (pi: ExtensionAPI) {
     runStartedAt = null;
     runExternal = false;
 
+    if (stopped) return;
     if (!text) return;
 
     const cfg = config ?? loadConfig();

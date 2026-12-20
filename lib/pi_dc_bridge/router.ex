@@ -33,27 +33,42 @@ defmodule PiDcBridge.Router do
       registry: registry,
       supervisor: supervisor,
       inbox: inbox,
-      dc_pid: resolve_pid(dc)
+      dc_pid: resolve_pid(dc),
+      dc_monitor_ref: nil
     }
 
     state = subscribe(state)
 
-    if state.dc_pid do
-      Process.monitor(state.dc_pid)
-    else
-      Process.send_after(self(), :resubscribe, 200)
-    end
+    state =
+      if state.dc_pid do
+        maybe_monitor(state, state.dc_pid)
+      else
+        Process.send_after(self(), :resubscribe, 200)
+        state
+      end
 
     {:ok, state}
   end
 
   @impl true
   def handle_info({:dc_event, %{"event" => %{"kind" => "IncomingMsg"} = event} = envelope}, state) do
-    account_id = envelope["contextId"] || DCClient.account_id(state.dc)
+    account_id =
+      case envelope["contextId"] do
+        id when is_integer(id) -> id
+        _ -> DCClient.account_id(state.dc)
+      end
+
     chat_id = event["chatId"]
     msg_id = event["msgId"]
 
-    handle_incoming(state, account_id, chat_id, msg_id)
+    if is_integer(account_id) do
+      handle_incoming(state, account_id, chat_id, msg_id)
+    else
+      Logger.warning(
+        "skipping incoming message chat_id=#{inspect(chat_id)} msg_id=#{inspect(msg_id)}: unavailable account_id=#{inspect(account_id)}"
+      )
+    end
+
     {:noreply, state}
   end
 
@@ -65,37 +80,69 @@ defmodule PiDcBridge.Router do
   def handle_info({:dc_event, _event}, state), do: {:noreply, state}
 
   def handle_info(:resubscribe, state) do
-    state = %{state | dc_pid: resolve_pid(state.dc)}
+    pid = resolve_pid(state.dc)
+    previous_pid = state.dc_pid
+    state = %{state | dc_pid: pid}
     state = subscribe(state)
 
-    if state.dc_pid do
-      Process.monitor(state.dc_pid)
-    else
-      Process.send_after(self(), :resubscribe, 500)
-    end
+    state =
+      cond do
+        is_nil(pid) ->
+          Process.send_after(self(), :resubscribe, 500)
+
+          if state.dc_monitor_ref,
+            do: Process.demonitor(state.dc_monitor_ref, [:flush])
+
+          %{state | dc_monitor_ref: nil}
+
+        pid == previous_pid and state.dc_monitor_ref != nil ->
+          state
+
+        true ->
+          maybe_monitor(state, pid)
+      end
 
     {:noreply, state}
   end
 
-  def handle_info({:DOWN, _ref, :process, pid, _reason}, %{dc_pid: pid} = state) do
-    Process.send_after(self(), :resubscribe, 100)
-    {:noreply, %{state | dc_pid: nil}}
+  def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
+    if state.dc_pid == pid or state.dc_monitor_ref == ref do
+      Process.send_after(self(), :resubscribe, 100)
+      {:noreply, %{state | dc_pid: nil, dc_monitor_ref: nil}}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_info(_other, state), do: {:noreply, state}
 
   defp subscribe(state) do
-    pid = resolve_pid(state.dc)
+    pid = resolve_pid(state.dc) || state.dc_pid
 
     if pid do
-      case DCClient.subscribe(pid) do
-        :ok -> %{state | dc_pid: pid}
-        _ -> state
-      end
+      DCClient.subscribe_async(pid, self())
+      %{state | dc_pid: pid}
     else
+      # Still try by configured name/pid; cast is a no-op if unavailable and
+      # :resubscribe will retry when the DC process appears.
+      DCClient.subscribe_async(state.dc, self())
       state
     end
   end
+
+  defp maybe_monitor(%{dc_monitor_ref: ref, dc_pid: pid} = state, pid) when not is_nil(ref) do
+    state
+  end
+
+  defp maybe_monitor(state, pid) when is_pid(pid) do
+    if state.dc_monitor_ref do
+      Process.demonitor(state.dc_monitor_ref, [:flush])
+    end
+
+    %{state | dc_pid: pid, dc_monitor_ref: Process.monitor(pid)}
+  end
+
+  defp maybe_monitor(state, _pid), do: state
 
   defp handle_incoming(state, account_id, chat_id, msg_id) do
     case DCClient.get_message(state.dc, account_id, msg_id) do
@@ -128,7 +175,24 @@ defmodule PiDcBridge.Router do
 
         if Config.external_chat?(state.config, chat_id, address) or
              Inbox.registered_external?(state.inbox, chat_id, address) do
-          route_external(state, chat_id, message, address)
+          if has_attachment do
+            case DCClient.send_message(
+                   state.dc,
+                   account_id,
+                   chat_id,
+                   "attachments are not supported in external chats"
+                 ) do
+              {:ok, _} ->
+                :ok
+
+              {:error, reason} ->
+                Logger.warning(
+                  "could not send external attachment feedback chat_id=#{chat_id}: #{inspect(reason)}"
+                )
+            end
+          else
+            route_external(state, chat_id, message, address)
+          end
         else
           settings = Config.chat_settings(state.config, chat_id, address)
 

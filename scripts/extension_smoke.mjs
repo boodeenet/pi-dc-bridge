@@ -23,6 +23,10 @@ const state = {
   unregistrations: [],
   forceNullChatId: false,
   addressChatId: null,
+  inboxDelayMs: 0,
+  inFlightInbox: 0,
+  registerDelayMs: 0,
+  inFlightRegister: 0,
 };
 
 const server = http.createServer((req, res) => {
@@ -46,17 +50,28 @@ const server = http.createServer((req, res) => {
       res.end(JSON.stringify({ ok: false, error: "boom" }));
       return;
     }
-    const after = Number(url.searchParams.get("after") ?? "0");
-    const chatIdParam = url.searchParams.get("chat_id");
-    const addressParam = url.searchParams.get("address");
-    const chatId = state.forceNullChatId
-      ? null
-      : addressParam !== null
-        ? state.addressChatId
-        : Number(chatIdParam);
-    const messages = state.messages.filter((m) => m.seq > after);
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ chat_id: chatId, epoch: state.epoch, messages }));
+    const respondInbox = () => {
+      const after = Number(url.searchParams.get("after") ?? "0");
+      const chatIdParam = url.searchParams.get("chat_id");
+      const addressParam = url.searchParams.get("address");
+      const chatId = state.forceNullChatId
+        ? null
+        : addressParam !== null
+          ? state.addressChatId
+          : Number(chatIdParam);
+      const messages = state.messages.filter((m) => m.seq > after);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ chat_id: chatId, epoch: state.epoch, messages }));
+    };
+    if (state.inboxDelayMs > 0) {
+      state.inFlightInbox += 1;
+      setTimeout(() => {
+        state.inFlightInbox -= 1;
+        respondInbox();
+      }, state.inboxDelayMs);
+    } else {
+      respondInbox();
+    }
     return;
   }
 
@@ -73,13 +88,25 @@ const server = http.createServer((req, res) => {
         return;
       }
       const payload = JSON.parse(body);
+      const respond = () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, ...payload }));
+      };
       if (url.pathname === "/inbox/register") {
         state.registrations.push(payload);
+        if (state.registerDelayMs > 0) {
+          state.inFlightRegister += 1;
+          setTimeout(() => {
+            state.inFlightRegister -= 1;
+            respond();
+          }, state.registerDelayMs);
+        } else {
+          respond();
+        }
       } else {
         state.unregistrations.push(payload);
+        respond();
       }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, ...payload }));
     });
     return;
   }
@@ -141,17 +168,21 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function createFakePi() {
   const handlers = new Map();
   const injections = [];
+  const injectionStarts = [];
   let failInjectionOnce = false;
+  let injectionDelayMs = 0;
 
   const pi = {
     on(event, handler) {
       handlers.set(event, handler);
     },
-    sendUserMessage(text, options) {
+    async sendUserMessage(text, options) {
       if (failInjectionOnce) {
         failInjectionOnce = false;
         throw new Error("inject boom");
       }
+      injectionStarts.push({ text, options });
+      if (injectionDelayMs > 0) await sleep(injectionDelayMs);
       injections.push({ text, options });
     },
   };
@@ -164,9 +195,13 @@ function createFakePi() {
   return {
     pi,
     injections,
+    injectionStarts,
     emit,
     failNextInjection() {
       failInjectionOnce = true;
+    },
+    setInjectionDelayMs(ms) {
+      injectionDelayMs = ms;
     },
   };
 }
@@ -228,6 +263,10 @@ function resetServer(epoch, messages = []) {
   state.unregistrations.length = 0;
   state.forceNullChatId = false;
   state.addressChatId = null;
+  state.inboxDelayMs = 0;
+  state.inFlightInbox = 0;
+  state.registerDelayMs = 0;
+  state.inFlightRegister = 0;
 }
 
 let configCounter = 0;
@@ -614,6 +653,106 @@ async function main() {
       assert.ok(line.includes("CHAT_ADDRESS"), line);
       assert.ok(line.includes("CHAT_ID"), line);
       await nc.emit("session_shutdown", {});
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario E: shutdown race - in-flight poll must not inject/register
+    // ---------------------------------------------------------------------
+    {
+      setEnv(baseUrl);
+      resetServer("epoch-shutdown-race", [
+        { seq: 1, msg_id: 900, text: "initial race message", sender: "alice@example.org" },
+      ]);
+      const e = createFakePi();
+      mod.default(e.pi);
+      await e.emit("session_start");
+      await waitFor(
+        () => e.injections.some((i) => i.text === "initial race message"),
+        "shutdown race initial injection"
+      );
+      await waitFor(() => state.registrations.length >= 1, "shutdown race initial registration");
+
+      state.inboxDelayMs = 250;
+      state.epoch = "epoch-shutdown-race-2";
+      state.messages = [
+        { seq: 1, msg_id: 901, text: "should not inject after shutdown", sender: "alice@example.org" },
+      ];
+      await waitFor(() => state.inFlightInbox >= 1, "delayed inbox in flight");
+
+      await e.emit("session_shutdown", {});
+      const registrationsAfterShutdown = state.registrations.length;
+      const sendsAfterShutdown = state.sends.length;
+      await sleep(450);
+
+      assert.ok(
+        !e.injections.some((i) => i.text === "should not inject after shutdown"),
+        "in-flight poll must not inject after shutdown"
+      );
+      assert.equal(
+        state.registrations.length,
+        registrationsAfterShutdown,
+        "in-flight poll must not re-register after shutdown"
+      );
+
+      await e.emit("agent_start");
+      await e.emit("message_end", {
+        message: { role: "assistant", content: [{ type: "text", text: "after shutdown reply" }] },
+      });
+      await e.emit("agent_settled", {});
+      await sleep(90);
+      assert.equal(state.sends.length, sendsAfterShutdown, "agent_settled after shutdown must not send");
+      state.inboxDelayMs = 0;
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario F: shutdown during injection must not cause reinjection
+    // ---------------------------------------------------------------------
+    {
+      setEnv(baseUrl);
+      resetServer("epoch-shutdown-inject", [
+        { seq: 1, msg_id: 1001, text: "inject during shutdown", sender: "alice@example.org" },
+      ]);
+      const f = createFakePi();
+      f.setInjectionDelayMs(300);
+      mod.default(f.pi);
+      await f.emit("session_start");
+      await waitFor(
+        () => f.injectionStarts.some((i) => i.text === "inject during shutdown"),
+        "injection started"
+      );
+      await f.emit("session_shutdown", {});
+      await waitFor(() => f.injections.length === 1, "injection completed");
+      await sleep(60);
+      f.setInjectionDelayMs(0);
+      await f.emit("session_start");
+      await sleep(180);
+      assert.equal(
+        f.injections.length,
+        1,
+        "message injected during shutdown must not be reinjected after restart"
+      );
+      await f.emit("session_shutdown", {});
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario G: registration completing after shutdown is unregistered
+    // ---------------------------------------------------------------------
+    {
+      setEnv(baseUrl);
+      resetServer("epoch-register-race");
+      state.registerDelayMs = 300;
+      const g = createFakePi();
+      mod.default(g.pi);
+      await g.emit("session_start");
+      await waitFor(() => state.inFlightRegister >= 1, "register in flight");
+      await g.emit("session_shutdown", {});
+      await waitFor(
+        () => state.unregistrations.length >= 2,
+        "cleanup unregister after in-flight register"
+      );
+      assert.deepEqual(state.registrations, [{ chat_id: CHAT_ID }]);
+      assert.deepEqual(state.unregistrations, [{ chat_id: CHAT_ID }, { chat_id: CHAT_ID }]);
+      state.registerDelayMs = 0;
     }
 
     assert.ok(

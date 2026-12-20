@@ -77,6 +77,62 @@ defmodule PiDcBridge.ExternalRoutingTest do
     refute File.exists?(ctx.pi_log)
   end
 
+  test "external attachment gets feedback, is not pushed, and starts no Chat/pi", ctx do
+    stack = start_stack(ctx, %{"EXTERNAL_CHAT_IDS" => "15"})
+
+    payload =
+      TestHelpers.incoming(15, 730, "see attached", "alice@example.org",
+        file: "/tmp/pic.png",
+        filename: "pic.png",
+        mime: "image/png",
+        file_size: 3,
+        file_content: "abc"
+      )
+
+    TestHelpers.write_incoming(ctx.incoming, payload)
+
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, fn e ->
+        e["method"] == "send_msg" and hd(tl(e["params"])) == 15 and
+          List.last(e["params"])["text"] == "attachments are not supported in external chats"
+      end)
+    end)
+
+    Process.sleep(150)
+    assert Inbox.fetch(stack.inbox, 15, 0).messages == []
+    assert chat_pid(15) == nil
+    assert DynamicSupervisor.which_children(PiDcBridge.ChatSupervisor) == []
+    refute File.exists?(ctx.pi_log)
+
+    assert Enum.any?(TestHelpers.log_entries(ctx.dc_log), fn e ->
+             e["method"] == "markseen_msgs" and List.last(e["params"]) == [730]
+           end)
+  end
+
+  test "router startup does not block on suspended DC and subscribes after resume", ctx do
+    cfg = TestHelpers.make_config(ctx.tmp, %{"EXTERNAL_CHAT_IDS" => "15"})
+    {:ok, inbox} = Inbox.start_link(name: nil)
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+
+    on_exit(fn ->
+      TestHelpers.stop_all_chats()
+      if Process.alive?(dc), do: GenServer.stop(dc)
+      if Process.alive?(inbox), do: GenServer.stop(inbox)
+    end)
+
+    :sys.suspend(dc)
+    task = Task.async(fn -> TestHelpers.start_router(cfg, dc, inbox: inbox) end)
+    assert {:ok, router} = Task.await(task, 1_000)
+    on_exit(fn -> if Process.alive?(router), do: GenServer.stop(router) end)
+    :sys.resume(dc)
+
+    inject(ctx, 15, 790, "after resume")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.map(Inbox.fetch(inbox, 15, 0).messages, & &1.text) == ["after resume"]
+    end)
+  end
+
   test "runtime registered external targets route to inbox without config", ctx do
     stack = start_stack(ctx)
 

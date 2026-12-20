@@ -513,6 +513,177 @@ defmodule PiDcBridge.ChatTest do
     )
   end
 
+  test "tool-only run finalizes progress message with Done.", ctx do
+    TestHelpers.put_env(%{"FAKE_PI_DELAY_MS" => "80"})
+
+    start_stack(ctx.tmp, %{
+      "PROGRESS_DEBOUNCE_MS" => "30",
+      "PROGRESS_MIN_INTERVAL_MS" => "20"
+    })
+
+    inject(ctx, 10, 1501, "toolonly")
+
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, fn e ->
+        e["method"] == "send_msg" and hd(tl(e["params"])) == 10 and
+          String.contains?(List.last(e["params"])["text"], "Tools: bash")
+      end)
+    end)
+
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, fn e ->
+        e["method"] == "send_edit_request" and List.last(e["params"]) == "Done."
+      end)
+    end)
+
+    wait_chat_idle(10, 5_000)
+    Process.sleep(100)
+
+    messages = Enum.filter(sent_messages(ctx.dc_log), fn {c, _} -> c == 10 end)
+    assert length(messages) == 1
+    assert [{10, progress_text}] = messages
+    assert progress_text =~ "Tools: bash"
+
+    assert length(Enum.filter(edits(ctx.dc_log), fn {_id, text} -> text == "Done." end)) == 1
+  end
+
+  test "buffer is capped at max_reply_chars during a long streamed run", ctx do
+    cap = 20
+    start_stack(ctx.tmp, %{"MAX_REPLY_CHARS" => to_string(cap), "PROGRESS_DEBOUNCE_MS" => "2000"})
+
+    long_text = String.duplicate("x", 120)
+    inject(ctx, 10, 1502, "slow:600:#{long_text}")
+
+    TestHelpers.wait_until!(fn ->
+      pid = chat_pid(10)
+
+      pid != nil and :sys.get_state(pid).run != nil and
+        String.length(:sys.get_state(pid).run.buffer) > 0
+    end)
+
+    pid = chat_pid(10)
+    buffer = :sys.get_state(pid).run.buffer
+    assert String.length(buffer) <= cap
+    # Head is kept, not the tail.
+    assert buffer == String.slice(long_text, 0, cap)
+    assert :sys.get_state(pid).run.buffer_truncated == true
+  end
+
+  test "streamed run without text-bearing message_end falls back to truncated head", ctx do
+    cap = 20
+    head = String.duplicate("a", 10) <> String.duplicate("b", 10)
+    long_text = head <> String.duplicate("z", 100)
+
+    start_stack(ctx.tmp, %{
+      "MAX_REPLY_CHARS" => to_string(cap),
+      "PROGRESS_DEBOUNCE_MS" => "30",
+      "PROGRESS_MIN_INTERVAL_MS" => "20"
+    })
+
+    inject(ctx, 10, 1505, "streamonly:400:#{long_text}")
+
+    # Progress text also carries the truncation marker once capped.
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, fn e ->
+        e["method"] == "send_msg" and hd(tl(e["params"])) == 10 and
+          String.ends_with?(List.last(e["params"])["text"], "(truncated)")
+      end)
+    end)
+
+    wait_chat_idle(10, 5_000)
+
+    finals =
+      (sent_messages(ctx.dc_log) ++ edits(ctx.dc_log)) |> Enum.map(fn {_id, t} -> t end)
+
+    assert Enum.any?(finals, fn t ->
+             String.starts_with?(t, head) and String.ends_with?(t, "\n… (truncated)")
+           end)
+
+    refute Enum.any?(finals, fn t -> String.contains?(t, String.duplicate("z", 100)) end)
+  end
+
+  test "tool-only Done. edit failure is retried at agent_settled", ctx do
+    TestHelpers.put_env(%{"FAKE_PI_DELAY_MS" => "80"})
+    fail_file = Path.join(ctx.tmp, "fail-methods.txt")
+    File.write!(fail_file, "send_edit_request")
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_FILE" => fail_file})
+
+    start_stack(ctx.tmp, %{
+      "PROGRESS_DEBOUNCE_MS" => "30",
+      "PROGRESS_MIN_INTERVAL_MS" => "20"
+    })
+
+    inject(ctx, 10, 1506, "toolonlyretry")
+
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, fn e ->
+        e["method"] == "send_edit_request" and List.last(e["params"]) == "Done."
+      end)
+    end)
+
+    # First Done. edit failed (still logged); un-fail before agent_settled
+    # retries finalization after its pause.
+    File.write!(fail_file, "")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.count(edits(ctx.dc_log), fn {_id, t} -> t == "Done." end) >= 2
+    end)
+
+    wait_chat_idle(10, 5_000)
+    assert Enum.any?(edits(ctx.dc_log), fn {_id, t} -> t == "Done." end)
+  end
+
+  test "pi start failure preserves queued message for restart", ctx do
+    stack = start_stack(ctx.tmp)
+    inject(ctx, 10, 1503, "hi")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t == "Echo: hi" end)
+    end)
+
+    wait_chat_idle(10)
+    pid = chat_pid(10)
+    old_pi = Chat.info(pid).pi
+    original_pi_bin = stack.cfg.pi_bin
+
+    :sys.replace_state(pid, fn state ->
+      %{
+        state
+        | pi: nil,
+          config: %{state.config | pi_bin: Path.join(ctx.tmp, "missing-pi-binary")}
+      }
+    end)
+
+    if old_pi, do: GenServer.stop(old_pi)
+    Process.sleep(50)
+
+    inject(ctx, 10, 1504, "preserved")
+
+    TestHelpers.wait_until!(fn -> Chat.info(pid).queue_len == 1 end)
+    assert Chat.info(pid).status == :idle
+
+    refute Enum.any?(sent_messages(ctx.dc_log), fn {c, t} ->
+             c == 10 and t =~ "pi process unavailable"
+           end)
+
+    :sys.replace_state(pid, fn state ->
+      %{state | config: %{state.config | pi_bin: original_pi_bin}}
+    end)
+
+    TestHelpers.wait_until!(
+      fn ->
+        Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t == "Echo: preserved" end)
+      end,
+      6_000
+    )
+
+    Process.sleep(200)
+
+    assert Enum.count(sent_messages(ctx.dc_log), fn {c, t} ->
+             c == 10 and t == "Echo: preserved"
+           end) == 1
+  end
+
   test "emits telemetry for run duration and failures", ctx do
     start_stack(ctx.tmp)
     test_pid = self()

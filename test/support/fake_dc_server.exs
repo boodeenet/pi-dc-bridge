@@ -10,6 +10,10 @@
 #   FAKE_DC_PRELOAD       JSON file with messages/contacts/chats/chat_contacts
 #   FAKE_DC_INCOMING_DIR  directory polled for new event files
 #   FAKE_DC_FAIL_METHODS  comma-separated methods that return an RPC error
+#   FAKE_DC_DELAY_METHODS comma-separated methods delayed before handling
+#   FAKE_DC_DELAY_MS      delay in ms for FAKE_DC_DELAY_METHODS
+#   FAKE_DC_FAIL_FILE     file whose contents (comma-separated) replace
+#                         FAKE_DC_FAIL_METHODS on each request
 
 defmodule FakeDcServer do
   def main do
@@ -35,7 +39,13 @@ defmodule FakeDcServer do
       fail_methods:
         (System.get_env("FAKE_DC_FAIL_METHODS") || "")
         |> String.split(",", trim: true)
-        |> MapSet.new()
+        |> MapSet.new(),
+      delay_methods:
+        (System.get_env("FAKE_DC_DELAY_METHODS") || "")
+        |> String.split(",", trim: true)
+        |> MapSet.new(),
+      delay_ms: parse_delay(System.get_env("FAKE_DC_DELAY_MS")),
+      fail_file: System.get_env("FAKE_DC_FAIL_FILE")
     }
 
     # Start with account id tracking if preload specifies one.
@@ -53,6 +63,28 @@ defmodule FakeDcServer do
     end
 
     loop(state)
+  end
+
+  defp current_fail_methods(state) do
+    case state.fail_file do
+      path when is_binary(path) ->
+        case File.read(path) do
+          {:ok, contents} -> contents |> String.split(",", trim: true) |> MapSet.new()
+          _ -> state.fail_methods
+        end
+
+      _ ->
+        state.fail_methods
+    end
+  end
+
+  defp parse_delay(nil), do: 0
+
+  defp parse_delay(value) do
+    case Integer.parse(value) do
+      {n, _} when n > 0 -> n
+      _ -> 0
+    end
   end
 
   defp load_preload do
@@ -130,7 +162,13 @@ defmodule FakeDcServer do
       %{"method" => method} = req ->
         log_request(state, method, req["params"] || [])
 
-        if MapSet.member?(state.fail_methods, method) do
+        if state.delay_ms > 0 and MapSet.member?(state.delay_methods, method) do
+          Process.sleep(state.delay_ms)
+        end
+
+        fail_methods = current_fail_methods(state)
+
+        if MapSet.member?(fail_methods, method) do
           reply(req["id"], :error, %{"code" => -32000, "message" => "fake failure"})
           state
         else

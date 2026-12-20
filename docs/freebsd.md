@@ -20,12 +20,25 @@ node and `RELEASE_COOKIE`, and the rc.d script at
 Install the release and enable the service:
 
 ```sh
+pw useradd -n _pi_dc_bridge -c "pi_dc_bridge service" -s /sbin/nologin -m
 mkdir -p /usr/local/pi_dc_bridge /usr/local/etc/pi_dc_bridge /var/log/pi_dc_bridge
 cp -a _build/prod/rel/pi_dc_bridge/. /usr/local/pi_dc_bridge/
 
 install -m 600 config.json /usr/local/etc/pi_dc_bridge/config.json
 openssl rand -hex 32 > /usr/local/etc/pi_dc_bridge/cookie
 chmod 600 /usr/local/etc/pi_dc_bridge/cookie
+
+mkdir -p /usr/local/pi_dc_bridge/accounts /usr/local/pi_dc_bridge/data
+chown -R _pi_dc_bridge /usr/local/pi_dc_bridge
+chmod 700 /usr/local/pi_dc_bridge/accounts /usr/local/pi_dc_bridge/data 2>/dev/null || true
+chown -R _pi_dc_bridge /usr/local/etc/pi_dc_bridge
+chown _pi_dc_bridge /usr/local/etc/pi_dc_bridge/config.json /usr/local/etc/pi_dc_bridge/cookie
+chmod 600 /usr/local/etc/pi_dc_bridge/config.json /usr/local/etc/pi_dc_bridge/cookie
+chown -R _pi_dc_bridge /var/log/pi_dc_bridge
+chmod 700 /var/log/pi_dc_bridge
+touch /var/log/pi_dc_bridge/bridge.log
+chown _pi_dc_bridge /var/log/pi_dc_bridge/bridge.log
+chmod 600 /var/log/pi_dc_bridge/bridge.log
 
 cp /usr/local/pi_dc_bridge/etc/rc.d/pi_dc_bridge /usr/local/etc/rc.d/
 sysrc pi_dc_bridge_enable=YES
@@ -47,7 +60,7 @@ rc.d variables:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `pi_dc_bridge_enable` | | Set to `YES` to enable |
-| `pi_dc_bridge_user` | `svc_user` | User to run the bridge as |
+| `pi_dc_bridge_user` | `_pi_dc_bridge` | User to run the bridge as |
 | `pi_dc_bridge_dir` | `/usr/local/pi_dc_bridge` | Release directory |
 | `pi_dc_bridge_config` | `/usr/local/etc/pi_dc_bridge/config.json` | Bridge config file |
 | `pi_dc_bridge_cookie_file` | `/usr/local/etc/pi_dc_bridge/cookie` | `RELEASE_COOKIE` file |

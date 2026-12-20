@@ -21,6 +21,21 @@ out-of-scope list before editing.
 
 ### 2026-12-20
 
+- Reviewer follow-ups on release candidate hardening: head-keeping
+  truncated stream buffer, tool-only `Done.` edit retry, Router monitor
+  demonitor on resubscribe, single-chmod inbox persist, case-insensitive
+  single-chat `/send` check, extension cursor advance/cleanup on races
+  with shutdown. Regression tests added.
+
+- Release candidate hardening: rc.d ordering/neutral service user; DC/pi
+  client exit safety with queued-caller failures and poll backoff; async
+  Router subscription; pi non-text delta filtering, capped buffers,
+  tool-only finalization, and queue preservation; external attachment
+  feedback; send-control ambiguous/group rejection and outbound truncation
+  (`/health` stays unauthenticated); config atom-leak removal, `--ack`,
+  `send_control_bind` validation, and positive external chat ids; extension
+  shutdown gates; private inbox temp files. Regression tests added.
+
 - Runtime external registrations: 5 minute TTL refreshed by `POST /inbox/register`, persisted to `data_dir/external_registrations.json` (mode `0600`) and reloaded across bridge restarts; `POST /inbox/unregister`; extension refreshes at most once per minute and unregisters on `session_shutdown`.
 
 ### 2026-12-19

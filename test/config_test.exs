@@ -887,6 +887,79 @@ defmodule PiDcBridge.ConfigTest do
     assert cfg.send_control_bind == "127.0.0.1"
   end
 
+  test "chat lookup does not create atoms for numeric keys", %{tmp: tmp} do
+    assert {:ok, cfg} = Config.load([], TestHelpers.base_env(tmp))
+    key = "987654319"
+    _ = Config.chat_settings(cfg, 987_654_319, nil)
+    assert_raise ArgumentError, fn -> String.to_existing_atom(key) end
+  end
+
+  test "--ack flag enables ack overriding env false", %{tmp: tmp} do
+    env = Map.put(TestHelpers.base_env(tmp), "ACK_ENABLED", "false")
+    assert {:ok, cfg} = Config.load(["--ack"], env)
+    assert cfg.ack_enabled == true
+    assert {:ok, cfg} = Config.load(["--no-ack"], Map.put(env, "ACK_ENABLED", "true"))
+    assert cfg.ack_enabled == false
+  end
+
+  test "send_control_bind is validated from env and flag", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+
+    assert {:error, msg} =
+             Config.load([], Map.put(base, "SEND_CONTROL_BIND", "not-an-ip"))
+
+    assert msg =~ "invalid send control bind"
+
+    assert {:ok, cfg} = Config.load([], Map.put(base, "SEND_CONTROL_BIND", "0.0.0.0"))
+    assert cfg.send_control_bind == "0.0.0.0"
+
+    assert {:error, msg} = Config.load(["--send-control-bind", "not-an-ip"], base)
+    assert msg =~ "invalid send control bind"
+
+    assert {:ok, cfg} = Config.load(["--send-control-bind", "0.0.0.0"], base)
+    assert cfg.send_control_bind == "0.0.0.0"
+  end
+
+  test "non-positive external chat ids are rejected from env, flag, list and JSON", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+
+    for value <- ["0", "-1", "-5", "42,0"] do
+      assert {:error, msg} =
+               Config.load([], Map.put(base, "EXTERNAL_CHAT_IDS", value)),
+             "expected rejection for env #{value}"
+
+      assert msg =~ "invalid external chat id"
+    end
+
+    assert {:error, msg} = Config.load(["--external-chat-ids", "0"], base)
+    assert msg =~ "invalid external chat id"
+
+    config_path = Path.join(tmp, "bad-ext-ids.json")
+
+    for bad <- [[0], [-1], ["0"], ["-5"], 0, -2] do
+      assert :ok =
+               Config.write_file(config_path, %{
+                 "addr" => "bridge@example.org",
+                 "password" => "secret",
+                 "allowlist" => "alice@example.org",
+                 "external_chat_ids" => bad
+               })
+
+      env =
+        base
+        |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "EXTERNAL_CHAT_IDS"])
+        |> Map.put("PI_DC_CONFIG", config_path)
+
+      assert {:error, msg} = Config.load([], env), "expected rejection for JSON #{inspect(bad)}"
+      assert msg =~ "invalid external chat id"
+    end
+
+    assert {:ok, cfg} =
+             Config.load([], Map.put(base, "EXTERNAL_CHAT_IDS", "42,42,43"))
+
+    assert cfg.external_chat_ids == [42, 43]
+  end
+
   test "backup satisfies credentials without password", %{tmp: tmp} do
     backup = Path.join(tmp, "backup.tar")
     File.write!(backup, "backup")

@@ -86,10 +86,20 @@ defmodule PiDcBridge.PiClient do
   end
 
   def command(client, type, payload \\ %{}, timeout \\ @default_timeout) do
-    GenServer.call(client, {:command, type, payload}, timeout)
+    try do
+      GenServer.call(client, {:command, type, payload}, timeout)
+    catch
+      :exit, reason -> {:error, reason}
+    end
   end
 
-  def port(client), do: GenServer.call(client, :port)
+  def port(client) do
+    try do
+      GenServer.call(client, :port)
+    catch
+      :exit, reason -> {:error, reason}
+    end
+  end
 
   # Event helpers ------------------------------------------------------------
 
@@ -100,8 +110,7 @@ defmodule PiDcBridge.PiClient do
         delta
 
       _ ->
-        # Some fake/older streams include the whole message instead of a delta.
-        message_text(event["message"])
+        nil
     end
   end
 
@@ -273,7 +282,7 @@ defmodule PiDcBridge.PiClient do
   def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
     Logger.warning("pi rpc process exited status=#{status}")
     send(state.owner, {:pi_exit, status})
-
+    state = fail_pending(state, {:error, {:pi_exited, status}})
     {:stop, {:pi_exited, status}, state}
   end
 
@@ -281,6 +290,8 @@ defmodule PiDcBridge.PiClient do
 
   @impl true
   def terminate(_reason, state) do
+    _ = fail_pending(state, {:error, :pi_stopped})
+
     if state.port && Port.info(state.port) do
       try do
         Port.close(state.port)
@@ -293,6 +304,15 @@ defmodule PiDcBridge.PiClient do
   end
 
   # Internals -----------------------------------------------------------------
+
+  defp fail_pending(state, reply) do
+    Enum.each(state.pending, fn
+      {_id, %{reply_to: {:from, from}}} -> GenServer.reply(from, reply)
+      _ -> :ok
+    end)
+
+    %{state | pending: %{}}
+  end
 
   defp handle_line("", state), do: state
 
