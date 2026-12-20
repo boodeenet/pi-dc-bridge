@@ -6,6 +6,7 @@
 # Message text may select scenarios:
 #   slow:<ms>:<text>  stream text with a delay between chunks
 #   tool              emit a tool_execution_start before the text
+#   toolonly          tool start, no text, empty message_end
 #   error             emit message_end with stopReason "error"
 #   crash             exit abruptly to test chat-local restart
 #
@@ -230,6 +231,18 @@ defmodule FakePi do
     Process.sleep(delay)
     emit_delta(writer, "done")
     emit_message_end(writer, "tool done", "stop", nil)
+    emit(writer, %{"type" => "agent_settled", "aborted" => false})
+  end
+
+  defp run_prompt("toolonly", writer, delay) do
+    emit(writer, %{
+      "type" => "tool_execution_start",
+      "toolName" => "bash",
+      "args" => %{"command" => "echo hi"}
+    })
+
+    Process.sleep(delay)
+    emit_message_end(writer, "", "stop", nil)
     emit(writer, %{"type" => "agent_settled", "aborted" => false})
   end
 

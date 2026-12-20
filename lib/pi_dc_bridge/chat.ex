@@ -144,7 +144,7 @@ defmodule PiDcBridge.Chat do
 
         run = %{
           run
-          | buffer: run.buffer <> delta,
+          | buffer: append_buffer(run.buffer, delta, state.config.max_reply_chars),
             tool_names: add_tool(run.tool_names, tool)
         }
 
@@ -264,6 +264,13 @@ defmodule PiDcBridge.Chat do
     state =
       if state.pi == nil do
         restart_pi_or_retry(state)
+      else
+        state
+      end
+
+    state =
+      if state.pi != nil and state.status == :idle and :queue.len(state.queue) > 0 do
+        start_next_from_queue(state)
       else
         state
       end
@@ -706,11 +713,11 @@ defmodule PiDcBridge.Chat do
         reply(state, "attachment download failed: #{format_error(reason)}")
 
       {:ok, effective_text, prompt_opts} ->
-        do_start_run(state, effective_text, msg_id, prompt_opts)
+        do_start_run(state, text, msg_id, attachment, effective_text, prompt_opts)
     end
   end
 
-  defp do_start_run(state, text, _msg_id, prompt_opts) do
+  defp do_start_run(state, orig_text, msg_id, attachment, text, prompt_opts) do
     state =
       if state.pi == nil do
         restart_pi_or_retry(state)
@@ -719,7 +726,11 @@ defmodule PiDcBridge.Chat do
       end
 
     if state.pi == nil do
-      reply(state, "pi process unavailable")
+      Logger.warning(
+        "pi process unavailable chat_id=#{state.chat_id}; preserving queued message"
+      )
+
+      %{state | status: :idle, queue: :queue.in_r({orig_text, msg_id, attachment}, state.queue)}
     else
       ref = make_ref()
 
@@ -860,7 +871,26 @@ defmodule PiDcBridge.Chat do
 
       run =
         if text == "" do
-          %{run | final_reply_sent: true, finalized: true}
+          if run.progress_msg_id do
+            case edit_text(state, run.progress_msg_id, "Done.") do
+              :ok ->
+                :ok
+
+              {:error, reason} ->
+                Logger.error(
+                  "could not edit empty final progress chat_id=#{state.chat_id}: #{inspect(reason)}"
+                )
+            end
+
+            %{
+              run
+              | final_reply_sent: true,
+                finalized: true,
+                final_msg_id: run.progress_msg_id
+            }
+          else
+            %{run | final_reply_sent: true, finalized: true}
+          end
         else
           truncated = truncate(state.config, text)
 
@@ -1077,6 +1107,19 @@ defmodule PiDcBridge.Chat do
   defp add_tool(tools, _), do: tools
 
   defp put_run(state, run), do: %{state | run: run}
+
+  defp append_buffer(buffer, delta, max) when is_integer(max) and max > 0 do
+    combined = buffer <> delta
+    len = String.length(combined)
+
+    if len > max do
+      String.slice(combined, len - max, max)
+    else
+      combined
+    end
+  end
+
+  defp append_buffer(buffer, delta, _max), do: buffer <> delta
 
   defp truncate(config, text) do
     max = config.max_reply_chars
