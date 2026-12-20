@@ -50,9 +50,10 @@ curl -sS -H 'content-type: application/json' \
   one must be supplied. Supplying both returns `400` with
   `ambiguous target: specify exactly one of chat_id or address`.
 - Group chats are rejected when allowlisting is derived from a contact
-  address: a `chat_id` target must be a `Single` chat whose (non-self)
-  contact address is allowlisted. A numeric chat id explicitly in the
-  allowlist is permitted directly, including for groups.
+  address: a `chat_id` target must be a single chat (`chatType` `Single` or
+  `single`, case-insensitive) whose (non-self) contact address is
+  allowlisted. A numeric chat id explicitly in the allowlist is permitted
+  directly, including for groups.
 - `text` is required unless a `file` is given. `file` must be an absolute,
   readable, regular file within `max_attachment_bytes`.
 - Text longer than `max_reply_chars` is truncated to that many characters
@@ -203,7 +204,6 @@ Behavior:
 - Wrong/missing token returns `401` when `send_control_token` is configured.
 - An unavailable inbox process returns `500` (`inbox unavailable`) without
   killing the listener.
-- `/health` and `/send` behavior is unchanged.
 - Attachments to external chats are not pushed to the inbox: the router
   marks the message seen and replies `attachments are not supported in
   external chats`. Progress edits/streaming for external chats remain out
@@ -290,8 +290,12 @@ Configured addresses are trimmed/lowercased before polling and sending.
   registration expires after 5 minutes without refresh. Static
   `external_chat_ids` / `external_chat_addresses` remain the fallback before
   the extension has ever registered or after expiry.
-- The poll cursor `after` advances only after a successful injection. If
-  `sendUserMessage` throws, the same message is retried on the next poll.
+- The poll cursor `after` advances only after a successful injection —
+  immediately on success, even if `session_shutdown` raced the injection, so
+  a restarted session does not reinject it. If `sendUserMessage` throws, the
+  same message is retried on the next poll. A registration that completes
+  after shutdown is unregistered again before the poll returns, so shutdown
+  cannot leave a lingering registration.
 - Polling is idempotent: already-injected sequences are not injected again.
 - When the response `epoch` changes, the extension resets `after` to `0` and
   refetches from the new epoch.
@@ -323,8 +327,10 @@ node scripts/extension_smoke.mjs
 
 The script runs a fake control API and a fake pi API and checks inbox
 injection order, steer options, idempotent cursor advance, retry after a
-failed injection, one-send-per-settle, notify levels (`high`, `low`, `none`),
-Delta Chat replies at every level, registration, re-registration after an
+failed injection, no reinjection when shutdown races an injection, cleanup
+of a registration that completes after shutdown, one-send-per-settle,
+notify levels (`high`, `low`, `none`), Delta Chat replies at every level,
+registration, re-registration after an
 epoch change, unregister on shutdown, epoch reset, outage recovery with one log
 line per outage, and that the token never appears in stderr. `mix test` also
 runs it when `node` is on `PATH`.

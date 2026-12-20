@@ -346,17 +346,17 @@ defmodule PiDcBridge.Inbox do
     try do
       File.mkdir_p!(Path.dirname(path))
       {:ok, fd} = File.open(tmp, [:write, :binary, :exclusive])
-      File.chmod(tmp, 0o600)
 
+      # Single chmod before writing; the fd is closed (after block) before
+      # any cleanup in the rescue below, and rename preserves the mode.
       try do
+        :ok = File.chmod(tmp, 0o600)
         :ok = IO.binwrite(fd, Json.encode!(data) <> "\n")
       after
         File.close(fd)
       end
 
-      File.chmod(tmp, 0o600)
       File.rename!(tmp, path)
-      File.chmod(path, 0o600)
       :ok
     rescue
       error ->

@@ -18,9 +18,10 @@ defmodule PiDcBridge.SendControlTest do
       ],
       "chats" => [
         %{"id" => 10, "chatType" => "Single", "name" => "Alice"},
-        %{"id" => 20, "chatType" => "Group", "name" => "Group chat"}
+        %{"id" => 20, "chatType" => "Group", "name" => "Group chat"},
+        %{"id" => 40, "chatType" => "single", "name" => "Alice lowercase"}
       ],
-      "chat_contacts" => %{"10" => [1, 55], "20" => [1, 55, 77]}
+      "chat_contacts" => %{"10" => [1, 55], "20" => [1, 55, 77], "40" => [1, 55]}
     }
 
     File.write!(preload, Json.encode!(preload_data))
@@ -116,6 +117,15 @@ defmodule PiDcBridge.SendControlTest do
     assert response["error"] =~ "unknown contact"
 
     assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "accepts lowercase single chatType from get_basic_chat_info", ctx do
+    s = start_control(ctx)
+
+    {status, response} = post_send(s.port, %{"chat_id" => 40, "text" => "lowercase single"})
+    assert status == 200
+    assert response["ok"] == true
+    assert response["chat_id"] == 40
   end
 
   test "rejects ambiguous target with both chat_id and address", ctx do

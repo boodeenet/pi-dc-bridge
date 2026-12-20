@@ -564,6 +564,73 @@ defmodule PiDcBridge.ChatTest do
     pid = chat_pid(10)
     buffer = :sys.get_state(pid).run.buffer
     assert String.length(buffer) <= cap
+    # Head is kept, not the tail.
+    assert buffer == String.slice(long_text, 0, cap)
+    assert :sys.get_state(pid).run.buffer_truncated == true
+  end
+
+  test "streamed run without text-bearing message_end falls back to truncated head", ctx do
+    cap = 20
+    head = String.duplicate("a", 10) <> String.duplicate("b", 10)
+    long_text = head <> String.duplicate("z", 100)
+
+    start_stack(ctx.tmp, %{
+      "MAX_REPLY_CHARS" => to_string(cap),
+      "PROGRESS_DEBOUNCE_MS" => "30",
+      "PROGRESS_MIN_INTERVAL_MS" => "20"
+    })
+
+    inject(ctx, 10, 1505, "streamonly:400:#{long_text}")
+
+    # Progress text also carries the truncation marker once capped.
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, fn e ->
+        e["method"] == "send_msg" and hd(tl(e["params"])) == 10 and
+          String.ends_with?(List.last(e["params"])["text"], "(truncated)")
+      end)
+    end)
+
+    wait_chat_idle(10, 5_000)
+
+    finals =
+      (sent_messages(ctx.dc_log) ++ edits(ctx.dc_log)) |> Enum.map(fn {_id, t} -> t end)
+
+    assert Enum.any?(finals, fn t ->
+             String.starts_with?(t, head) and String.ends_with?(t, "\n… (truncated)")
+           end)
+
+    refute Enum.any?(finals, fn t -> String.contains?(t, String.duplicate("z", 100)) end)
+  end
+
+  test "tool-only Done. edit failure is retried at agent_settled", ctx do
+    TestHelpers.put_env(%{"FAKE_PI_DELAY_MS" => "80"})
+    fail_file = Path.join(ctx.tmp, "fail-methods.txt")
+    File.write!(fail_file, "send_edit_request")
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_FILE" => fail_file})
+
+    start_stack(ctx.tmp, %{
+      "PROGRESS_DEBOUNCE_MS" => "30",
+      "PROGRESS_MIN_INTERVAL_MS" => "20"
+    })
+
+    inject(ctx, 10, 1506, "toolonlyretry")
+
+    TestHelpers.wait_for_log(ctx.dc_log, fn entries ->
+      Enum.any?(entries, fn e ->
+        e["method"] == "send_edit_request" and List.last(e["params"]) == "Done."
+      end)
+    end)
+
+    # First Done. edit failed (still logged); un-fail before agent_settled
+    # retries finalization after its pause.
+    File.write!(fail_file, "")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.count(edits(ctx.dc_log), fn {_id, t} -> t == "Done." end) >= 2
+    end)
+
+    wait_chat_idle(10, 5_000)
+    assert Enum.any?(edits(ctx.dc_log), fn {_id, t} -> t == "Done." end)
   end
 
   test "pi start failure preserves queued message for restart", ctx do

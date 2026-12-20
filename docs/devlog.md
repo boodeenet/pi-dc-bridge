@@ -21,6 +21,12 @@ out-of-scope list before editing.
 
 ### 2026-12-20
 
+- Reviewer follow-ups on release candidate hardening: head-keeping
+  truncated stream buffer, tool-only `Done.` edit retry, Router monitor
+  demonitor on resubscribe, single-chmod inbox persist, case-insensitive
+  single-chat `/send` check, extension cursor advance/cleanup on races
+  with shutdown. Regression tests added.
+
 - Release candidate hardening: rc.d ordering/neutral service user; DC/pi
   client exit safety with queued-caller failures and poll backoff; async
   Router subscription; pi non-text delta filtering, capped buffers,

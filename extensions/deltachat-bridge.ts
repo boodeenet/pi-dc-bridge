@@ -304,7 +304,14 @@ export default function (pi: ExtensionAPI) {
         { method: "POST", headers, body: JSON.stringify(body) },
         "register"
       );
-      if (stopped) return;
+      if (stopped) {
+        // Shutdown raced this registration: the server may now hold a
+        // registration whose response landed after session_shutdown
+        // already unregistered. Undo it (idempotent) before returning so
+        // shutdown cannot leave a lingering 5-minute registration.
+        await unregisterExternal(cfg);
+        return;
+      }
       lastRegisterAt = Date.now();
       lastRegisterError = null;
     } catch (error) {
@@ -412,13 +419,17 @@ export default function (pi: ExtensionAPI) {
             return;
           }
 
-          if (stopped) return;
+          // Advance the cursor immediately after a successful injection,
+          // before any stopped guard, so a shutdown during injection does
+          // not cause the same message to be reinjected after a restart.
+          after = seq;
           lastInjectError = null;
           runExternal = true;
+          if (stopped) return;
+        } else {
+          if (stopped) return;
+          after = seq;
         }
-
-        if (stopped) return;
-        after = seq;
       }
     } catch (error) {
       const detail = failureDetail(error, cfg.token);

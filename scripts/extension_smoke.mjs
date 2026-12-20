@@ -25,6 +25,8 @@ const state = {
   addressChatId: null,
   inboxDelayMs: 0,
   inFlightInbox: 0,
+  registerDelayMs: 0,
+  inFlightRegister: 0,
 };
 
 const server = http.createServer((req, res) => {
@@ -86,13 +88,25 @@ const server = http.createServer((req, res) => {
         return;
       }
       const payload = JSON.parse(body);
+      const respond = () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, ...payload }));
+      };
       if (url.pathname === "/inbox/register") {
         state.registrations.push(payload);
+        if (state.registerDelayMs > 0) {
+          state.inFlightRegister += 1;
+          setTimeout(() => {
+            state.inFlightRegister -= 1;
+            respond();
+          }, state.registerDelayMs);
+        } else {
+          respond();
+        }
       } else {
         state.unregistrations.push(payload);
+        respond();
       }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, ...payload }));
     });
     return;
   }
@@ -154,17 +168,21 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function createFakePi() {
   const handlers = new Map();
   const injections = [];
+  const injectionStarts = [];
   let failInjectionOnce = false;
+  let injectionDelayMs = 0;
 
   const pi = {
     on(event, handler) {
       handlers.set(event, handler);
     },
-    sendUserMessage(text, options) {
+    async sendUserMessage(text, options) {
       if (failInjectionOnce) {
         failInjectionOnce = false;
         throw new Error("inject boom");
       }
+      injectionStarts.push({ text, options });
+      if (injectionDelayMs > 0) await sleep(injectionDelayMs);
       injections.push({ text, options });
     },
   };
@@ -177,9 +195,13 @@ function createFakePi() {
   return {
     pi,
     injections,
+    injectionStarts,
     emit,
     failNextInjection() {
       failInjectionOnce = true;
+    },
+    setInjectionDelayMs(ms) {
+      injectionDelayMs = ms;
     },
   };
 }
@@ -243,6 +265,8 @@ function resetServer(epoch, messages = []) {
   state.addressChatId = null;
   state.inboxDelayMs = 0;
   state.inFlightInbox = 0;
+  state.registerDelayMs = 0;
+  state.inFlightRegister = 0;
 }
 
 let configCounter = 0;
@@ -678,6 +702,57 @@ async function main() {
       await sleep(90);
       assert.equal(state.sends.length, sendsAfterShutdown, "agent_settled after shutdown must not send");
       state.inboxDelayMs = 0;
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario F: shutdown during injection must not cause reinjection
+    // ---------------------------------------------------------------------
+    {
+      setEnv(baseUrl);
+      resetServer("epoch-shutdown-inject", [
+        { seq: 1, msg_id: 1001, text: "inject during shutdown", sender: "alice@example.org" },
+      ]);
+      const f = createFakePi();
+      f.setInjectionDelayMs(300);
+      mod.default(f.pi);
+      await f.emit("session_start");
+      await waitFor(
+        () => f.injectionStarts.some((i) => i.text === "inject during shutdown"),
+        "injection started"
+      );
+      await f.emit("session_shutdown", {});
+      await waitFor(() => f.injections.length === 1, "injection completed");
+      await sleep(60);
+      f.setInjectionDelayMs(0);
+      await f.emit("session_start");
+      await sleep(180);
+      assert.equal(
+        f.injections.length,
+        1,
+        "message injected during shutdown must not be reinjected after restart"
+      );
+      await f.emit("session_shutdown", {});
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario G: registration completing after shutdown is unregistered
+    // ---------------------------------------------------------------------
+    {
+      setEnv(baseUrl);
+      resetServer("epoch-register-race");
+      state.registerDelayMs = 300;
+      const g = createFakePi();
+      mod.default(g.pi);
+      await g.emit("session_start");
+      await waitFor(() => state.inFlightRegister >= 1, "register in flight");
+      await g.emit("session_shutdown", {});
+      await waitFor(
+        () => state.unregistrations.length >= 2,
+        "cleanup unregister after in-flight register"
+      );
+      assert.deepEqual(state.registrations, [{ chat_id: CHAT_ID }]);
+      assert.deepEqual(state.unregistrations, [{ chat_id: CHAT_ID }, { chat_id: CHAT_ID }]);
+      state.registerDelayMs = 0;
     }
 
     assert.ok(

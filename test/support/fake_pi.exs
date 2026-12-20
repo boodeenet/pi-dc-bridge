@@ -5,6 +5,8 @@
 # Emits JSONL events and responds to commands with correlated responses.
 # Message text may select scenarios:
 #   slow:<ms>:<text>  stream text with a delay between chunks
+#   streamonly:<ms>:<text> stream text, then an empty (non-text) message_end
+#   toolonlyretry     tool-only run with a pause before agent_settled
 #   tool              emit a tool_execution_start before the text
 #   toolonly          tool start, no text, empty message_end
 #   error             emit message_end with stopReason "error"
@@ -216,6 +218,34 @@ defmodule FakePi do
     Process.sleep(delay)
     emit_delta(writer, second)
     emit_message_end(writer, text, "stop", nil)
+    emit(writer, %{"type" => "agent_settled", "aborted" => false})
+  end
+
+  defp run_prompt("streamonly:" <> rest, writer, _delay) do
+    [delay_text, text] = String.split(rest, ":", parts: 2)
+    delay = parse_int(delay_text, 500)
+    text = text || ""
+    {first, second} = split_half(text)
+    emit_delta(writer, first)
+    Process.sleep(delay)
+    emit_delta(writer, second)
+    # No text-bearing message_end: Chat must fall back to its buffer.
+    emit_message_end(writer, "", "stop", nil)
+    emit(writer, %{"type" => "agent_settled", "aborted" => false})
+  end
+
+  defp run_prompt("toolonlyretry", writer, delay) do
+    emit(writer, %{
+      "type" => "tool_execution_start",
+      "toolName" => "bash",
+      "args" => %{"command" => "echo hi"}
+    })
+
+    Process.sleep(delay)
+    emit_message_end(writer, "", "stop", nil)
+    # Pause so a failed "Done." edit at message_end can be observed (and
+    # un-failed) before agent_settled retries finalization.
+    Process.sleep(500)
     emit(writer, %{"type" => "agent_settled", "aborted" => false})
   end
 

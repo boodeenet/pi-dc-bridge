@@ -89,6 +89,10 @@ defmodule PiDcBridge.Router do
       cond do
         is_nil(pid) ->
           Process.send_after(self(), :resubscribe, 500)
+
+          if state.dc_monitor_ref,
+            do: Process.demonitor(state.dc_monitor_ref, [:flush])
+
           %{state | dc_monitor_ref: nil}
 
         pid == previous_pid and state.dc_monitor_ref != nil ->

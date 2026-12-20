@@ -657,7 +657,9 @@ defmodule PiDcBridge.SendControl do
 
   defp single_chat_address_allowlisted?(dc, chat_id, config) do
     with {:ok, account_id} <- current_account(dc),
-         {:ok, %{"chatType" => "Single"}} <- DCClient.get_basic_chat_info(dc, account_id, chat_id),
+         {:ok, %{"chatType" => chat_type}} <-
+           DCClient.get_basic_chat_info(dc, account_id, chat_id),
+         true <- is_binary(chat_type) and String.downcase(chat_type) == "single",
          {:ok, contact_ids} <- DCClient.get_chat_contacts(dc, account_id, chat_id),
          ids when is_list(ids) <- contact_ids,
          [contact_id] <- Enum.reject(ids, &(&1 == 1)),
