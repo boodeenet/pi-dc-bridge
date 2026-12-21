@@ -262,14 +262,20 @@ LOG_FILE=/path/to/bridge.log \
 
 Rotation is set through the config file (`log_max_no_bytes`/`log_max_no_files`)
 or `LOG_MAX_NO_BYTES`/`LOG_MAX_NO_FILES` (e.g. via `pi_dc_bridge_env` under
-rc.d), while `LOG_FILE` selects the log path.
+rc.d, or `pi_dc_bridge.env`/`Environment=` under systemd), while `LOG_FILE`
+selects the log path.
 
 The release includes `bin/pi_dc_bridge` and `rel/env.sh.eex` defaults for a
-named node and `RELEASE_COOKIE`. Stop it with `bin/pi_dc_bridge stop` using the
+named node; `rel/env.sh.eex` only falls back to `releases/COOKIE` for
+`RELEASE_COOKIE` when `RELEASE_COOKIE` is unset (and to a `/tmp` `RELEASE_TMP`
+when unset). For the Linux systemd service, `/etc/pi_dc_bridge/pi_dc_bridge.env`
+is authoritative for `RELEASE_COOKIE` (and any `PATH`/`RELEASE_DISTRIBUTION`/
+`RELEASE_TMP` overrides). Stop it with `bin/pi_dc_bridge stop` using the
 same `RELEASE_COOKIE` and node name. Keep the release working directory stable
 for the same reason as above: `accounts/` is created relative to it.
 
 Platform-specific service instructions are in
+[docs/linux.md](docs/linux.md) for the bundled systemd unit, and in
 [docs/freebsd.md](docs/freebsd.md) for the bundled FreeBSD rc.d script and
 `daemon(8)`.
 

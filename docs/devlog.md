@@ -9,6 +9,18 @@ deployment.
 
 ## Active milestone
 
+### Linux systemd deployment docs and unit (2026-12-21)
+
+Acceptance criteria:
+
+- Add a bundled systemd unit at `rel/overlays/etc/systemd/system/pi_dc_bridge.service` using neutral paths/user (`pi_dc_bridge`, `/usr/local/pi_dc_bridge`, `/etc/pi_dc_bridge/config.json`, `/var/log/pi_dc_bridge/bridge.log`), foreground release `start`, release `stop`, `/etc/pi_dc_bridge/pi_dc_bridge.env` environment file for `RELEASE_COOKIE` and optional overrides such as `PATH`, stable `WorkingDirectory`, `Restart=on-failure`, and a graceful stop timeout.
+- Add `docs/linux.md` with general systemd-based Linux install, configure, start, log/health, update, service-user `PATH`/local `pi`/Node, and epmd guidance consistent with the FreeBSD docs (release build, stable accounts dir, config/cookie not overwritten on update).
+- Link the Linux deployment doc from README.md and add tests verifying the unit file path/content, docs coverage, and links.
+
+Out of scope:
+
+- Distro packages (deb/rpm), non-systemd init systems, and installing `pi`, Node or `deltachat-rpc-server`.
+
 ### Group-per-session external pi sessions (2026-12-21)
 
 Acceptance criteria:
@@ -32,6 +44,10 @@ Out of scope:
 ## Done
 
 ### 2026-12-21
+
+- Linux systemd deployment: bundled `pi_dc_bridge.service` overlay (neutral user/paths, env-file cookie/overrides, foreground release start, tolerant RPC stop, `UMask=0077`, runtime dir, restart/timeout settings), `docs/linux.md` general systemd install/update/log/health/PATH/epmd guidance, README links, generalized executable PATH hint, and unit/docs regression tests.
+
+- Test stability: `FakeDcServer` now ignores incomplete `.tmp` incoming files so atomic writes from `TestHelpers.write_incoming/2` no longer race ingestion and cause sporadic `File.RenameError` failures; regression test added.
 
 - Group-per-session external sessions: removed named-session multiplexing (`PiDcBridge.Session`, `@<session>`/`/sessions`, session params/tags, session-keyed Inbox) and flattened Inbox queues/registrations/persistence with v2 migration; added `POST /sessions` to provision a DC group per pi session from allowlisted key-contacts (or SecureJoin `join_qr` fallback, with best-effort cleanup on failure), extended `/send` to authorize fully allowlisted Single/Group/VerifiedGroup chats, made the extension target optional with per-pi-session state files, one-time legacy/`.default.json` migration, group reuse on reload/new group per session, invite surfacing, and invalid-target guards; tests and docs updated.
 

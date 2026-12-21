@@ -529,6 +529,11 @@ defmodule FakeDcServer do
     if is_binary(dir) and File.dir?(dir) do
       dir
       |> File.ls!()
+      # Only ingest complete `.json` files. Writers publish atomically via a
+      # sibling `.tmp` file + rename (see TestHelpers.write_incoming/2), so a
+      # `.tmp` file is still being written and must be ignored — reading and
+      # deleting it here races the rename and can lose/crash ingestion.
+      |> Enum.filter(&(String.ends_with?(&1, ".json") and not String.ends_with?(&1, ".tmp")))
       |> Enum.sort()
       |> Enum.reduce(state, fn name, acc ->
         path = Path.join(dir, name)

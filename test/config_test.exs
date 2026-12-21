@@ -45,6 +45,8 @@ defmodule PiDcBridge.ConfigTest do
     assert msg =~ "bad path: pi executable"
     assert msg =~ "PATH"
     assert msg =~ "pi_dc_bridge_env"
+    assert msg =~ "/etc/pi_dc_bridge/pi_dc_bridge.env"
+    assert msg =~ "systemd"
     assert msg =~ "current environment"
 
     assert {:error, msg} =
@@ -59,7 +61,9 @@ defmodule PiDcBridge.ConfigTest do
     assert msg =~ "bad path: data dir"
   end
 
-  test "missing bare-name executable error mentions PATH and pi_dc_bridge_env", %{tmp: tmp} do
+  test "missing bare-name executable error mentions PATH, pi_dc_bridge_env and systemd env", %{
+    tmp: tmp
+  } do
     base = TestHelpers.base_env(tmp)
 
     assert {:error, msg} =
@@ -76,6 +80,8 @@ defmodule PiDcBridge.ConfigTest do
     assert msg =~ "not found on PATH"
     assert msg =~ "PATH"
     assert msg =~ "pi_dc_bridge_env"
+    assert msg =~ "/etc/pi_dc_bridge/pi_dc_bridge.env"
+    assert msg =~ "systemd"
     assert msg =~ "current environment"
   end
 
