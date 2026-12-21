@@ -9,6 +9,18 @@ deployment.
 
 ## Active milestone
 
+### Linux systemd deployment docs and unit (2026-12-21)
+
+Acceptance criteria:
+
+- Add a bundled systemd unit at `rel/overlays/etc/systemd/system/pi_dc_bridge.service` using neutral paths/user (`pi_dc_bridge`, `/usr/local/pi_dc_bridge`, `/etc/pi_dc_bridge/config.json`, `/var/log/pi_dc_bridge/bridge.log`), foreground release `start`, release `stop`, `/etc/pi_dc_bridge/pi_dc_bridge.env` environment file for `RELEASE_COOKIE` and optional overrides such as `PATH`, stable `WorkingDirectory`, `Restart=on-failure`, and a graceful stop timeout.
+- Add `docs/linux.md` with general systemd-based Linux install, configure, start, log/health, update, service-user `PATH`/local `pi`/Node, and epmd guidance consistent with the FreeBSD docs (release build, stable accounts dir, config/cookie not overwritten on update).
+- Link the Linux deployment doc from README.md and add tests verifying the unit file path/content, docs coverage, and links.
+
+Out of scope:
+
+- Distro packages (deb/rpm), non-systemd init systems, and installing `pi`, Node or `deltachat-rpc-server`.
+
 ### Group-per-session external pi sessions (2026-12-21)
 
 Acceptance criteria:
