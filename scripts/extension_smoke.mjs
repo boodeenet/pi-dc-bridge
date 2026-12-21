@@ -29,6 +29,7 @@ const state = {
   inFlightRegister: 0,
   sessionCreations: [],
   failSessions: false,
+  sessionJoinQr: null,
   sessionDelayMs: 0,
   inFlightSessions: 0,
   nextGroupChatId: 555,
@@ -136,7 +137,16 @@ const server = http.createServer((req, res) => {
         }
         const chatId = state.nextGroupChatId++;
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, chat_id: chatId, name: payload.name ?? "pi" }));
+        res.end(
+          JSON.stringify({
+            ok: true,
+            chat_id: chatId,
+            name: payload.name ?? "pi",
+            ...(typeof state.sessionJoinQr === "string" && state.sessionJoinQr !== ""
+              ? { join_qr: state.sessionJoinQr }
+              : {}),
+          })
+        );
       };
       if (state.sessionDelayMs > 0) {
         state.inFlightSessions += 1;
@@ -205,6 +215,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function createFakePi(ctxOpts = {}) {
   const handlers = new Map();
   const injections = [];
+  const notifications = [];
   const injectionStarts = [];
   let failInjectionOnce = false;
   let injectionDelayMs = 0;
@@ -217,6 +228,11 @@ function createFakePi(ctxOpts = {}) {
 
   const makeCtx = () => ({
     cwd: sessionCtx.cwd,
+    ui: {
+      notify(message, kind) {
+        notifications.push({ message, kind });
+      },
+    },
     sessionManager: {
       getSessionId: () => sessionCtx.sessionId,
       getSessionName: () => sessionCtx.sessionName,
@@ -247,6 +263,7 @@ function createFakePi(ctxOpts = {}) {
   return {
     pi,
     injections,
+    notifications,
     injectionStarts,
     emit,
     makeCtx,
@@ -406,6 +423,7 @@ function resetServer(epoch, messages = []) {
   state.inFlightRegister = 0;
   state.sessionCreations.length = 0;
   state.failSessions = false;
+  state.sessionJoinQr = null;
   state.sessionDelayMs = 0;
   state.inFlightSessions = 0;
   state.nextGroupChatId = 555;
@@ -1185,6 +1203,62 @@ async function main() {
         });
         assert.equal(r.sends[0].payload.chat_id, CHAT_ID);
         assert.equal(state.sessionCreations.length, 0);
+      }
+
+      // join_qr on creation is surfaced via stderr + ctx.ui.notify (no token),
+      // and is not re-surfaced when the stored group is reused.
+      {
+        const sp = freshStatePath("group-joinqr");
+        setEnv(baseUrl, { chatId: null, statePath: sp });
+        resetServer("epoch-group-joinqr", [
+          { seq: 1, msg_id: 3051, text: "joinqr hello", sender: "alice@example.org" },
+        ]);
+        state.sessionJoinQr = "delta://join/invite-code-123";
+        const fake = createFakePi({ sessionId: "grp-joinqr", sessionName: "Invite Group" });
+        mod.default(fake.pi);
+        const before = stderrLines.length;
+        await fake.emit("session_start");
+        await waitFor(() => fake.injections.some((i) => i.text === "joinqr hello"), "join_qr injection");
+        await waitFor(
+          () => stderrLines.slice(before).some((l) => l.includes("delta://join/invite-code-123")),
+          "join_qr stderr"
+        );
+        const line = stderrLines.slice(before).find((l) => l.includes("delta://join/invite-code-123"));
+        assert.ok(line.includes("Invite Group"), "invite log includes group name");
+        assert.ok(line.includes("555"), "invite log includes chat_id");
+        assert.ok(!line.includes(TOKEN), "invite log must not leak token");
+        assert.ok(
+          fake.notifications.some(
+            (n) =>
+              n.message.includes("delta://join/invite-code-123") &&
+              n.message.includes("Invite Group") &&
+              !n.message.includes(TOKEN)
+          ),
+          "invite surfaced via ctx.ui.notify without token"
+        );
+        assert.ok(!fs.readFileSync(sp, "utf8").includes(TOKEN));
+        await fake.emit("session_shutdown", {});
+
+        // Reload reuses the stored group: no /sessions call, no re-surface.
+        state.sessionCreations.length = 0;
+        state.messages = [
+          { seq: 1, msg_id: 3051, text: "joinqr hello", sender: "alice@example.org" },
+          { seq: 2, msg_id: 3052, text: "joinqr second", sender: "alice@example.org" },
+        ];
+        setEnv(baseUrl, { chatId: null, statePath: sp });
+        const fake2 = createFakePi({ sessionId: "grp-joinqr", sessionName: "Invite Group" });
+        mod.default(fake2.pi);
+        const before2 = stderrLines.length;
+        await fake2.emit("session_start");
+        await waitFor(() => fake2.injections.some((i) => i.text === "joinqr second"), "join_qr reload injection");
+        await sleep(80);
+        assert.equal(state.sessionCreations.length, 0, "reload must reuse stored group");
+        assert.ok(
+          !stderrLines.slice(before2).some((l) => l.includes("delta://join/invite-code-123")),
+          "invite must not be re-surfaced on reuse"
+        );
+        assert.equal(fake2.notifications.length, 0, "no notify on reuse");
+        await fake2.emit("session_shutdown", {});
       }
 
       // Provisioning failure: logged (redacted), no poll of undefined target, retries.

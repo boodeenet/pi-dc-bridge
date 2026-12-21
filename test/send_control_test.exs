@@ -13,8 +13,9 @@ defmodule PiDcBridge.SendControlTest do
 
     preload_data = %{
       "contacts" => [
+        # No isKeyContact field: treated as addable (older-core behavior).
         %{"id" => 55, "address" => "alice@example.org", "name" => "Alice"},
-        %{"id" => 77, "address" => "bob@example.org", "name" => "Bob"}
+        %{"id" => 77, "address" => "bob@example.org", "name" => "Bob", "isKeyContact" => false}
       ],
       "chats" => [
         %{"id" => 10, "chatType" => "Single", "name" => "Alice"},
@@ -487,17 +488,20 @@ defmodule PiDcBridge.SendControlTest do
     assert is_integer(chat_id) and chat_id > 0
     assert Inbox.registered_external?(s.inbox, chat_id, nil)
 
-    # Existing alice contact reused; missing carol created via RPC
-    # [account_id, address, name].
-    assert Enum.map(dc_entries(ctx, "create_contact"), & &1["params"]) == [
-             [1, "carol@example.org", "carol"]
-           ]
+    # Existing alice contact (no isKeyContact field) is added; missing carol
+    # is never created (modern core rejects address-only contacts in
+    # encrypted groups) and instead joins via the returned QR code.
+    assert dc_entries(ctx, "create_contact") == []
+    assert response["join_qr"] == "delta://join/#{chat_id}"
 
     assert Enum.map(dc_entries(ctx, "create_group_chat"), & &1["params"]) == [[1, "pi", false]]
 
     add_params = Enum.map(dc_entries(ctx, "add_contact_to_chat"), & &1["params"])
-    assert [1, chat_id, 55] in add_params
-    assert [1, chat_id, 78] in add_params
+    assert add_params == [[1, chat_id, 55]]
+
+    assert Enum.map(dc_entries(ctx, "get_chat_securejoin_qr_code"), & &1["params"]) == [
+             [1, chat_id]
+           ]
 
     TestHelpers.wait_until!(fn -> send_msgs(ctx.dc_log) != [] end)
     [[1, ^chat_id, %{"text" => welcome}]] = send_msgs(ctx.dc_log)
@@ -547,6 +551,58 @@ defmodule PiDcBridge.SendControlTest do
     {status, response} = post_sessions(s.port, %{})
     assert status == 400
     assert response == %{"ok" => false, "error" => "no allowlisted address"}
+  end
+
+  test "POST /sessions skips non-key contacts and returns join_qr", ctx do
+    s =
+      start_control_with_inbox(ctx, %{
+        "DC_ALLOWLIST" => "bob@example.org,carol@example.org"
+      })
+
+    {status, response} = post_sessions(s.port, %{"name" => "invite only"})
+    assert status == 200, inspect(response)
+    chat_id = response["chat_id"]
+    assert response["join_qr"] == "delta://join/#{chat_id}"
+    assert Inbox.registered_external?(s.inbox, chat_id, nil)
+    # Bob exists but isKeyContact=false; carol does not exist: neither added,
+    # and no contact is created.
+    assert dc_entries(ctx, "create_contact") == []
+    assert dc_entries(ctx, "add_contact_to_chat") == []
+
+    TestHelpers.wait_until!(fn -> send_msgs(ctx.dc_log) != [] end)
+    [[1, ^chat_id, %{"text" => welcome}]] = send_msgs(ctx.dc_log)
+    assert welcome =~ "invite only"
+  end
+
+  test "POST /sessions with no existing contact returns join_qr", ctx do
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "carol@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "carol only"})
+    assert status == 200, inspect(response)
+    assert response["join_qr"] == "delta://join/#{response["chat_id"]}"
+    assert dc_entries(ctx, "create_contact") == []
+    assert dc_entries(ctx, "add_contact_to_chat") == []
+  end
+
+  test "POST /sessions QR failure with no addable contact returns 500", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_chat_securejoin_qr_code"})
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "carol@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "no invite"})
+    assert status == 500
+    assert response == %{"ok" => false, "error" => "group invite unavailable"}
+  end
+
+  test "POST /sessions QR failure with an addable contact still returns 200 without join_qr",
+       ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_chat_securejoin_qr_code"})
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "alice@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "alice only"})
+    assert status == 200, inspect(response)
+    assert response["ok"] == true
+    refute Map.has_key?(response, "join_qr")
+
+    assert Enum.map(dc_entries(ctx, "add_contact_to_chat"), & &1["params"]) == [
+             [1, response["chat_id"], 55]
+           ]
   end
 
   test "POST /sessions RPC failure returns 500", ctx do

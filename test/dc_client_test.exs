@@ -253,15 +253,13 @@ defmodule PiDcBridge.DCClientTest do
     assert {:error, {:rpc_error, -32000, "fake failure"}} = DCClient.get_message(dc, 1, 999)
   end
 
-  test "create_contact, create_group_chat and add_contact_to_chat RPCs", %{tmp: tmp, log: log} do
+  test "create_group_chat, add_contact_to_chat and get_chat_securejoin_qr_code RPCs",
+       %{tmp: tmp, log: log} do
     cfg = TestHelpers.make_config(tmp)
     {:ok, dc} = TestHelpers.start_dc(cfg)
     on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
 
-    # Public order is (name, address); RPC params are [account_id, address, name].
-    assert {:ok, contact_id} = DCClient.create_contact(dc, 1, "Dave", "dave@example.org")
-    assert is_integer(contact_id) and contact_id > 0
-    assert {:ok, ^contact_id} = DCClient.lookup_contact_id_by_addr(dc, 1, "dave@example.org")
+    contact_id = 42
 
     assert {:ok, chat_id} = DCClient.create_group_chat(dc, 1, "Team", false)
     assert is_integer(chat_id) and chat_id > 0
@@ -273,20 +271,24 @@ defmodule PiDcBridge.DCClientTest do
     assert {:ok, contacts} = DCClient.get_chat_contacts(dc, 1, chat_id)
     assert 1 in contacts and contact_id in contacts
 
+    assert {:ok, qr} = DCClient.get_chat_securejoin_qr_code(dc, 1, chat_id)
+    assert qr == "delta://join/#{chat_id}"
+
     TestHelpers.wait_until!(fn ->
       entries = TestHelpers.log_entries(log)
 
       Enum.any?(
         entries,
-        &(&1["method"] == "create_contact" and &1["params"] == [1, "dave@example.org", "Dave"])
+        &(&1["method"] == "create_group_chat" and &1["params"] == [1, "Team", false])
       ) and
         Enum.any?(
           entries,
-          &(&1["method"] == "create_group_chat" and &1["params"] == [1, "Team", false])
+          &(&1["method"] == "add_contact_to_chat" and &1["params"] == [1, chat_id, contact_id])
         ) and
         Enum.any?(
           entries,
-          &(&1["method"] == "add_contact_to_chat" and &1["params"] == [1, chat_id, contact_id])
+          &(&1["method"] == "get_chat_securejoin_qr_code" and
+              &1["params"] == [1, chat_id])
         )
     end)
   end

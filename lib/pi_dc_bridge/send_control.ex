@@ -264,8 +264,10 @@ defmodule PiDcBridge.SendControl do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
          {:ok, name} <- parse_group_name(payload),
-         {:ok, chat_id} <- create_group_session(dc, config, inbox, name) do
-      {200, %{"ok" => true, "chat_id" => chat_id, "name" => name}}
+         {:ok, chat_id, join_qr} <- create_group_session(dc, config, inbox, name) do
+      response = %{"ok" => true, "chat_id" => chat_id, "name" => name}
+      response = if join_qr, do: Map.put(response, "join_qr", join_qr), else: response
+      {200, response}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
     end
@@ -437,25 +439,38 @@ defmodule PiDcBridge.SendControl do
       {:error, 400, "no allowlisted address"}
     else
       with {:ok, account_id} <- current_account(dc),
-           {:ok, contact_ids} <- resolve_or_create_contacts(dc, account_id, addresses),
+           {:ok, contact_ids} <- resolve_addable_contacts(dc, account_id, addresses),
            {:ok, chat_id} <- create_group(dc, account_id, name),
            :ok <- add_contacts_to_group(dc, account_id, chat_id, contact_ids),
+           join_qr <- group_join_qr(dc, account_id, chat_id),
+           :ok <- ensure_invite_available(contact_ids, join_qr),
            :ok <- register_group_inbox(inbox, chat_id),
            :ok <- send_welcome(dc, account_id, chat_id, name) do
-        {:ok, chat_id}
+        {:ok, chat_id, join_qr}
       end
     end
   end
 
-  defp resolve_or_create_contacts(dc, account_id, addresses) do
+  # Modern Delta Chat core only allows key-contacts in encrypted groups;
+  # contacts freshly created by address are not key-contacts and adding them
+  # fails. So never create contacts here: look up allowlisted addresses,
+  # keep existing contacts that are key-contacts (or whose `isKeyContact`
+  # field is absent, for older cores), and skip missing/non-key contacts.
+  # Skipped members can join via the returned SecureJoin QR code, or become
+  # key-contacts first by exchanging a 1:1 message with the bot.
+  defp resolve_addable_contacts(dc, account_id, addresses) do
     addresses
     |> Enum.reduce_while({:ok, []}, fn address, {:ok, acc} ->
       case DCClient.lookup_contact_id_by_addr(dc, account_id, address) do
         {:ok, id} when is_integer(id) and id > 0 ->
-          {:cont, {:ok, acc ++ [id]}}
+          if addable_contact?(dc, account_id, id) do
+            {:cont, {:ok, acc ++ [id]}}
+          else
+            {:cont, {:ok, acc}}
+          end
 
-        {:ok, _invalid} ->
-          create_contact_for(dc, account_id, address, acc)
+        {:ok, _missing} ->
+          {:cont, {:ok, acc}}
 
         {:error, _reason} ->
           {:halt, {:error, 500, "deltachat account not ready"}}
@@ -463,18 +478,28 @@ defmodule PiDcBridge.SendControl do
     end)
   end
 
-  defp create_contact_for(dc, account_id, address, acc) do
-    display_name =
-      case String.split(address, "@", parts: 2) do
-        [local, _domain] when local != "" -> local
-        _ -> address
-      end
-
-    case DCClient.create_contact(dc, account_id, display_name, address) do
-      {:ok, id} when is_integer(id) and id > 0 -> {:cont, {:ok, acc ++ [id]}}
-      _ -> {:halt, {:error, 500, "deltachat account not ready"}}
+  defp addable_contact?(dc, account_id, contact_id) do
+    case DCClient.get_contact(dc, account_id, contact_id) do
+      {:ok, %{} = contact} -> Map.get(contact, "isKeyContact") != false
+      _ -> false
     end
   end
+
+  defp group_join_qr(dc, account_id, chat_id) do
+    case DCClient.get_chat_securejoin_qr_code(dc, account_id, chat_id) do
+      {:ok, qr} when is_binary(qr) ->
+        if String.trim(qr) == "", do: nil, else: qr
+
+      _ ->
+        nil
+    end
+  end
+
+  # With at least one addable member a QR failure is non-fatal (the group is
+  # already usable); with none, the QR is the only invite path, so failing
+  # to generate one makes the provisioning request fail.
+  defp ensure_invite_available([], nil), do: {:error, 500, "group invite unavailable"}
+  defp ensure_invite_available(_contact_ids, _join_qr), do: :ok
 
   defp create_group(dc, account_id, name) do
     case DCClient.create_group_chat(dc, account_id, name, false) do

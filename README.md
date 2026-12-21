@@ -399,7 +399,18 @@ together in its state file. The group name resolves as: configured
 `group_name`/`groupName` file override (trimmed, blank ignored) > pi session
 name (`sessionManager.getSessionName()`) > cwd basename > `"pi"`, clamped to
 64 chars. No per-session bridge configuration is needed: the bridge creates
-the group with all allowlisted-address contacts as members.
+the group and adds the allowlisted-address contacts that already exist as
+key-contacts. Modern Delta Chat core only allows key-contacts in encrypted
+groups, so the bridge never creates address-only contacts for this (core
+rejects adding them); allowlisted addresses with no contact, or with a
+non-key contact (`isKeyContact=false`), are skipped. `POST /sessions` then
+also returns a SecureJoin `join_qr` invite code for the group when one can
+be generated, and the extension surfaces it at creation time on stderr (and
+via `ctx.ui.notify` when available, never with the token) with the group
+name/chat id: share that code/QR with those contacts so they can join, or
+have them send the bot a 1:1 message first so they become key-contacts for
+future groups. If no member can be added and no invite code can be
+generated, `POST /sessions` returns `500` `group invite unavailable`.
 When
 address-targeted, the extension polls `/inbox?address=...` and replies with
 `POST /send {"address": ..., "text": ...}`; otherwise it uses the `chat_id`

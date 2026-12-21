@@ -88,8 +88,11 @@ curl -sS -H 'content-type: application/json' \
   -H 'authorization: Bearer change-me' \
   -d '{"name":"my-project"}' \
   http://127.0.0.1:4567/sessions
-# {"ok":true,"chat_id":43,"name":"my-project"}
+# {"ok":true,"chat_id":43,"name":"my-project","join_qr":"delta://join/..."}
 ```
+
+`join_qr` is present only when a SecureJoin invite code could be generated;
+see below for when it appears.
 
 Request: a JSON object with an optional `name`.
 
@@ -101,17 +104,35 @@ Request: a JSON object with an optional `name`.
   with `{"ok":false,"error":"no allowlisted address"}`.
 - Order of operations: resolve the current Delta Chat account (failure:
   `500`); for each allowlisted address look up the contact
-  (`lookup_contact_id_by_addr`) and create it (`create_contact`, display
-  name = address local part) when missing; create the group
-  (`create_group_chat` with `protected=false`); add every contact
-  (`add_contact_to_chat`); register the group chat id in the external inbox
+  (`lookup_contact_id_by_addr`) and, when found, check it with
+  `get_contact`. Modern Delta Chat core only allows *key-contacts* in
+  encrypted groups (`Only key-contacts can be added to encrypted chats`),
+  and a contact created by address alone is not a key-contact, so the
+  bridge never creates contacts here. A found contact is added only when
+  its `isKeyContact` field is not `false` (a missing field is treated as
+  addable for older cores); missing and non-key contacts are skipped.
+  Create the group (`create_group_chat` with `protected=false`); add the
+  addable contacts (`add_contact_to_chat`); generate a SecureJoin invite
+  code for the group (`get_chat_securejoin_qr_code`, failures/empty results
+  tolerated as "no code"); register the group chat id in the external inbox
   (`POST /inbox/register` semantics, 5-minute TTL); send a short welcome
   message to the group, which also promotes the previously unpromoted group
   so invited members see it. Any RPC/inbox failure in these steps returns
-  `500`.
-- Success returns `200` with `{"ok":true,"chat_id":<id>,"name":<name>}`.
-  The caller (the pi extension) is responsible for remembering the returned
-  `chat_id`; the bridge does not delete groups when a pi session ends.
+  `500` (a QR-generation failure alone does not, see below).
+- If no contact could be added *and* no SecureJoin code could be generated,
+  there is nobody to invite and no invite path, so the request returns
+  `500` with `{"ok":false,"error":"group invite unavailable"}`. If at
+  least one contact was added, a QR failure is non-fatal.
+- Success returns `200` with `{"ok":true,"chat_id":<id>,"name":<name>}`
+  plus `"join_qr":<code>` only when a non-empty code was generated. Share
+  that code/QR with allowlisted contacts who are not key-contacts yet so
+  they can join the group via SecureJoin; alternatively have them send the
+  bot a 1:1 message first (that makes them a key-contact in modern core),
+  after which a newly provisioned group can add them directly. The caller
+  (the pi extension) is responsible for remembering the returned `chat_id`;
+  the bridge does not delete groups when a pi session ends. The extension
+  surfaces a creation-time `join_qr` on stderr and via `ctx.ui.notify`
+  (when available) with the group name/chat id, never with the token.
 
 ### `POST /inbox/register`
 
@@ -364,7 +385,13 @@ that chat id. The group name resolves as configured env/file override
   `POST /sessions` with `{name: <resolved group name>}` and auth headers; the
   returned `chat_id`/`name` are persisted immediately, and provisioning is
   retried on later poll ticks after a (once-logged, token-redacted) failure
-  without polling an undefined target. A group provisioned after
+  without polling an undefined target. If a creation response contains a
+  string `join_qr`, the extension surfaces it (group name, chat id, and the
+  SecureJoin invite code) on stderr and, defensively, via
+  `ctx.ui.notify` when present in the `session_start` ctx — share it with
+  allowlisted contacts who are not key-contacts yet so they can join; the
+  bridge token is never included. Reusing a stored group does not
+  re-surface a code. A group provisioned after
   `session_shutdown` is neither used nor registered. A `200` response with
   `"chat_id": null` (address not seen yet) is accepted and simply yields no
   messages. The not-configured log line is printed only when no usable
@@ -452,7 +479,9 @@ mode `0600` with no token, safe fallback on malformed state, outage recovery
 with one log line per outage, group auto-provisioning (auth, resolved group
 name, poll/register/send by returned chat id), group reuse on reload with
 the same pi session id, a new group for a new pi session id/state file,
-explicit targets never calling `POST /sessions`, group-name precedence
+explicit targets never calling `POST /sessions`, creation-time `join_qr`
+surfacing (stderr/`ctx.ui.notify`, no token, not re-surfaced on reuse),
+group-name precedence
 (env/file override > session name > cwd basename > `pi`), provisioning
 failure retry and shutdown-during-provisioning, sanitized per-pi-session
 default state files, legacy state-file migration, and that the token never

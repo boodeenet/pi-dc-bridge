@@ -350,32 +350,8 @@ defmodule FakeDcServer do
     state
   end
 
-  defp handle_method("create_contact", [_account_id, address, name], id, state) do
-    contact_id = state.next_contact || 10
-
-    contact = %{
-      "id" => contact_id,
-      "address" => address,
-      "name" => name,
-      "displayName" => name,
-      "authName" => "",
-      "color" => "#000000",
-      "e2eeAvail" => true,
-      "freshness" => "Fresh",
-      "isBlocked" => false,
-      "isBot" => false,
-      "isKeyContact" => false,
-      "lastSeen" => 0,
-      "status" => ""
-    }
-
-    state = %{
-      state
-      | next_contact: contact_id + 1,
-        contacts: Map.put(state.contacts, contact_id, contact)
-    }
-
-    reply(id, :result, contact_id)
+  defp handle_method("get_chat_securejoin_qr_code", [_account_id, chat_id], id, state) do
+    reply(id, :result, "delta://join/#{chat_id}")
     state
   end
 

@@ -519,6 +519,9 @@ export default function (pi: ExtensionAPI) {
   let groupNameStored: string | undefined;
   let savedGroup: SavedGroup | undefined;
   let lastProvisionError: string | null = null;
+  // Latest session_start ctx, kept only so group creation (which happens
+  // asynchronously on the first poll tick) can call ctx.ui.notify defensively.
+  let sessionContext: any = undefined;
 
   const loadStateForConfig = (cfg: BridgeConfig): LoadedState => {
     void cfg;
@@ -615,6 +618,35 @@ export default function (pi: ExtensionAPI) {
     return "pi";
   };
 
+  // Surface a SecureJoin invite returned at group creation so the operator
+  // can give it to allowlisted contacts who are not key-contacts yet (modern
+  // core cannot add them to encrypted groups directly). Creation-only: the
+  // reuse path in ensureGroup returns before any fetch, so a stored group
+  // never re-surfaces its code. The message never includes the bridge token
+  // (the code itself is redacted defensively against a coincidental match).
+  const surfaceGroupInvite = (
+    cfg: BridgeConfig,
+    name: string,
+    chatId: number,
+    joinQr: unknown
+  ): void => {
+    if (typeof joinQr !== "string" || joinQr.trim() === "") return;
+    const code = redact(joinQr.trim(), cfg.token);
+    const message =
+      `[deltachat-bridge] group invite for "${name}" (chat_id=${chatId}): ${code} ` +
+      "— share this SecureJoin invite code/QR with allowlisted contacts who are not " +
+      "key-contacts yet (or have them send the bot a 1:1 message first) so they can join the group.";
+    process.stderr.write(`${message}\n`);
+    try {
+      const notifyFn = sessionContext?.ui?.notify;
+      if (typeof notifyFn === "function") {
+        notifyFn.call(sessionContext.ui, message, "warning");
+      }
+    } catch {
+      // Best effort only; the stderr line above already surfaced the code.
+    }
+  };
+
   const ensureGroup = async (cfg: BridgeConfig): Promise<boolean> => {
     if (!isGroupMode(cfg)) return true;
     if (groupChatId !== undefined) return true;
@@ -643,6 +675,11 @@ export default function (pi: ExtensionAPI) {
           ? response.name
           : name;
       lastProvisionError = null;
+      // Post-fetch shutdown check above already ran; re-check before
+      // surfacing/persisting so a shutdown racing creation cannot leak a
+      // stale group (or its invite) into the next session.
+      if (stopped) return false;
+      surfaceGroupInvite(cfg, groupNameStored, chatId, response?.join_qr);
       persistGroupNow();
       return !stopped;
     } catch (error) {
@@ -930,6 +967,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   const captureSessionContext = (ctx: any, event?: any): void => {
+    if (ctx && typeof ctx === "object") sessionContext = ctx;
     const sm = ctx?.sessionManager ?? event?.sessionManager;
     const ev = event && typeof event === "object" ? event : {};
     let sid: unknown;
