@@ -28,6 +28,11 @@ type BridgeConfig = {
   token?: string;
   chatId?: number;
   address?: string;
+  // True when an explicit address/chat-id target was configured but is
+  // invalid (e.g. DELTACHAT_BRIDGE_CHAT_ID=abc/0 or an invalid file
+  // chat_id/address). Polling is disabled in that case instead of silently
+  // falling back to group provisioning.
+  invalidExplicitTarget?: boolean;
   // Optional configured group-name override (env/file). When no explicit
   // target is configured the extension provisions/reuses a group via
   // POST /sessions using this name if set.
@@ -65,6 +70,25 @@ function parseAddress(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const address = value.trim().toLowerCase();
   return address !== "" ? address : undefined;
+}
+
+function isValidAddress(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const parts = value.split("@");
+  return (
+    parts.length === 2 &&
+    parts[0] !== "" &&
+    parts[1] !== "" &&
+    !/\s/.test(value)
+  );
+}
+
+function isPresentExplicitValue(value: unknown): boolean {
+  return (
+    value !== undefined &&
+    value !== null &&
+    !(typeof value === "string" && value.trim() === "")
+  );
 }
 
 const DEFAULT_URL = "http://127.0.0.1:4567";
@@ -333,30 +357,44 @@ function loadConfig(): BridgeConfig | null {
     fileToken ||
     undefined;
 
-  const envAddress = parseAddress(
-    firstEnv(["DELTACHAT_BRIDGE_CHAT_ADDRESS", "PI_DC_BRIDGE_CHAT_ADDRESS"])
-  );
+  const envAddressRaw = firstEnv([
+    "DELTACHAT_BRIDGE_CHAT_ADDRESS",
+    "PI_DC_BRIDGE_CHAT_ADDRESS",
+  ]);
   const envChatIdRaw = firstEnv(["DELTACHAT_BRIDGE_CHAT_ID", "PI_DC_BRIDGE_CHAT_ID"]);
-  const fileAddress =
-    parseAddress(file.address) ??
-    parseAddress(file.chat_address) ??
-    parseAddress(file.chatAddress);
+  const fileAddressKey = ["address", "chat_address", "chatAddress"].find((key) =>
+    isPresentExplicitValue(file[key])
+  );
+  const fileAddressRaw =
+    fileAddressKey !== undefined ? file[fileAddressKey] : undefined;
 
   // Env takes precedence over the file as a source; within a source an
   // address target wins over a chat-id target. Falling back to the file
-  // chat id happens only when env supplies neither target.
+  // chat id happens only when env supplies neither target. A present but
+  // invalid explicit target (winning source) is distinguished from an
+  // omitted target: it sets invalidExplicitTarget instead of silently
+  // falling into group provisioning. No explicit target at all is fine:
+  // group mode provisions/reuses a group.
   let address: string | undefined;
   let chatId: number | undefined;
-  if (envAddress !== undefined) {
-    address = envAddress;
+  let invalidExplicitTarget = false;
+  if (envAddressRaw !== undefined) {
+    const parsed = parseAddress(envAddressRaw);
+    if (parsed !== undefined && isValidAddress(parsed)) address = parsed;
+    else invalidExplicitTarget = true;
   } else if (envChatIdRaw !== undefined) {
-    chatId = parsePositiveInt(envChatIdRaw);
-  } else if (fileAddress !== undefined) {
-    address = fileAddress;
-  } else {
-    chatId = parsePositiveInt(fileChatId);
+    const parsedId = parsePositiveInt(envChatIdRaw);
+    if (parsedId !== undefined) chatId = parsedId;
+    else invalidExplicitTarget = true;
+  } else if (fileAddressRaw !== undefined) {
+    const parsed = parseAddress(fileAddressRaw);
+    if (parsed !== undefined && isValidAddress(parsed)) address = parsed;
+    else invalidExplicitTarget = true;
+  } else if (isPresentExplicitValue(fileChatId)) {
+    const parsedId = parsePositiveInt(fileChatId);
+    if (parsedId !== undefined) chatId = parsedId;
+    else invalidExplicitTarget = true;
   }
-  // No explicit target is fine: group mode provisions/reuses a group.
 
   const pollMs =
     parsePositiveInt(firstEnv(["DELTACHAT_BRIDGE_POLL_MS", "PI_DC_BRIDGE_POLL_MS"])) ??
@@ -412,6 +450,7 @@ function loadConfig(): BridgeConfig | null {
     token: token || undefined,
     chatId,
     address,
+    invalidExplicitTarget: invalidExplicitTarget || undefined,
     groupName,
     pollMs,
     notify,
@@ -527,21 +566,31 @@ export default function (pi: ExtensionAPI) {
     void cfg;
     const resolved = resolveStatePath(piSessionId);
     const loaded = loadState(resolved);
-    // One-time legacy migration: the old default state file
-    // (`deltachat-bridge-state.json`, v1 keys possibly with `|<session>`
-    // suffixes, normalized by loadState) is adopted into the new
-    // per-pi-session default file so reloading does not lose the cursor.
-    if (
-      !explicitStateEnv() &&
-      !fs.existsSync(resolved)
-    ) {
-      const legacyPath = path.join(os.homedir(), STATE_FILENAME);
-      if (legacyPath !== resolved && fs.existsSync(legacyPath)) {
-        const legacy = loadState(legacyPath);
+    // One-time legacy migration: when the resolved per-pi-session default
+    // file is missing and no explicit state path is set, adopt the old
+    // default state file (`deltachat-bridge-state.json`, v1 keys possibly
+    // with `|<session>` suffixes, normalized by loadState) or the previous
+    // named-session default (`deltachat-bridge-state.default.json`) into
+    // the resolved file so reloading does not lose the cursor. The adopted
+    // source is renamed to `<path>.migrated` (best effort) so later new pi
+    // sessions do not reimport it and instead get their own group.
+    if (!explicitStateEnv() && !fs.existsSync(resolved)) {
+      const candidates = [
+        path.join(os.homedir(), STATE_FILENAME),
+        path.join(os.homedir(), STATE_DIR, "deltachat-bridge-state.default.json"),
+      ];
+      for (const candidate of candidates) {
+        if (candidate === resolved || !fs.existsSync(candidate)) continue;
+        const legacy = loadState(candidate);
         if (legacy.targets.size > 0 || legacy.group) {
           saveState(resolved, legacy.targets, legacy.group);
+          try {
+            fs.renameSync(candidate, `${candidate}.migrated`);
+          } catch {
+            // Best effort: a later session may reimport, but never crash.
+          }
+          return legacy;
         }
-        return legacy;
       }
     }
     return loaded;
@@ -601,7 +650,9 @@ export default function (pi: ExtensionAPI) {
   };
 
   const isGroupMode = (cfg: BridgeConfig): boolean =>
-    cfg.address === undefined && cfg.chatId === undefined;
+    !cfg.invalidExplicitTarget &&
+    cfg.address === undefined &&
+    cfg.chatId === undefined;
 
   const effectiveChatId = (cfg: BridgeConfig): number | undefined =>
     cfg.address !== undefined ? undefined : cfg.chatId ?? groupChatId;
@@ -664,8 +715,16 @@ export default function (pi: ExtensionAPI) {
         { method: "POST", headers, body: JSON.stringify({ name }) },
         "create session group"
       );
-      if (stopped) return false;
       const chatId = parsePositiveInt(response?.chat_id);
+      if (stopped) {
+        // Shutdown raced provisioning: the bridge already registered the
+        // new group inbox-side, so unregister the returned chat_id before
+        // returning (no state file is written for the orphaned group).
+        if (response && response.ok === true && chatId !== undefined) {
+          await unregisterExternal(cfg, chatId);
+        }
+        return false;
+      }
       if (!response || response.ok !== true || chatId === undefined) {
         throw new Error("create session group response missing chat_id");
       }
@@ -675,10 +734,6 @@ export default function (pi: ExtensionAPI) {
           ? response.name
           : name;
       lastProvisionError = null;
-      // Post-fetch shutdown check above already ran; re-check before
-      // surfacing/persisting so a shutdown racing creation cannot leak a
-      // stale group (or its invite) into the next session.
-      if (stopped) return false;
       surfaceGroupInvite(cfg, groupNameStored, chatId, response?.join_qr);
       persistGroupNow();
       return !stopped;
@@ -740,14 +795,18 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  const unregisterExternal = async (cfg: BridgeConfig): Promise<void> => {
+  const unregisterExternal = async (
+    cfg: BridgeConfig,
+    chatIdOverride?: number
+  ): Promise<void> => {
     const headers = authHeaders(cfg);
     headers["content-type"] = "application/json";
-    const chatId = effectiveChatId(cfg);
+    const chatId = chatIdOverride ?? effectiveChatId(cfg);
     if (!cfg.address && chatId === undefined) return;
-    const body: Record<string, unknown> = cfg.address
-      ? { address: cfg.address }
-      : { chat_id: chatId };
+    const body: Record<string, unknown> =
+      cfg.address && chatIdOverride === undefined
+        ? { address: cfg.address }
+        : { chat_id: chatId };
 
     try {
       await fetchJson(
@@ -782,7 +841,7 @@ export default function (pi: ExtensionAPI) {
 
   const pollOnce = async (): Promise<void> => {
     const cfg = config;
-    if (!cfg || polling || stopped) return;
+    if (!cfg || cfg.invalidExplicitTarget || polling || stopped) return;
     polling = true;
 
     try {
@@ -904,6 +963,13 @@ export default function (pi: ExtensionAPI) {
     groupNameStored = undefined;
     savedGroup = undefined;
     lastProvisionError = null;
+
+    if (config?.invalidExplicitTarget) {
+      process.stderr.write(
+        "[deltachat-bridge] invalid explicit bridge target configured; polling disabled (fix DELTACHAT_BRIDGE_CHAT_ID/address or remove it to use group provisioning)\n"
+      );
+      return;
+    }
 
     if (config) {
       statePath = resolveStatePath(piSessionId);
@@ -1050,7 +1116,7 @@ export default function (pi: ExtensionAPI) {
     if (!text) return;
 
     const cfg = config ?? loadConfig();
-    if (!cfg) return;
+    if (!cfg || cfg.invalidExplicitTarget) return;
     if (!shouldNotify(cfg, external, startedAt)) return;
 
     try {

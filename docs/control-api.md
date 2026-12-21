@@ -50,21 +50,22 @@ curl -sS -H 'content-type: application/json' \
   one must be supplied. Supplying both returns `400` with
   `ambiguous target: specify exactly one of chat_id or address`.
 - A `chat_id` target whose allowlist permission is derived from contact
-  addresses must be either: a single chat (`chatType` `Single` or `single`,
-  case-insensitive) with exactly one non-self contact whose address is
-  allowlisted; or a group/non-single chat with at least one non-self member
-  where *every* non-self member's address is non-empty and allowlisted. Any
-  missing/non-allowlisted member or contact-lookup failure denies (`403`).
-  A numeric chat id explicitly in the allowlist is permitted directly,
-  including for groups (this override is checked first).
+  addresses is permitted only for `chatType` `Single`, `Group`, or
+  `VerifiedGroup` (case-insensitive); every other or missing `chatType`
+  (`MailingList`, `Broadcast`, unknown, ...) is denied (`403`). A single
+  chat needs exactly one non-self contact whose address is allowlisted; a
+  group/verified-group needs at least one non-self member where *every*
+  non-self member's address is non-empty and allowlisted. Any
+  missing/empty/non-allowlisted member address or contact-lookup failure
+  denies (`403`). A numeric chat id explicitly in the allowlist is
+  permitted directly (this override is checked first).
 - `text` is required unless a `file` is given. `file` must be an absolute,
   readable, regular file within `max_attachment_bytes`.
 - A legacy `session` request key, if sent by an old client, is ignored:
   it never tags the text and never appears in responses.
 - Text longer than `max_reply_chars` is truncated to that many characters
   plus a `… (truncated)` suffix before sending; log lines and the
-  `chars` telemetry measurement reflect the truncated text actually sent
-.
+  `chars` telemetry measurement reflect the truncated text actually sent.
 - Responses: `200` with
   `{"ok":true,"chat_id":<id>,"message_id":<id>}` plus `filename` and `bytes`
   for file sends; `400` for malformed requests/files; `401` for bad auth;
@@ -97,28 +98,36 @@ see below for when it appears.
 Request: a JSON object with an optional `name`.
 
 - `name` absent or `null` defaults to `"pi"`. A string is trimmed and must
-  be 1..64 characters (`String.length`); empty/whitespace-only, non-string,
-  or longer values return `400` with `{"ok":false,"error":"invalid name"}`.
+  be 1..64 characters (`String.length`) with no control characters
+  (`\x00`-`\x1f`, `\x7f`); empty/whitespace-only, non-string, longer, or
+  control-character values return `400` with `{"ok":false,"error":"invalid name"}`.
 - The bridge collects the allowlist entries that are email addresses
   (numeric chat-id entries excluded). If there are none it returns `400`
   with `{"ok":false,"error":"no allowlisted address"}`.
 - Order of operations: resolve the current Delta Chat account (failure:
   `500`); for each allowlisted address look up the contact
   (`lookup_contact_id_by_addr`) and, when found, check it with
-  `get_contact`. Modern Delta Chat core only allows *key-contacts* in
+  `get_contact`. A `lookup_contact_id_by_addr` or `get_contact` RPC error
+  returns `500` before any group is created (it is not silently treated as
+  a missing contact). Modern Delta Chat core only allows *key-contacts* in
   encrypted groups (`Only key-contacts can be added to encrypted chats`),
   and a contact created by address alone is not a key-contact, so the
   bridge never creates contacts here. A found contact is added only when
   its `isKeyContact` field is not `false` (a missing field is treated as
-  addable for older cores); missing and non-key contacts are skipped.
-  Create the group (`create_group_chat` with `protected=false`); add the
-  addable contacts (`add_contact_to_chat`); generate a SecureJoin invite
-  code for the group (`get_chat_securejoin_qr_code`, failures/empty results
-  tolerated as "no code"); register the group chat id in the external inbox
-  (`POST /inbox/register` semantics, 5-minute TTL); send a short welcome
-  message to the group, which also promotes the previously unpromoted group
-  so invited members see it. Any RPC/inbox failure in these steps returns
-  `500` (a QR-generation failure alone does not, see below).
+  addable for older cores); missing and non-key contacts are skipped (see
+  `join_qr` below). Create the group (`create_group_chat` with
+  `protected=false`); add the addable contacts (`add_contact_to_chat`);
+  generate a SecureJoin invite code for the group
+  (`get_chat_securejoin_qr_code`, failures/empty results tolerated as "no
+  code"); check invite availability; send a short welcome message to the
+  group, which also promotes the previously unpromoted group so invited
+  members see it; register the group chat id in the external inbox
+  (`POST /inbox/register` semantics, 5-minute TTL); respond. Any RPC/inbox
+  failure in these steps returns `500` (a QR-generation failure alone does
+  not, see below). On any failure *after* the group was created, the bridge
+  best-effort cleans up the created group before returning the `500`: it
+  unregisters the inbox if registration had succeeded and deletes the group
+  (`delete_chat`), so no orphaned group or TTL registration is left behind.
 - If no contact could be added *and* no SecureJoin code could be generated,
   there is nobody to invite and no invite path, so the request returns
   `500` with `{"ok":false,"error":"group invite unavailable"}`. If at
@@ -366,7 +375,12 @@ that chat id. The group name resolves as configured env/file override
 `group_name`/`groupName`, trimmed, blank ignored) > pi session name
 (`sessionManager.getSessionName()`) > cwd basename (`ctx.cwd` or process cwd)
 > `"pi"`, trimmed and clamped to 64 characters. Explicit targets never call
-`POST /sessions`.
+`POST /sessions`. A present-but-invalid explicit target (e.g.
+`DELTACHAT_BRIDGE_CHAT_ID=abc` or `0`, or an invalid file `chat_id`/`address`)
+is distinguished from an omitted target: the extension logs a clear
+`invalid explicit bridge target` warning on stderr and disables polling
+(no `POST /sessions` group provisioning, no `/send`) until the configuration
+is fixed or the invalid target is removed.
 
 `PI_DC_BRIDGE_URL`, `PI_DC_BRIDGE_TOKEN`, `PI_DC_BRIDGE_CHAT_ADDRESS`,
 `PI_DC_BRIDGE_CHAT_ID`, `PI_DC_BRIDGE_POLL_MS`, `PI_DC_BRIDGE_NOTIFY`,
@@ -391,8 +405,12 @@ that chat id. The group name resolves as configured env/file override
   `ctx.ui.notify` when present in the `session_start` ctx — share it with
   allowlisted contacts who are not key-contacts yet so they can join; the
   bridge token is never included. Reusing a stored group does not
-  re-surface a code. A group provisioned after
-  `session_shutdown` is neither used nor registered. A `200` response with
+  re-surface a code. If `session_shutdown` happens while a `POST /sessions`
+  request is in flight and its response then arrives with a valid
+  `chat_id`, the extension calls `POST /inbox/unregister` for that chat id
+  before returning (the bridge registered the new group server-side) and
+  writes no state file for the orphaned group; the group is neither used
+  nor registered by the stopped session. A `200` response with
   `"chat_id": null` (address not seen yet) is accepted and simply yields no
   messages. The not-configured log line is printed only when no usable
   bridge URL is configured, never merely because the target is absent.
@@ -430,10 +448,14 @@ that chat id. The group name resolves as configured env/file override
   saved cursor when the bridge epoch is unchanged, so already-seen messages
   are not refetched or reinjected; a missing, malformed, or incompatible
   state file is ignored safely and polling starts from `after=0`. Legacy v1
-  state loads by stripping any `|<session>` key suffixes, and when the new
-  default per-pi-session file is missing but the legacy
-  `~/.pi/agent/deltachat-bridge-state.json` exists, it is migrated once into
-  the per-pi-session file.
+  state loads by stripping any `|<session>` key suffixes. Migration is
+  one-time: when the resolved per-pi-session default file is missing and no
+  explicit `DELTACHAT_BRIDGE_STATE` is set, the extension adopts
+  `~/.pi/agent/deltachat-bridge-state.json` or the previous
+  `deltachat-bridge-state.default.json` (when it has targets/group) into the
+  resolved file and renames the adopted source to `<path>.migrated`
+  (best effort), so a later new pi session does not reimport it and instead
+  gets its own group.
 - The extension never sends a `session` field on any request
   (inbox/register/unregister/send/`POST /sessions`); the bridge does not tag
   outbound text. Explicit targets poll/register/send with the configured
@@ -479,12 +501,16 @@ mode `0600` with no token, safe fallback on malformed state, outage recovery
 with one log line per outage, group auto-provisioning (auth, resolved group
 name, poll/register/send by returned chat id), group reuse on reload with
 the same pi session id, a new group for a new pi session id/state file,
-explicit targets never calling `POST /sessions`, creation-time `join_qr`
+explicit targets never calling `POST /sessions`, invalid explicit targets
+disabling polling without group provisioning, creation-time `join_qr`
 surfacing (stderr/`ctx.ui.notify`, no token, not re-surfaced on reuse),
 group-name precedence
 (env/file override > session name > cwd basename > `pi`), provisioning
-failure retry and shutdown-during-provisioning, sanitized per-pi-session
-default state files, legacy state-file migration, and that the token never
+failure retry and shutdown-during-provisioning (orphaned group
+unregistered, no state file), sanitized per-pi-session default state files
+with distinct groups per pi session id, one-time legacy/`.default.json`
+state migration (renamed `.migrated`, no reimport by a new pi session), and
+that the token never
 appears in stderr. `mix test` also runs it when `node` is on `PATH`.
 
 ### Manual live check (tmux)

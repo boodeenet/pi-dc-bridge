@@ -31,6 +31,10 @@ Out of scope:
 
 ## Done
 
+### 2026-12-21
+
+- Group-per-session reviewer fixes: `/send` address-derived authorization only for case-insensitive `Single`/`Group`/`VerifiedGroup` chats (other/missing types denied, `get_contact`/`get_chat_contacts` failures deny); `POST /sessions` halts 500 on contact lookup/`get_contact` RPC errors, rejects control characters in group names, orders welcome before registration, and best-effort deletes (`delete_chat` + unregister if registered) a group created before a later step fails; Bearer auth uses `secure_compare`. Extension: invalid explicit targets warn and disable polling instead of provisioning a group, legacy/`.default.json` state migration is one-time (source renamed `.migrated`), and a group arriving after shutdown is unregistered with no state written. Smoke/Elixir regression tests and docs updated.
+
 ### 2026-12-20
 
 - Flaky test cleanup: added `TestHelpers.stop_if_alive/1` (alive check +

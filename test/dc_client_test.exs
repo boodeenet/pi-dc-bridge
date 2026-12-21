@@ -274,6 +274,8 @@ defmodule PiDcBridge.DCClientTest do
     assert {:ok, qr} = DCClient.get_chat_securejoin_qr_code(dc, 1, chat_id)
     assert qr == "delta://join/#{chat_id}"
 
+    assert {:ok, _} = DCClient.delete_chat(dc, 1, chat_id)
+
     TestHelpers.wait_until!(fn ->
       entries = TestHelpers.log_entries(log)
 
@@ -289,6 +291,10 @@ defmodule PiDcBridge.DCClientTest do
           entries,
           &(&1["method"] == "get_chat_securejoin_qr_code" and
               &1["params"] == [1, chat_id])
+        ) and
+        Enum.any?(
+          entries,
+          &(&1["method"] == "delete_chat" and &1["params"] == [1, chat_id])
         )
     end)
   end

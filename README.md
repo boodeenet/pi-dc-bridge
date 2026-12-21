@@ -225,7 +225,7 @@ are ignored.
   `Chat`, pi port or session. There is one Delta Chat chat/group per external
   pi session, so allowlisted text for an external chat is pushed directly to
   that chat id's single inbox queue — `@foo ...` and `/sessions` sent in the
-  chat are ordinary text. Runtime registrations have a   5 minute TTL, refresh on extension polls, persist in
+  chat are ordinary text. Runtime registrations have a 5 minute TTL, refresh on extension polls, persist in
   `data_dir/external_registrations.json`, and are removed on extension
   shutdown (or expire if pi dies). External
   messages with attachments are not pushed to the inbox; the bridge replies
@@ -394,7 +394,10 @@ the file, and within either source an address wins over a chat id; the
 `PI_DC_BRIDGE_CHAT_ADDRESS` / `PI_DC_BRIDGE_CHAT_ID` aliases work too. The target (`address`/`chat_id`) is optional: with a bridge URL but no
 explicit target the extension obtains or reuses its own Delta Chat group via
 `POST /sessions` (see below), storing the group chat id and inbox cursor
-together in its state file. The group name resolves as: configured
+together in its state file. A present-but-invalid explicit target (e.g.
+`DELTACHAT_BRIDGE_CHAT_ID=abc`/`0` or an invalid file `chat_id`/`address`)
+is not treated as omitted: the extension warns on stderr and disables
+polling instead of falling back to group provisioning. The group name resolves as: configured
 `DELTACHAT_BRIDGE_GROUP_NAME`/`PI_DC_BRIDGE_GROUP_NAME` env or
 `group_name`/`groupName` file override (trimmed, blank ignored) > pi session
 name (`sessionManager.getSessionName()`) > cwd basename > `"pi"`, clamped to
@@ -411,6 +414,10 @@ name/chat id: share that code/QR with those contacts so they can join, or
 have them send the bot a 1:1 message first so they become key-contacts for
 future groups. If no member can be added and no invite code can be
 generated, `POST /sessions` returns `500` `group invite unavailable`.
+If provisioning fails after the group was created (add-contact, invite
+unavailable, welcome, or registration failure), the bridge best-effort
+deletes the created group (`delete_chat`, plus inbox unregister if it had
+been registered) before returning the `500`, so no orphaned group remains.
 When
 address-targeted, the extension polls `/inbox?address=...` and replies with
 `POST /send {"address": ..., "text": ...}`; otherwise it uses the `chat_id`
@@ -441,8 +448,11 @@ a new group; reload/resume with the same id reuses the stored group and
 cursor), while an explicit shared `DELTACHAT_BRIDGE_STATE` path is only safe
 for sequential use (each process writes its whole in-memory map) — give
 concurrent processes distinct paths. An existing legacy
-`deltachat-bridge-state.json` (v1, keys optionally suffixed `|<session>`) is
-migrated once into the new per-pi-session default file, stripping suffixes.
+`deltachat-bridge-state.json` (v1, keys optionally suffixed `|<session>`)
+or the previous `deltachat-bridge-state.default.json` is migrated once
+into the new per-pi-session default file, stripping suffixes, and the
+adopted source is renamed to `<path>.migrated` so a later new pi session
+does not reimport it and instead gets its own group.
 A reload with the same epoch resumes instead of
 reinjecting seen messages, while an epoch change still refetches from `0`;
 missing or malformed state is ignored safely. Incoming text is injected with
@@ -501,11 +511,14 @@ curl -sS http://127.0.0.1:9100/metrics
 404. `metrics_port: 0` (the default) disables the endpoint entirely.
 
 `scripts/control_send.sh <port> <chat_id> <text>` wraps the same call. Targets
-must be in the allowlist: numeric chat ids only when that id is allowlisted or
-the chat is a single (`chatType`) chat whose contact address is allowlisted;
-addresses only when listed in the allowlist and known as a contact. Groups are
-permitted when every non-self member is allowlisted (at least one member),
-or when their numeric chat id is explicitly allowlisted. Supplying
+must be in the allowlist. A numeric chat id explicitly allowlisted is
+permitted directly. Otherwise, only `Single`/`Group`/`VerifiedGroup`
+chats (case-insensitive `chatType`) can qualify from contact addresses:
+a single chat whose sole non-self contact address is allowlisted, or a
+group/verified-group where every non-self member (at least one) has a
+non-empty allowlisted address; all other/missing chat types are denied.
+Addresses are permitted only when listed in the allowlist and known as a
+contact. Supplying
 both `chat_id` and `address` to `/send` is rejected as ambiguous (`400`).
 Outbound text longer than `max_reply_chars` is truncated (with a
 `… (truncated)` suffix) before sending, and log/telemetry `chars`

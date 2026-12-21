@@ -392,6 +392,17 @@ defmodule FakeDcServer do
     state
   end
 
+  defp handle_method("delete_chat", [_account_id, chat_id], id, state) do
+    state = %{
+      state
+      | chats: Map.delete(state.chats, chat_id),
+        chat_contacts: Map.delete(state.chat_contacts, chat_id)
+    }
+
+    reply(id, :result, nil)
+    state
+  end
+
   defp handle_method("create_chat_by_contact_id", [_account_id, contact_id], id, state) do
     chat_id = 1000 + contact_id
     state = %{state | chat_contacts: Map.put(state.chat_contacts, chat_id, [1, contact_id])}

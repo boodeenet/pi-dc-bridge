@@ -15,21 +15,37 @@ defmodule PiDcBridge.SendControlTest do
       "contacts" => [
         # No isKeyContact field: treated as addable (older-core behavior).
         %{"id" => 55, "address" => "alice@example.org", "name" => "Alice"},
-        %{"id" => 77, "address" => "bob@example.org", "name" => "Bob", "isKeyContact" => false}
+        %{"id" => 77, "address" => "bob@example.org", "name" => "Bob", "isKeyContact" => false},
+        %{"id" => 88, "address" => "", "name" => "Empty"},
+        %{"id" => 89, "name" => "NoAddress"}
       ],
       "chats" => [
         %{"id" => 10, "chatType" => "Single", "name" => "Alice"},
         %{"id" => 20, "chatType" => "Group", "name" => "Group chat"},
         %{"id" => 40, "chatType" => "single", "name" => "Alice lowercase"},
         %{"id" => 21, "chatType" => "Group", "name" => "All allowed group"},
-        %{"id" => 22, "chatType" => "Group", "name" => "Empty group"}
+        %{"id" => 22, "chatType" => "Group", "name" => "Empty group"},
+        %{"id" => 23, "chatType" => "MailingList", "name" => "Mailing list"},
+        %{"id" => 24, "chatType" => "Broadcast", "name" => "Broadcast"},
+        %{"id" => 25, "chatType" => "SomethingElse", "name" => "Unknown type"},
+        %{"id" => 26, "name" => "Missing type"},
+        %{"id" => 27, "chatType" => "Group", "name" => "Empty member address"},
+        %{"id" => 28, "chatType" => "Group", "name" => "Missing member address"},
+        %{"id" => 29, "chatType" => "VerifiedGroup", "name" => "Verified group"}
       ],
       "chat_contacts" => %{
         "10" => [1, 55],
         "20" => [1, 55, 77],
         "40" => [1, 55],
         "21" => [1, 55, 77],
-        "22" => [1]
+        "22" => [1],
+        "23" => [1, 55],
+        "24" => [1, 55],
+        "25" => [1, 55],
+        "26" => [1, 55],
+        "27" => [1, 88],
+        "28" => [1, 89],
+        "29" => [1, 55]
       }
     }
 
@@ -106,6 +122,12 @@ defmodule PiDcBridge.SendControlTest do
     |> Enum.filter(&(&1["method"] == method))
   end
 
+  defp first_logged_chat_id(ctx, method) do
+    [entry | _] = dc_entries(ctx, method)
+    [1, chat_id | _rest] = entry["params"]
+    chat_id
+  end
+
   defp post_send(port, payload, headers \\ []) do
     body = if is_binary(payload), do: payload, else: Json.encode!(payload)
     {status, response_body} = TestHelpers.http_request(port, "POST", "/send", body, headers)
@@ -163,6 +185,52 @@ defmodule PiDcBridge.SendControlTest do
     assert status == 404
     assert response["error"] =~ "unknown contact"
 
+    assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "denies MailingList/Broadcast/unknown/missing chatType for /send", ctx do
+    s = start_control(ctx)
+
+    for chat_id <- [23, 24, 25, 26] do
+      {status, response} = post_send(s.port, %{"chat_id" => chat_id, "text" => "denied type"})
+      assert status == 403, "expected 403 for chat #{chat_id}, got #{status}: #{inspect(response)}"
+      assert response["ok"] == false
+    end
+
+    assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "accepts VerifiedGroup chatType for /send", ctx do
+    s = start_control(ctx)
+    {status, response} = post_send(s.port, %{"chat_id" => 29, "text" => "verified hello"})
+    assert status == 200, inspect(response)
+    assert response["chat_id"] == 29
+  end
+
+  test "group member with empty or missing address is denied for /send", ctx do
+    s = start_control(ctx)
+
+    for chat_id <- [27, 28] do
+      {status, _} = post_send(s.port, %{"chat_id" => chat_id, "text" => "bad member"})
+      assert status == 403, "expected 403 for chat #{chat_id}"
+    end
+
+    assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "/send denies when get_contact or get_chat_contacts RPC fails", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_contact"})
+    s = start_control(ctx)
+    {status, _} = post_send(s.port, %{"chat_id" => 10, "text" => "rpc fail"})
+    assert status == 403
+    assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "/send denies when get_chat_contacts RPC fails", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_chat_contacts"})
+    s = start_control(ctx)
+    {status, _} = post_send(s.port, %{"chat_id" => 20, "text" => "rpc fail"})
+    assert status == 403
     assert send_msgs(ctx.dc_log) == []
   end
 
@@ -527,6 +595,10 @@ defmodule PiDcBridge.SendControlTest do
           %{"name" => ""},
           %{"name" => "   "},
           %{"name" => String.duplicate("a", 65)},
+          %{"name" => "bad\x00name"},
+          %{"name" => "bad\x1fname"},
+          %{"name" => "bad\x7fname"},
+          %{"name" => "a\tb"},
           %{"name" => 42},
           %{"name" => true}
         ] do
@@ -583,12 +655,15 @@ defmodule PiDcBridge.SendControlTest do
     assert dc_entries(ctx, "add_contact_to_chat") == []
   end
 
-  test "POST /sessions QR failure with no addable contact returns 500", ctx do
+  test "POST /sessions QR failure with no addable contact returns 500 and deletes the group",
+       ctx do
     TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_chat_securejoin_qr_code"})
     s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "carol@example.org"})
     {status, response} = post_sessions(s.port, %{"name" => "no invite"})
     assert status == 500
     assert response == %{"ok" => false, "error" => "group invite unavailable"}
+    chat_id = first_logged_chat_id(ctx, "get_chat_securejoin_qr_code")
+    assert Enum.map(dc_entries(ctx, "delete_chat"), & &1["params"]) == [[1, chat_id]]
   end
 
   test "POST /sessions QR failure with an addable contact still returns 200 without join_qr",
@@ -603,6 +678,50 @@ defmodule PiDcBridge.SendControlTest do
     assert Enum.map(dc_entries(ctx, "add_contact_to_chat"), & &1["params"]) == [
              [1, response["chat_id"], 55]
            ]
+
+    assert dc_entries(ctx, "delete_chat") == []
+  end
+
+  test "POST /sessions welcome failure deletes the created group", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "send_msg"})
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "alice@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "welcome boom"})
+    assert status == 500
+    assert response == %{"ok" => false, "error" => "send failed"}
+    chat_id = first_logged_chat_id(ctx, "get_chat_securejoin_qr_code")
+    assert Enum.map(dc_entries(ctx, "delete_chat"), & &1["params"]) == [[1, chat_id]]
+    refute Inbox.registered_external?(s.inbox, chat_id, nil)
+  end
+
+  test "POST /sessions register failure deletes the created group after welcome", ctx do
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "alice@example.org"})
+    TestHelpers.stop_if_alive(s.inbox)
+    {status, response} = post_sessions(s.port, %{"name" => "register boom"})
+    assert status == 500
+    assert response == %{"ok" => false, "error" => "inbox unavailable"}
+    chat_id = first_logged_chat_id(ctx, "add_contact_to_chat")
+    assert Enum.map(dc_entries(ctx, "delete_chat"), & &1["params"]) == [[1, chat_id]]
+    # Welcome/promote runs before registration in the new order.
+    assert Enum.map(send_msgs(ctx.dc_log), fn [1, id, _data] -> id end) == [chat_id]
+  end
+
+  test "POST /sessions get_contact RPC failure returns 500 before creating a group", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_contact"})
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "alice@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "contact boom"})
+    assert status == 500
+    assert response == %{"ok" => false, "error" => "deltachat account not ready"}
+    assert dc_entries(ctx, "create_group_chat") == []
+    assert dc_entries(ctx, "delete_chat") == []
+  end
+
+  test "POST /sessions lookup RPC failure returns 500 before creating a group", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "lookup_contact_id_by_addr"})
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "alice@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "lookup boom"})
+    assert status == 500
+    assert response == %{"ok" => false, "error" => "deltachat account not ready"}
+    assert dc_entries(ctx, "create_group_chat") == []
   end
 
   test "POST /sessions RPC failure returns 500", ctx do

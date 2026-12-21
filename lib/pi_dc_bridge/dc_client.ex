@@ -132,6 +132,10 @@ defmodule PiDcBridge.DCClient do
     call(client, "add_contact_to_chat", [account_id, chat_id, contact_id])
   end
 
+  def delete_chat(client \\ __MODULE__, account_id, chat_id) do
+    call(client, "delete_chat", [account_id, chat_id])
+  end
+
   def markseen(client \\ __MODULE__, account_id, msg_ids) do
     call(client, "markseen_msgs", [account_id, List.wrap(msg_ids)])
   end

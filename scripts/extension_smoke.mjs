@@ -33,6 +33,7 @@ const state = {
   sessionDelayMs: 0,
   inFlightSessions: 0,
   nextGroupChatId: 555,
+  lastGroupChatId: null,
 };
 
 const server = http.createServer((req, res) => {
@@ -136,6 +137,7 @@ const server = http.createServer((req, res) => {
           return;
         }
         const chatId = state.nextGroupChatId++;
+        state.lastGroupChatId = chatId;
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -381,9 +383,6 @@ function setEnv(baseUrl, overrides = {}) {
   if (overrides.groupName !== undefined) {
     process.env[overrides.groupNameEnv || "DELTACHAT_BRIDGE_GROUP_NAME"] = overrides.groupName;
   }
-  if (overrides.piSessionId !== undefined) {
-    // consumed by createFakePi via exercise helpers, not env
-  }
   if (overrides.notify !== undefined) {
     process.env.DELTACHAT_BRIDGE_NOTIFY = overrides.notify;
   }
@@ -392,7 +391,7 @@ function setEnv(baseUrl, overrides = {}) {
   }
 }
 
-function resetServer(epoch, messages = []) {
+function resetServer(epoch, messages = [], opts = {}) {
   // Clear any leftover atomic-write temp siblings for the current state
   // file; the state file itself is isolated per setEnv (fresh path) or
   // intentionally shared (reload scenarios), so it is not deleted here.
@@ -426,7 +425,11 @@ function resetServer(epoch, messages = []) {
   state.sessionJoinQr = null;
   state.sessionDelayMs = 0;
   state.inFlightSessions = 0;
-  state.nextGroupChatId = 555;
+  state.lastGroupChatId = null;
+  // Group chat ids keep incrementing across resets so distinct pi sessions
+  // provably get distinct groups; pass { resetGroupChatId: true } only when
+  // a scenario explicitly wants the counter back to its initial value.
+  if (opts.resetGroupChatId) state.nextGroupChatId = 555;
 }
 
 let configCounter = 0;
@@ -436,6 +439,7 @@ function writeConfigFile(obj) {
     `deltachat-bridge-smoke-config-${process.pid}-${++configCounter}.json`
   );
   fs.writeFileSync(p, JSON.stringify(obj));
+  createdStatePaths.push(p);
   return p;
 }
 
@@ -1153,8 +1157,10 @@ async function main() {
         assert.equal(state.sessionCreations.length, 1);
         assert.deepEqual(state.sessionCreations[0].payload, { name: "Full Group" });
         assert.equal(state.sessionCreations[0].authorized, true);
-        assert.equal(state.inboxQueries[0].chat_id, "555");
-        assert.deepEqual(state.registrations, [{ chat_id: 555 }]);
+        const createdChatId = state.lastGroupChatId;
+        assert.ok(Number.isInteger(createdChatId) && createdChatId > 0);
+        assert.equal(state.inboxQueries[0].chat_id, String(createdChatId));
+        assert.deepEqual(state.registrations, [{ chat_id: createdChatId }]);
 
         await fake.emit("agent_start");
         await fake.emit("message_end", {
@@ -1162,18 +1168,18 @@ async function main() {
         });
         await fake.emit("agent_settled", {});
         await waitFor(() => state.sends.length === 1, "group reply send");
-        assert.equal(state.sends[0].payload.chat_id, 555);
+        assert.equal(state.sends[0].payload.chat_id, createdChatId);
         assert.equal(state.sends[0].payload.text, "group reply");
         assert.ok(!("session" in state.sends[0].payload));
         await fake.emit("session_shutdown", {});
-        assert.deepEqual(state.unregistrations, [{ chat_id: 555 }]);
+        assert.deepEqual(state.unregistrations, [{ chat_id: createdChatId }]);
 
         const saved = JSON.parse(fs.readFileSync(sp, "utf8"));
         assert.equal(saved.version, 2);
-        assert.equal(saved.group.chat_id, 555);
+        assert.equal(saved.group.chat_id, createdChatId);
         assert.equal(saved.group.name, "Full Group");
         assert.equal(saved.group.after, 1);
-        assert.equal(saved.targets.group.chat_id, 555);
+        assert.equal(saved.targets.group.chat_id, createdChatId);
         assert.equal(fs.statSync(sp).mode & 0o777, 0o600);
         assert.ok(!fs.readFileSync(sp, "utf8").includes(TOKEN));
 
@@ -1225,7 +1231,10 @@ async function main() {
         );
         const line = stderrLines.slice(before).find((l) => l.includes("delta://join/invite-code-123"));
         assert.ok(line.includes("Invite Group"), "invite log includes group name");
-        assert.ok(line.includes("555"), "invite log includes chat_id");
+        assert.ok(
+          line.includes(String(state.lastGroupChatId)),
+          "invite log includes chat_id"
+        );
         assert.ok(!line.includes(TOKEN), "invite log must not leak token");
         assert.ok(
           fake.notifications.some(
@@ -1296,11 +1305,72 @@ async function main() {
         await fake.emit("session_start");
         await waitFor(() => state.inFlightSessions >= 1, "provisioning in flight");
         await fake.emit("session_shutdown", {});
-        await sleep(450);
+        await waitFor(
+          () => state.unregistrations.length >= 1,
+          "unregister orphaned group created during shutdown"
+        );
+        await sleep(60);
         state.sessionDelayMs = 0;
         assert.equal(state.inboxQueries.length, 0, "shutdown during provisioning must not poll");
         assert.equal(state.registrations.length, 0, "shutdown during provisioning must not register");
+        assert.deepEqual(state.unregistrations, [
+          { chat_id: state.lastGroupChatId },
+        ]);
+        assert.ok(
+          Number.isInteger(state.lastGroupChatId) && state.lastGroupChatId > 0,
+          "server must have created a group chat id during shutdown race"
+        );
+        assert.equal(fs.existsSync(sp), false, "no state file for orphaned group");
       }
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario I2: present-but-invalid explicit target disables polling
+    // (no group provisioning, no /send), unlike an omitted target
+    // ---------------------------------------------------------------------
+    {
+      const runInvalid = async (label, envOverrides) => {
+        setEnv(baseUrl, envOverrides);
+        resetServer(`epoch-invalid-${label}`, [
+          { seq: 1, msg_id: 3151, text: "must not inject", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: `invalid-${label}`, sessionName: "Invalid" });
+        mod.default(fake.pi);
+        const before = stderrLines.length;
+        await fake.emit("session_start");
+        await sleep(130);
+        assert.equal(state.sessionCreations.length, 0, `${label}: must not call POST /sessions`);
+        assert.equal(state.inboxQueries.length, 0, `${label}: polling must be disabled`);
+        assert.ok(
+          stderrLines.slice(before).some((l) => l.includes("invalid explicit bridge target")),
+          `${label}: clear stderr warning required`
+        );
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "must not send" }] },
+        });
+        await fake.emit("agent_settled", {});
+        await sleep(60);
+        assert.equal(state.sends.length, 0, `${label}: must not send`);
+        assert.equal(fake.injections.length, 0, `${label}: must not inject`);
+        await fake.emit("session_shutdown", {});
+      };
+
+      await runInvalid("env-abc", { chatId: "abc" });
+      await runInvalid("env-zero", { chatId: 0 });
+      await runInvalid("env-address", { chatId: null, chatAddress: "not-an-address" });
+      await runInvalid("file-chat-abc", {
+        chatId: null,
+        configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, chat_id: "abc" }),
+      });
+      await runInvalid("file-chat-zero", {
+        chatId: null,
+        configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, chat_id: 0 }),
+      });
+      await runInvalid("file-address", {
+        chatId: null,
+        configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, address: "nope" }),
+      });
     }
 
     // ---------------------------------------------------------------------
@@ -1325,27 +1395,33 @@ async function main() {
           await fake.emit("session_start");
           await waitFor(() => fake.injections.length === 1, `${label} injection`);
           const creations = state.sessionCreations.map((c) => ({ ...c.payload }));
+          const chatId = Number(state.inboxQueries[0].chat_id);
           await fake.emit("session_shutdown", {});
-          return { fake, creations };
+          return { fake, creations, chatId };
         };
 
         const g1 = await runGroup("sess-one", "epoch-home-g1", "one");
         assert.deepEqual(g1.creations, [{ name: "one" }]);
         const f1 = path.join(agentDir, "deltachat-bridge-state.sess-one.json");
         assert.ok(fs.existsSync(f1), "sess-one state file");
-        assert.equal(JSON.parse(fs.readFileSync(f1, "utf8")).group.chat_id, 555);
+        assert.ok(Number.isInteger(g1.chatId) && g1.chatId > 0);
+        assert.equal(JSON.parse(fs.readFileSync(f1, "utf8")).group.chat_id, g1.chatId);
 
         const g2 = await runGroup("sess-two", "epoch-home-g2", "two");
         assert.deepEqual(g2.creations, [{ name: "two" }]);
         const f2 = path.join(agentDir, "deltachat-bridge-state.sess-two.json");
         assert.ok(fs.existsSync(f2), "sess-two state file");
-        assert.equal(JSON.parse(fs.readFileSync(f2, "utf8")).group.chat_id, 555);
+        assert.ok(Number.isInteger(g2.chatId) && g2.chatId > 0);
+        assert.notEqual(g2.chatId, g1.chatId, "distinct pi sessions must get distinct groups");
+        assert.equal(JSON.parse(fs.readFileSync(f2, "utf8")).group.chat_id, g2.chatId);
         assert.ok(fs.existsSync(f1));
-        assert.equal(JSON.parse(fs.readFileSync(f1, "utf8")).group.chat_id, 555);
+        assert.equal(JSON.parse(fs.readFileSync(f1, "utf8")).group.chat_id, g1.chatId);
 
         // Sanitized session id: traversal separators become underscores.
         const g3 = await runGroup("../evil/session!", "epoch-home-g3", "three");
         assert.equal(g3.creations.length, 1);
+        assert.notEqual(g3.chatId, g1.chatId);
+        assert.notEqual(g3.chatId, g2.chatId);
         const sanitized = path.join(agentDir, "deltachat-bridge-state._evil_session_.json");
         assert.ok(fs.existsSync(sanitized), "sanitized state file");
       } finally {
@@ -1362,8 +1438,9 @@ async function main() {
       const prevHome = process.env.HOME;
       const agentDir = path.join(home, ".pi", "agent");
       fs.mkdirSync(agentDir, { recursive: true });
+      const legacyPath = path.join(agentDir, "deltachat-bridge-state.json");
       fs.writeFileSync(
-        path.join(agentDir, "deltachat-bridge-state.json"),
+        legacyPath,
         JSON.stringify({
           version: 1,
           targets: { [`chat_id:${CHAT_ID}|work`]: { epoch: "epoch-legacy-migrate", after: 1 } },
@@ -1394,6 +1471,137 @@ async function main() {
         assert.deepEqual(JSON.parse(fs.readFileSync(migrated, "utf8")).targets, {
           [`chat_id:${CHAT_ID}`]: { epoch: "epoch-legacy-migrate", after: 2 },
         });
+        assert.equal(fs.existsSync(legacyPath), false, "legacy source must be renamed away");
+        assert.ok(fs.existsSync(`${legacyPath}.migrated`), "legacy source renamed to .migrated");
+      } finally {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario K2: one-time legacy group migration; a second new pi
+    // session does not reimport it and gets its own group
+    // ---------------------------------------------------------------------
+    {
+      const home = freshHomeDir("legacy-group");
+      const prevHome = process.env.HOME;
+      const agentDir = path.join(home, ".pi", "agent");
+      fs.mkdirSync(agentDir, { recursive: true });
+      const legacyPath = path.join(agentDir, "deltachat-bridge-state.json");
+      const legacyGroup = {
+        chat_id: 700,
+        name: "Legacy Group",
+        epoch: "epoch-legacy-group2",
+        after: 1,
+      };
+      fs.writeFileSync(
+        legacyPath,
+        JSON.stringify({
+          version: 2,
+          targets: { group: legacyGroup },
+          group: legacyGroup,
+        })
+      );
+      try {
+        setEnv(baseUrl, { chatId: null });
+        delete process.env.DELTACHAT_BRIDGE_STATE;
+        delete process.env.PI_DC_BRIDGE_STATE;
+        process.env.HOME = home;
+        resetServer("epoch-legacy-group2", [
+          { seq: 1, msg_id: 2101, text: "already seen legacy group", sender: "alice@example.org" },
+          { seq: 2, msg_id: 2102, text: "new legacy group message", sender: "alice@example.org" },
+        ]);
+        const first = createFakePi({ sessionId: "legacy-one", sessionName: "Legacy One" });
+        mod.default(first.pi);
+        await first.emit("session_start");
+        await waitFor(
+          () => first.injections.some((i) => i.text === "new legacy group message"),
+          "legacy group migration injection"
+        );
+        assert.equal(state.sessionCreations.length, 0, "legacy group must be reused");
+        assert.equal(state.inboxQueries[0].chat_id, "700");
+        assert.equal(state.inboxQueries[0].after, "1");
+        await first.emit("session_shutdown", {});
+        assert.equal(fs.existsSync(legacyPath), false, "legacy source renamed away");
+        assert.ok(fs.existsSync(`${legacyPath}.migrated`));
+        const firstState = path.join(agentDir, "deltachat-bridge-state.legacy-one.json");
+        assert.equal(JSON.parse(fs.readFileSync(firstState, "utf8")).group.chat_id, 700);
+
+        // Second new pi session: no reimport, its own newly created group.
+        setEnv(baseUrl, { chatId: null });
+        delete process.env.DELTACHAT_BRIDGE_STATE;
+        delete process.env.PI_DC_BRIDGE_STATE;
+        process.env.HOME = home;
+        resetServer("epoch-legacy-group2", [
+          { seq: 1, msg_id: 2201, text: "second session hello", sender: "alice@example.org" },
+        ]);
+        const second = createFakePi({ sessionId: "legacy-two", sessionName: "Legacy Two" });
+        mod.default(second.pi);
+        await second.emit("session_start");
+        await waitFor(
+          () => second.injections.some((i) => i.text === "second session hello"),
+          "second session own-group injection"
+        );
+        assert.equal(state.sessionCreations.length, 1, "second session must create its own group");
+        const ownChatId = state.lastGroupChatId;
+        assert.ok(Number.isInteger(ownChatId) && ownChatId > 0 && ownChatId !== 700);
+        assert.equal(state.inboxQueries[0].chat_id, String(ownChatId));
+        await second.emit("session_shutdown", {});
+        const secondState = path.join(agentDir, "deltachat-bridge-state.legacy-two.json");
+        assert.equal(JSON.parse(fs.readFileSync(secondState, "utf8")).group.chat_id, ownChatId);
+        assert.equal(fs.existsSync(legacyPath), false, "legacy must not be reimported");
+        assert.ok(fs.existsSync(`${legacyPath}.migrated`));
+      } finally {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario K3: previous named-session default file
+    // (`deltachat-bridge-state.default.json`) migrates one-time
+    // ---------------------------------------------------------------------
+    {
+      const home = freshHomeDir("legacy-default");
+      const prevHome = process.env.HOME;
+      const agentDir = path.join(home, ".pi", "agent");
+      fs.mkdirSync(agentDir, { recursive: true });
+      const defaultPath = path.join(agentDir, "deltachat-bridge-state.default.json");
+      const defaultGroup = {
+        chat_id: 701,
+        name: "Default Group",
+        epoch: "epoch-legacy-default",
+        after: 1,
+      };
+      fs.writeFileSync(
+        defaultPath,
+        JSON.stringify({ version: 2, targets: { group: defaultGroup }, group: defaultGroup })
+      );
+      try {
+        setEnv(baseUrl, { chatId: null });
+        delete process.env.DELTACHAT_BRIDGE_STATE;
+        delete process.env.PI_DC_BRIDGE_STATE;
+        process.env.HOME = home;
+        resetServer("epoch-legacy-default", [
+          { seq: 1, msg_id: 2301, text: "already seen default", sender: "alice@example.org" },
+          { seq: 2, msg_id: 2302, text: "new default message", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "default-migrated-one", sessionName: "Migrated" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "new default message"),
+          ".default.json migration injection"
+        );
+        assert.equal(state.sessionCreations.length, 0, ".default.json group must be reused");
+        assert.equal(state.inboxQueries[0].chat_id, "701");
+        assert.equal(state.inboxQueries[0].after, "1");
+        await fake.emit("session_shutdown", {});
+        assert.equal(fs.existsSync(defaultPath), false, ".default.json source renamed away");
+        assert.ok(fs.existsSync(`${defaultPath}.migrated`));
+        const migrated = path.join(agentDir, "deltachat-bridge-state.default-migrated-one.json");
+        assert.equal(JSON.parse(fs.readFileSync(migrated, "utf8")).group.chat_id, 701);
       } finally {
         if (prevHome === undefined) delete process.env.HOME;
         else process.env.HOME = prevHome;

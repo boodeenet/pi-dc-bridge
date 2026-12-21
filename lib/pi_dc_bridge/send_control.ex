@@ -424,6 +424,7 @@ defmodule PiDcBridge.SendControl do
         cond do
           trimmed == "" -> {:error, 400, "invalid name"}
           String.length(trimmed) > 64 -> {:error, 400, "invalid name"}
+          Regex.match?(~r/[\x00-\x1f\x7f]/, trimmed) -> {:error, 400, "invalid name"}
           true -> {:ok, trimmed}
         end
 
@@ -439,16 +440,75 @@ defmodule PiDcBridge.SendControl do
       {:error, 400, "no allowlisted address"}
     else
       with {:ok, account_id} <- current_account(dc),
-           {:ok, contact_ids} <- resolve_addable_contacts(dc, account_id, addresses),
-           {:ok, chat_id} <- create_group(dc, account_id, name),
-           :ok <- add_contacts_to_group(dc, account_id, chat_id, contact_ids),
-           join_qr <- group_join_qr(dc, account_id, chat_id),
-           :ok <- ensure_invite_available(contact_ids, join_qr),
-           :ok <- register_group_inbox(inbox, chat_id),
-           :ok <- send_welcome(dc, account_id, chat_id, name) do
-        {:ok, chat_id, join_qr}
+           {:ok, contact_ids} <- resolve_addable_contacts(dc, account_id, addresses) do
+        case create_group(dc, account_id, name) do
+          {:ok, chat_id} ->
+            provision_group(dc, inbox, account_id, chat_id, contact_ids, name)
+
+          {:error, _status, _message} = error ->
+            error
+        end
       end
     end
+  end
+
+  # Steps after group creation, in order: add contacts -> QR -> invite
+  # availability check -> send welcome/promote -> register inbox -> respond.
+  # Any failure after the group exists triggers best-effort cleanup of the
+  # created group before the 500 is returned, so no orphaned group (or TTL
+  # inbox registration for it) is left behind.
+  defp provision_group(dc, inbox, account_id, chat_id, contact_ids, name) do
+    {result, registered?} =
+      try do
+        provision_group_steps(dc, inbox, account_id, chat_id, contact_ids, name)
+      rescue
+        _ -> {{:error, 500, "deltachat account not ready"}, false}
+      catch
+        _kind, _reason -> {{:error, 500, "deltachat account not ready"}, false}
+      end
+
+    case result do
+      {:ok, _chat_id, _join_qr} = ok ->
+        ok
+
+      {:error, _status, _message} = error ->
+        cleanup_created_group(dc, inbox, account_id, chat_id, registered?)
+        error
+    end
+  end
+
+  defp provision_group_steps(dc, inbox, account_id, chat_id, contact_ids, name) do
+    with :ok <- add_contacts_to_group(dc, account_id, chat_id, contact_ids),
+         join_qr <- group_join_qr(dc, account_id, chat_id),
+         :ok <- ensure_invite_available(contact_ids, join_qr),
+         :ok <- send_welcome(dc, account_id, chat_id, name) do
+      case register_group_inbox(inbox, chat_id) do
+        :ok -> {{:ok, chat_id, join_qr}, true}
+        {:error, _status, _message} = error -> {error, false}
+      end
+    else
+      {:error, _status, _message} = error -> {error, false}
+    end
+  end
+
+  defp cleanup_created_group(dc, inbox, account_id, chat_id, registered?) do
+    if registered? do
+      try do
+        Inbox.unregister(inbox, {:chat_id, chat_id})
+      catch
+        _kind, _reason -> :ok
+      end
+    end
+
+    try do
+      DCClient.delete_chat(dc, account_id, chat_id)
+    catch
+      _kind, _reason -> :ok
+    end
+
+    :ok
+  rescue
+    _ -> :ok
   end
 
   # Modern Delta Chat core only allows key-contacts in encrypted groups;
@@ -463,10 +523,10 @@ defmodule PiDcBridge.SendControl do
     |> Enum.reduce_while({:ok, []}, fn address, {:ok, acc} ->
       case DCClient.lookup_contact_id_by_addr(dc, account_id, address) do
         {:ok, id} when is_integer(id) and id > 0 ->
-          if addable_contact?(dc, account_id, id) do
-            {:cont, {:ok, acc ++ [id]}}
-          else
-            {:cont, {:ok, acc}}
+          case addable_contact?(dc, account_id, id) do
+            {:ok, true} -> {:cont, {:ok, acc ++ [id]}}
+            {:ok, false} -> {:cont, {:ok, acc}}
+            {:error, _status, _message} = error -> {:halt, error}
           end
 
         {:ok, _missing} ->
@@ -478,10 +538,13 @@ defmodule PiDcBridge.SendControl do
     end)
   end
 
+  # A get_contact RPC error is an explicit failure (halt 500 by the
+  # caller), not a silently skipped contact. Missing contacts are already
+  # skipped at lookup; an existing non-key contact returns {:ok, false}.
   defp addable_contact?(dc, account_id, contact_id) do
     case DCClient.get_contact(dc, account_id, contact_id) do
-      {:ok, %{} = contact} -> Map.get(contact, "isKeyContact") != false
-      _ -> false
+      {:ok, %{} = contact} -> {:ok, Map.get(contact, "isKeyContact") != false}
+      _ -> {:error, 500, "deltachat account not ready"}
     end
   end
 
@@ -636,8 +699,14 @@ defmodule PiDcBridge.SendControl do
     auth = headers["authorization"] || ""
     header_token = headers["x-bridge-token"] || ""
 
+    bearer_token =
+      case auth do
+        "Bearer " <> presented -> presented
+        _ -> ""
+      end
+
     cond do
-      auth == "Bearer #{token}" -> :ok
+      secure_compare(bearer_token, token) -> :ok
       secure_compare(header_token, token) -> :ok
       true -> {:error, 401, "unauthorized"}
     end
@@ -793,9 +862,12 @@ defmodule PiDcBridge.SendControl do
   defp resolve_address(_address, _dc, _config), do: {:error, 400, "invalid address"}
 
   # Authorization for a chat-id /send target beyond the numeric allowlist:
+  # only Single/Group/VerifiedGroup chats (case-insensitive) can qualify;
+  # every other or missing chatType (MailingList, Broadcast, unknown, ...)
+  # is denied.
   # - Single chats: exactly one non-self contact whose address is allowlisted.
-  # - Group (and any non-single) chats: at least one non-self member and
-  #   every non-self member's address non-empty and allowlisted. Any
+  # - Group/VerifiedGroup chats: at least one non-self member and every
+  #   non-self member's address non-empty and allowlisted. Any
   #   missing/non-allowlisted member or RPC failure denies.
   defp chat_address_allowlisted?(dc, chat_id, config) do
     with {:ok, account_id} <- current_account(dc),
@@ -805,9 +877,14 @@ defmodule PiDcBridge.SendControl do
          {:ok, contact_ids} <- DCClient.get_chat_contacts(dc, account_id, chat_id),
          ids when is_list(ids) <- contact_ids do
       member_ids = Enum.reject(ids, &(&1 == 1))
-      single? = String.downcase(chat_type) == "single"
+      normalized_type = String.downcase(chat_type)
+      single? = normalized_type == "single"
+      allowed_type? = normalized_type in ["single", "group", "verifiedgroup"]
 
       cond do
+        not allowed_type? ->
+          false
+
         single? and length(member_ids) != 1 ->
           false
 
