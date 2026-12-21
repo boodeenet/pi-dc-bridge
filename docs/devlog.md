@@ -45,6 +45,10 @@ Out of scope:
 
 ### 2026-12-21
 
+- Linux systemd deployment: bundled `pi_dc_bridge.service` overlay (neutral user/paths, env-file cookie/overrides, foreground release start, tolerant RPC stop, `UMask=0077`, runtime dir, restart/timeout settings), `docs/linux.md` general systemd install/update/log/health/PATH/epmd guidance, README links, generalized executable PATH hint, and unit/docs regression tests.
+
+- Test stability: `FakeDcServer` now ignores incomplete `.tmp` incoming files so atomic writes from `TestHelpers.write_incoming/2` no longer race ingestion and cause sporadic `File.RenameError` failures; regression test added.
+
 - Group-per-session external sessions: removed named-session multiplexing (`PiDcBridge.Session`, `@<session>`/`/sessions`, session params/tags, session-keyed Inbox) and flattened Inbox queues/registrations/persistence with v2 migration; added `POST /sessions` to provision a DC group per pi session from allowlisted key-contacts (or SecureJoin `join_qr` fallback, with best-effort cleanup on failure), extended `/send` to authorize fully allowlisted Single/Group/VerifiedGroup chats, made the extension target optional with per-pi-session state files, one-time legacy/`.default.json` migration, group reuse on reload/new group per session, invite surfacing, and invalid-target guards; tests and docs updated.
 
 - Group-per-session reviewer fixes: `/send` address-derived authorization only for case-insensitive `Single`/`Group`/`VerifiedGroup` chats (other/missing types denied, `get_contact`/`get_chat_contacts` failures deny); `POST /sessions` halts 500 on contact lookup/`get_contact` RPC errors, rejects control characters in group names, orders welcome before registration, and best-effort deletes (`delete_chat` + unregister if registered) a group created before a later step fails; Bearer auth uses `secure_compare`. Extension: invalid explicit targets warn and disable polling instead of provisioning a group, legacy/`.default.json` state migration is one-time (source renamed `.migrated`), and a group arriving after shutdown is unregistered with no state written. Smoke/Elixir regression tests and docs updated.
