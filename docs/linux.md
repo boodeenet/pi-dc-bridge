@@ -34,37 +34,48 @@ MIX_ENV=prod mix release pi_dc_bridge
 sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json
 ```
 
-Run it from the repository root. `--config` points at your config (e.g.
-`~/pi-dc-bridge-config.json` as created in the README; the unquoted `~` is
-expanded by your shell before `sudo` runs) and `--release` defaults to
-`_build/prod/rel/pi_dc_bridge`.
+Run it as root. `sudo` strips environment variables, so pass overrides
+with `sudo env` (e.g. `sudo env pi_dc_bridge_user=svc_user scripts/install-linux.sh --config ~/pi-dc-bridge-config.json`)
+or run the script from a root shell. Run it from the repository root.
+`--config` points at your config (e.g. `~/pi-dc-bridge-config.json` as
+created in the README; the unquoted `~` is expanded by your shell before
+`sudo` runs) and `--release` defaults to `_build/prod/rel/pi_dc_bridge`.
 
-The script creates the service group/user and home idempotently, creates the
-release, config, log and state directories mode `0700`, copies the release
-without deleting `accounts/` or `data/`, installs the config and the cookie
-environment file only when they are missing (an existing config and cookie
-are never overwritten; an existing cookie is validated before anything
-changes), templates the bundled systemd unit from the release copy with the
-configured paths/user/group, reloads systemd, enables the service, and
-starts it. To install or update without starting the service (for example to
-review the unit first), pass `--no-start`; start it afterwards with
+The script creates the service group/user and home only when they are
+missing; existing accounts and homes are untouched (it cannot repair a pre-existing missing home —
+create/fix that home manually, or choose an existing user). When created, the config/env directory is root-owned
+`0750` (`root:$group`) holding the service-owned config file `0600` and
+the root-only `root:root` env file `0600`; release, log, `accounts/` and
+`data/` directories are `0700` and service-owned. It copies the release
+without deleting `accounts/` or `data/`, installs the config and the
+cookie environment file only when they are missing (an existing config
+and cookie are never overwritten; an existing cookie's last assignment
+is validated before anything changes), templates the bundled systemd
+unit from the release copy with the configured paths/user/group,
+reloads systemd, enables the service, and starts it. To install or
+update without starting the service (for example to review the unit
+first), pass `--no-start`; that stops an active service before updating
+files and leaves it stopped, so start it afterwards with
 `systemctl start pi_dc_bridge`.
 
-Flags (both `--flag VALUE` and `--flag=VALUE` forms work):
+Flags (both `--flag VALUE` and `--flag=VALUE` forms work; flag values
+must not start with `-`):
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--release DIR` | `_build/prod/rel/pi_dc_bridge` | Built release directory |
-| `--config PATH` | `./config.json` | Source config, installed only if the target config is missing |
-| `--no-start` | | Install/enable only; do not start the service |
+| `--config PATH` | `config.json` | Source config, installed only if the target config is missing |
+| `--no-start` | | Install/enable only; stops an active service before updating and leaves it stopped |
 | `-h`, `--help` | | Show usage |
 
-All paths and the service identity can be overridden in the environment:
+All paths and the service identity can be overridden in the environment
+(pass them via `sudo env pi_dc_bridge_user=svc_user scripts/install-linux.sh`
+because plain `sudo VAR=value …` does not keep the variables):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `pi_dc_bridge_user` | `pi_dc_bridge` | Service user |
-| `pi_dc_bridge_group` | `pi_dc_bridge` | Service group |
+| `pi_dc_bridge_group` | `$pi_dc_bridge_user` (`pi_dc_bridge` by default) | Service group |
 | `pi_dc_bridge_dir` | `/usr/local/pi_dc_bridge` | Release directory |
 | `pi_dc_bridge_config` | `/etc/pi_dc_bridge/config.json` | Config path |
 | `pi_dc_bridge_env_file` | `/etc/pi_dc_bridge/pi_dc_bridge.env` | Root-only cookie env file path |
@@ -95,7 +106,7 @@ authoritative for `RELEASE_COOKIE` (and any `PATH`/`RELEASE_DISTRIBUTION`/
 ```sh
 systemctl status pi_dc_bridge
 journalctl -u pi_dc_bridge -n 100 --no-pager
-tail -f /var/log/pi_dc_bridge/bridge.log
+sudo tail -f /var/log/pi_dc_bridge/bridge.log
 curl -sS http://127.0.0.1:4567/health
 ```
 
@@ -114,9 +125,10 @@ release boots) go to the journal/stderr, not to `bridge.log`, so check
 Update by building a new release and re-running the installer; there is no
 separate update procedure. On an update the script stops an active service
 (`systemctl stop pi_dc_bridge`) before copying the new release files over the
-installation (`cp -a _build/prod/rel/pi_dc_bridge/. /usr/local/pi_dc_bridge/`),
-so the running node is not replaced under a live VM, and starts it again
-(`systemctl start pi_dc_bridge`) unless `--no-start` was passed. It preserves
+installation (`cp -Rp _build/prod/rel/pi_dc_bridge/. /usr/local/pi_dc_bridge/`),
+so the running node is not replaced under a live VM, and starts a fresh
+service (restarts a previously stopped service) with
+`systemctl start pi_dc_bridge` unless `--no-start` was passed. It preserves
 `accounts/` and `data/`, and leaves the existing
 `/etc/pi_dc_bridge/config.json` and the `RELEASE_COOKIE` in
 `/etc/pi_dc_bridge/pi_dc_bridge.env` untouched: never overwrite existing
@@ -127,7 +139,8 @@ MIX_ENV=prod mix release pi_dc_bridge
 sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json
 ```
 
-With `--no-start` an update leaves a previously running service stopped;
+With `--no-start` an update stops a previously running service and leaves
+it stopped (it does not restart a previously stopped service either);
 start it with `systemctl start pi_dc_bridge` when ready. Then re-check
 status, logs and `/health` as above. Do not re-run manual config or cookie
 install steps on update: the script's guarded config install leaves an
@@ -175,12 +188,18 @@ project (`default_cwd`) it works in:
 
 - Choose a suitable `User=` (and matching `Group=`): either keep
   `pi_dc_bridge` (created by the script with home `/var/lib/pi_dc_bridge`;
-  install `pi`/Node for that user or on a shared path) or edit
-  `User=`/`Group=` in the installed unit to an existing user that owns the
-  local `pi`/Node install (and has `pi` configured under its home), then
-  `systemctl daemon-reload`. If you change them, set `SERVICE_USER`/
-  `SERVICE_GROUP` in the manual snippets below (or `pi_dc_bridge_user`/
-  `pi_dc_bridge_group` for the script) to the same values. Make sure that
+  install `pi`/Node for that user or on a shared path) or use an existing
+  user that owns the local `pi`/Node install (and has `pi` configured
+  under its home). Prefer the `pi_dc_bridge_user`/`pi_dc_bridge_group`
+  environment variables for the script (`sudo env pi_dc_bridge_user=…
+  scripts/install-linux.sh`) or a systemd drop-in (`systemctl edit
+  pi_dc_bridge`) over editing the installed unit directly: manual edits
+  to the installed unit are overwritten on the next script rerun. If you
+  do edit the unit, do not rerun the script until you have passed the
+  same values as environment variables. Set `SERVICE_USER`/`SERVICE_GROUP`
+  in the manual snippets below (or `pi_dc_bridge_user`/`pi_dc_bridge_group`
+  for the script) to the same values, then `systemctl daemon-reload`.
+  Make sure that
   user can traverse and read/write `/usr/local/pi_dc_bridge` (including
   `accounts/` and `data/`), `/etc/pi_dc_bridge/config.json`,
   `/var/log/pi_dc_bridge`, and the project directory.
@@ -265,41 +284,50 @@ NOLOGIN="$(command -v nologin || echo /bin/false)"
 
 Create the service group/user with a real home directory
 `/var/lib/pi_dc_bridge`, so a default service user has a usable `HOME` for
-`pi`/Node config and caches. The `id … || groupadd/useradd` guards only skip
-creation when the account already exists; real failures are not swallowed.
-Alternatively, skip creation and choose an existing user that already has
-`pi`/Node configured, setting `SERVICE_USER`/`SERVICE_GROUP` (and the
-unit's `User=`/`Group=`) to that user/group:
+`pi`/Node config and caches. The `getent … || groupadd/useradd` guards
+(with `/etc/group`/`/etc/passwd` grep fallbacks) only skip creation when
+the account already exists; real failures are not swallowed, and an
+existing account/home is left untouched (a pre-existing missing home is
+not repaired). Alternatively, skip creation and choose an existing user
+that already has `pi`/Node configured, setting `SERVICE_USER`/
+`SERVICE_GROUP` (and the unit's `User=`/`Group=`) to that user/group:
 
 ```sh
-id -g "$SERVICE_GROUP" >/dev/null 2>&1 || groupadd --system "$SERVICE_GROUP"
-id -u "$SERVICE_USER" >/dev/null 2>&1 || \
+group_exists() { getent group "$SERVICE_GROUP" >/dev/null 2>&1 || grep -q "^${SERVICE_GROUP}:" /etc/group; }
+user_exists() { getent passwd "$SERVICE_USER" >/dev/null 2>&1 || grep -q "^${SERVICE_USER}:" /etc/passwd; }
+if ! group_exists; then groupadd --system "$SERVICE_GROUP"; fi
+if ! user_exists; then
   useradd --system --gid "$SERVICE_GROUP" --create-home \
     --home-dir /var/lib/pi_dc_bridge --shell "$NOLOGIN" "$SERVICE_USER"
+  chmod 700 /var/lib/pi_dc_bridge
+fi
 ```
 
-Create the release, config, log and state directories mode `0700` owned by
+Create the directories: the config/env directory is root-owned `0750`
+(`root:$SERVICE_GROUP`, so the service user — via its group — can
+traverse it without the directory itself being service-writable),
+while the release, log and state directories are mode `0700` owned by
 the service user. `accounts/` holds the Delta Chat account database and
 `data/` holds bridge state such as `account.id`; if they were world-readable
 (or group/other-readable), other local users could read a database that
 contains account secrets/keys, so keep them `0700`:
 
 ```sh
+install -d -m 750 -o root -g "$SERVICE_GROUP" /etc/pi_dc_bridge
 install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_GROUP" \
-  /usr/local/pi_dc_bridge /etc/pi_dc_bridge
+  /usr/local/pi_dc_bridge /var/log/pi_dc_bridge
 install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_GROUP" \
-  /usr/local/pi_dc_bridge/accounts /usr/local/pi_dc_bridge/data \
-  /var/log/pi_dc_bridge
+  /usr/local/pi_dc_bridge/accounts /usr/local/pi_dc_bridge/data
 ```
 
 Copy the release into place. Do not delete the destination first:
 `accounts/` (the Delta Chat account database, relative to the stable
 `WorkingDirectory`) and `data/` under `/usr/local/pi_dc_bridge` must be
-preserved across updates, and `cp -a` of the release contents over the
+preserved across updates, and `cp -Rp` of the release contents over the
 existing directory leaves them in place:
 
 ```sh
-cp -a _build/prod/rel/pi_dc_bridge/. /usr/local/pi_dc_bridge/
+cp -Rp _build/prod/rel/pi_dc_bridge/. /usr/local/pi_dc_bridge/
 chown -R "$SERVICE_USER:$SERVICE_GROUP" /usr/local/pi_dc_bridge
 chmod 700 /usr/local/pi_dc_bridge/accounts /usr/local/pi_dc_bridge/data
 ```
@@ -323,10 +351,10 @@ started — the unit deliberately uses a plain path (no `-` prefix), so a
 missing file fails fast instead of starting without the cookie. Generate a
 cookie if you do not already have one, and never overwrite an existing
 cookie on update (the running node and `bin/pi_dc_bridge stop` must keep
-using the same cookie). An existing file is validated to contain a non-empty
-`^RELEASE_COOKIE=` line, so a missing/empty cookie (which would silently
-fall back to the release `releases/COOKIE` and change across updates) fails
-the install instead:
+using the same cookie). An existing file is validated by its last
+`RELEASE_COOKIE=` assignment, which must be non-empty and contain no
+whitespace, so a missing/empty cookie (which would silently fall back to
+the release `releases/COOKIE` and change across updates) fails the install:
 
 ```sh
 # Only if the file does not exist yet — never overwrite an existing cookie:
@@ -336,15 +364,21 @@ if [ ! -f /etc/pi_dc_bridge/pi_dc_bridge.env ]; then
   ( umask 077; printf 'RELEASE_COOKIE=%s\n' "$COOKIE" > /etc/pi_dc_bridge/pi_dc_bridge.env )
 fi
 chmod 600 /etc/pi_dc_bridge/pi_dc_bridge.env
-grep -q '^RELEASE_COOKIE=.' /etc/pi_dc_bridge/pi_dc_bridge.env || \
-  { echo "missing or empty RELEASE_COOKIE in /etc/pi_dc_bridge/pi_dc_bridge.env" >&2; exit 1; }
+LAST_COOKIE="$(grep '^RELEASE_COOKIE=' /etc/pi_dc_bridge/pi_dc_bridge.env | tail -n 1 || true)"
+case "$LAST_COOKIE" in RELEASE_COOKIE=*) COOKIE_VALUE="${LAST_COOKIE#RELEASE_COOKIE=}" ;; *) COOKIE_VALUE="" ;; esac
+if [ -z "$COOKIE_VALUE" ] || printf '%s' "$COOKIE_VALUE" | grep -q '[[:space:]]'; then
+  echo "missing or empty RELEASE_COOKIE in /etc/pi_dc_bridge/pi_dc_bridge.env: add RELEASE_COOKIE=<value> as the last assignment or remove the file" >&2; exit 1
+fi
 ```
 
 The environment file is plain `KEY=VALUE` lines (no `export`, no shell
 quoting). It holds `RELEASE_COOKIE=...` and any optional overrides such as
 `PATH=...` (see "Local `pi`, Node, and service user" above).
 
-Install the bundled unit and enable/start the service:
+Install the bundled unit and enable/start the service (manual unit edits
+are overwritten if you later rerun `scripts/install-linux.sh`; use the
+script's `pi_dc_bridge_user`/`pi_dc_bridge_group` env vars or a
+`systemctl edit pi_dc_bridge` drop-in for lasting changes instead):
 
 ```sh
 install -m 644 \
@@ -368,15 +402,18 @@ SERVICE_USER=pi_dc_bridge
 SERVICE_GROUP=pi_dc_bridge
 MIX_ENV=prod mix release pi_dc_bridge
 systemctl stop pi_dc_bridge
-cp -a _build/prod/rel/pi_dc_bridge/. /usr/local/pi_dc_bridge/
+cp -Rp _build/prod/rel/pi_dc_bridge/. /usr/local/pi_dc_bridge/
 install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_GROUP" \
   /usr/local/pi_dc_bridge/accounts /usr/local/pi_dc_bridge/data \
   /var/log/pi_dc_bridge
 chown -R "$SERVICE_USER:$SERVICE_GROUP" /usr/local/pi_dc_bridge
 chmod 700 /usr/local/pi_dc_bridge/accounts /usr/local/pi_dc_bridge/data \
   /var/log/pi_dc_bridge
-grep -q '^RELEASE_COOKIE=.' /etc/pi_dc_bridge/pi_dc_bridge.env || \
-  { echo "missing or empty RELEASE_COOKIE in /etc/pi_dc_bridge/pi_dc_bridge.env" >&2; exit 1; }
+LAST_COOKIE="$(grep '^RELEASE_COOKIE=' /etc/pi_dc_bridge/pi_dc_bridge.env | tail -n 1 || true)"
+case "$LAST_COOKIE" in RELEASE_COOKIE=*) COOKIE_VALUE="${LAST_COOKIE#RELEASE_COOKIE=}" ;; *) COOKIE_VALUE="" ;; esac
+if [ -z "$COOKIE_VALUE" ] || printf '%s' "$COOKIE_VALUE" | grep -q '[[:space:]]'; then
+  echo "missing or empty RELEASE_COOKIE in /etc/pi_dc_bridge/pi_dc_bridge.env: add RELEASE_COOKIE=<value> as the last assignment or remove the file" >&2; exit 1
+fi
 install -m 644 \
   _build/prod/rel/pi_dc_bridge/etc/systemd/system/pi_dc_bridge.service \
   /etc/systemd/system/pi_dc_bridge.service
@@ -392,15 +429,19 @@ place, and an existing cookie is validated, never regenerated.
 
 ## Manual equivalent
 
-Without systemd, run as root (so the root-only env file can be read), load
-the env file into the shell, fail if the cookie is empty, then start from
-the stable release directory:
+Without systemd, run the shell as root (so the root-only env file can be
+read), load the env file into the shell, fail if the cookie is empty,
+then run the bridge as the service user (not as root) from the stable
+release directory, e.g. via `runuser` (or `su -s /bin/sh <user> -c …`):
 
 ```sh
+SERVICE_USER=pi_dc_bridge
 set -a; . /etc/pi_dc_bridge/pi_dc_bridge.env; set +a
 [ -n "${RELEASE_COOKIE:-}" ] || { echo "RELEASE_COOKIE is empty" >&2; exit 1; }
 cd /usr/local/pi_dc_bridge
-PI_DC_CONFIG=/etc/pi_dc_bridge/config.json \
-LOG_FILE=/var/log/pi_dc_bridge/bridge.log \
-bin/pi_dc_bridge start
+runuser -u "$SERVICE_USER" -- env \
+  PI_DC_CONFIG=/etc/pi_dc_bridge/config.json \
+  LOG_FILE=/var/log/pi_dc_bridge/bridge.log \
+  HOME=/var/lib/pi_dc_bridge \
+  bin/pi_dc_bridge start
 ```

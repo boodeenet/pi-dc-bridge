@@ -32,6 +32,13 @@ defmodule PiDcBridge.SystemdUnitTest do
     content |> section_after(heading) |> String.split("\n## ", parts: 2) |> hd()
   end
 
+  defp idx(content, needle) do
+    case :binary.match(content, needle) do
+      {i, _} -> i
+      :nomatch -> flunk("missing: #{inspect(needle)}")
+    end
+  end
+
   test "systemd unit exists with neutral user/paths and required settings" do
     assert File.exists?(@unit)
     content = File.read!(@unit)
@@ -132,10 +139,11 @@ defmodule PiDcBridge.SystemdUnitTest do
           "shadow-utils",
           "coreutils",
           "openssl",
-          "`id … || groupadd/useradd`",
+          "`getent … || groupadd/useradd`",
           "NOLOGIN=\"$(command -v nologin || echo /bin/false)\"",
-          "id -g \"$SERVICE_GROUP\" >/dev/null 2>&1 || groupadd --system \"$SERVICE_GROUP\"",
-          "id -u \"$SERVICE_USER\" >/dev/null 2>&1 ||",
+          "group_exists() { getent group",
+          "user_exists() { getent passwd",
+          "sudo env pi_dc_bridge_user=",
           "non-systemd or non-shadow-utils",
           "existing `User=`",
           # Locked-down accounts/data/log directories.
@@ -164,7 +172,13 @@ defmodule PiDcBridge.SystemdUnitTest do
           "[ -n \"$COOKIE\" ]",
           "( umask 077; printf 'RELEASE_COOKIE=%s\\n' \"$COOKIE\" > /etc/pi_dc_bridge/pi_dc_bridge.env )",
           "chmod 600 /etc/pi_dc_bridge/pi_dc_bridge.env",
-          "grep -q '^RELEASE_COOKIE=.' /etc/pi_dc_bridge/pi_dc_bridge.env",
+          "grep '^RELEASE_COOKIE=' /etc/pi_dc_bridge/pi_dc_bridge.env | tail -n 1",
+          "add RELEASE_COOKIE=<value> as the last assignment or remove the file",
+          "install -d -m 750 -o root -g \"$SERVICE_GROUP\" /etc/pi_dc_bridge",
+          "root-owned `0750`",
+          "sudo tail -f /var/log/pi_dc_bridge/bridge.log",
+          "cannot repair a pre-existing missing home",
+          "are overwritten on the next script rerun",
           # Stable accounts/data, never overwriting config/cookie on update.
           "accounts/",
           "data/",
@@ -212,7 +226,9 @@ defmodule PiDcBridge.SystemdUnitTest do
           # Manual equivalent: root, source env file, fail on empty cookie.
           "Run as root",
           "set -a; . /etc/pi_dc_bridge/pi_dc_bridge.env; set +a",
-          "[ -n \"${RELEASE_COOKIE:-}\" ]"
+          "[ -n \"${RELEASE_COOKIE:-}\" ]",
+          "runuser -u \"$SERVICE_USER\" -- env",
+          "su -s /bin/sh"
         ] do
       assert docs =~ needle, "docs/linux.md is missing: #{inspect(needle)}"
     end
@@ -225,14 +241,15 @@ defmodule PiDcBridge.SystemdUnitTest do
     assert update =~ "scripts/install-linux.sh"
     assert update =~ "MIX_ENV=prod mix release pi_dc_bridge"
     assert update =~ "--no-start"
-    build_idx = :binary.match(update, "MIX_ENV=prod mix release pi_dc_bridge") |> elem(0)
-    script_idx = :binary.match(update, "sudo scripts/install-linux.sh") |> elem(0)
+    build_idx = idx(update, "MIX_ENV=prod mix release pi_dc_bridge")
+    script_idx = idx(update, "sudo scripts/install-linux.sh")
     assert build_idx < script_idx
-    stop_idx = :binary.match(update, "systemctl stop pi_dc_bridge") |> elem(0)
-    copy_idx = :binary.match(update, "cp -a _build/prod/rel/pi_dc_bridge/.") |> elem(0)
-    start_idx = :binary.match(update, "systemctl start pi_dc_bridge") |> elem(0)
+    stop_idx = idx(update, "systemctl stop pi_dc_bridge")
+    copy_idx = idx(update, "cp -Rp _build/prod/rel/pi_dc_bridge/.")
+    start_idx = idx(update, "systemctl start pi_dc_bridge")
     assert stop_idx < copy_idx
     assert copy_idx < start_idx
+    assert update =~ "restarts a previously stopped service"
     assert update =~ "never overwrite existing\nconfig or cookie on update"
 
     # No distro package assumptions.
@@ -255,5 +272,15 @@ defmodule PiDcBridge.SystemdUnitTest do
     assert readme =~ "only falls back to `releases/COOKIE` for"
     assert readme =~ "`RELEASE_COOKIE` when `RELEASE_COOKIE` is unset"
     assert readme =~ "`/etc/pi_dc_bridge/pi_dc_bridge.env`\nis authoritative for `RELEASE_COOKIE`"
+    # Installer mention scoped to the new paragraph that links the
+    # Linux docs (not just anywhere in the README).
+    paragraph =
+      readme
+      |> String.split("\n\n")
+      |> Enum.find(&String.contains?(&1, "Platform-specific service instructions"))
+
+    assert paragraph =~ "scripts/install-linux.sh"
+    assert paragraph =~ "sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json"
+    assert paragraph =~ "[docs/linux.md](docs/linux.md)"
   end
 end
