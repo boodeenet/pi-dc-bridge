@@ -168,10 +168,13 @@ deduplicates entries, and rejects invalid entries with
 restart. Unknown top-level keys are ignored. The pi extension can also register
 its mapped target at runtime with `POST /inbox/register`, so editing the bridge
 config is not required for a live session. Runtime registrations expire after
-5 minutes without refresh and are persisted per session to
-`<data_dir>/external_registrations.json` (mode `0600`, format v2 nested by
-session; the pre-session integer-expiry format migrates to the `default`
-session on load), so unexpired registrations survive a bridge restart. Static `external_chat_ids` /
+5 minutes without refresh and are persisted flat (per chat id / address, no
+session nesting) to
+`<data_dir>/external_registrations.json` (mode `0600`, format v2:
+`{"version":2,"chat_ids":{"<id>":<expiry_ms>},"addresses":{"<addr>":<expiry_ms>}}`;
+legacy v2 session-nested and pre-session integer formats migrate on load to
+the maximum unexpired expiry), so unexpired registrations survive a bridge
+restart. Static `external_chat_ids` /
 `external_chat_addresses` remain the fallback for the first start before the
 extension has ever registered, or after a registration has expired. On first
 run the bridge creates an account, calls
@@ -219,18 +222,10 @@ are ignored.
   from a sender address in `external_chat_addresses`, or for a target
   registered at runtime by the pi extension are marked seen and pushed into a
   bounded in-memory inbox keyed by the actual chat id instead of starting a
-  `Chat`, pi port or session. Several named pi sessions can share one chat:
-  `@<session> <text>` routes the stripped text to that session's queue,
-  `/sessions` replies with the active session list, unprefixed text routes
-  only when exactly one session is active (otherwise the bridge replies
-  listing the sessions, without guessing, and pushes nothing), and unknown
-  sessions get a clear reply. The legacy unnamed session displays as
-  `default` and can be addressed with `@default`; static external entries
-  are only a fallback `default` when no runtime session is registered for
-  the chat/address — once a runtime session registers, only the runtime
-  sessions are active (register `default` explicitly to keep legacy
-  routing alongside named sessions). Runtime registrations are per session, have a
-  5 minute TTL, refresh on extension polls, persist in
+  `Chat`, pi port or session. There is one Delta Chat chat/group per external
+  pi session, so allowlisted text for an external chat is pushed directly to
+  that chat id's single inbox queue — `@foo ...` and `/sessions` sent in the
+  chat are ordinary text. Runtime registrations have a   5 minute TTL, refresh on extension polls, persist in
   `data_dir/external_registrations.json`, and are removed on extension
   shutdown (or expire if pi dies). External
   messages with attachments are not pushed to the inbox; the bridge replies
@@ -371,12 +366,14 @@ Configure the extension with env vars or an untracked local JSON file
 ```sh
 export DELTACHAT_BRIDGE_URL=http://127.0.0.1:4567
 export DELTACHAT_BRIDGE_TOKEN=change-me        # optional
-export DELTACHAT_BRIDGE_CHAT_ADDRESS=alice@example.org  # mapped sender address (preferred)
+# Optional mapped target: an explicit address/chat id keeps the legacy
+# fixed-target behavior; omit both to auto-provision one group per pi session.
+# export DELTACHAT_BRIDGE_CHAT_ADDRESS=alice@example.org  # mapped sender address (preferred)
 # or: export DELTACHAT_BRIDGE_CHAT_ID=43        # mapped Delta Chat chat id (fallback)
 export DELTACHAT_BRIDGE_NOTIFY=low             # high, low (default), none
 export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
-# export DELTACHAT_BRIDGE_SESSION=work       # optional named session ([a-z0-9._-]{1,32}); unset = legacy default
-# export DELTACHAT_BRIDGE_STATE=~/.pi/agent/deltachat-bridge-state.work.json  # persisted inbox cursor (default is per-session)
+# export DELTACHAT_BRIDGE_GROUP_NAME=my-project  # optional group name override for auto-provisioning
+# export DELTACHAT_BRIDGE_STATE=~/.pi/agent/my-state.json  # persisted cursor+group (default is per pi session id)
 ```
 
 ```json
@@ -384,7 +381,7 @@ export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
   "url": "http://127.0.0.1:4567",
   "token": "change-me",
   "address": "alice@example.org",
-  "session": "work",
+  "group_name": "my-project",
   "poll_ms": 2000,
   "notify": "low",
   "long_run_ms": 60000
@@ -394,15 +391,16 @@ export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
 The file may also use `chat_address` or `chatAddress` for the address, or
 `chat_id` instead of an address. Environment variables take precedence over
 the file, and within either source an address wins over a chat id; the
-`PI_DC_BRIDGE_CHAT_ADDRESS` / `PI_DC_BRIDGE_CHAT_ID` aliases work too. The
-optional session name uses the file keys `session` / `session_name` /
-`sessionName` or `DELTACHAT_BRIDGE_SESSION` / `PI_DC_BRIDGE_SESSION`
-(trimmed/lowercased `[a-z0-9._-]{1,32}`; invalid names warn and fall back
-to legacy mode). With a session configured, the extension sends it on
-every inbox/register/unregister/send request; `/send` replies (including
-terminal notifications) are tagged `[session] ` by the bridge before
-truncation. Without one, no `session` field is sent and behavior is the
-legacy single-session (`default`) one. When
+`PI_DC_BRIDGE_CHAT_ADDRESS` / `PI_DC_BRIDGE_CHAT_ID` aliases work too. The target (`address`/`chat_id`) is optional: with a bridge URL but no
+explicit target the extension obtains or reuses its own Delta Chat group via
+`POST /sessions` (see below), storing the group chat id and inbox cursor
+together in its state file. The group name resolves as: configured
+`DELTACHAT_BRIDGE_GROUP_NAME`/`PI_DC_BRIDGE_GROUP_NAME` env or
+`group_name`/`groupName` file override (trimmed, blank ignored) > pi session
+name (`sessionManager.getSessionName()`) > cwd basename > `"pi"`, clamped to
+64 chars. No per-session bridge configuration is needed: the bridge creates
+the group with all allowlisted-address contacts as members.
+When
 address-targeted, the extension polls `/inbox?address=...` and replies with
 `POST /send {"address": ..., "text": ...}`; otherwise it uses the `chat_id`
 forms. After the first successful poll the extension calls
@@ -418,16 +416,23 @@ registration has expired.
 Keep the local config private and untracked; the token is never logged or
 committed. The extension polls `/inbox` on the configured interval, advances
 `after` only after a successful injection, and resets its cursor when the
-inbox `epoch` changes after a bridge restart. The per-target epoch/`after`
-cursor is persisted to an atomic mode-`0600` state file (default
-`~/.pi/agent/deltachat-bridge-state.<session>.json` — `default` for legacy
-sessions — override with `DELTACHAT_BRIDGE_STATE` / `PI_DC_BRIDGE_STATE`,
-never containing the token), keyed by target plus `|<session>`. The default
-per-session state files are safe for concurrent sessions, while an explicit
-shared `DELTACHAT_BRIDGE_STATE` path is only safe for sequential use (each
-process writes its whole in-memory map) — give concurrent processes distinct
-paths. An existing legacy `deltachat-bridge-state.json` is migrated once to
-the per-session default file. A reload with the same epoch resumes instead of
+inbox `epoch` changes after a bridge restart. The per-target (or auto-group) epoch/`after` cursor — plus the provisioned
+group `chat_id`/`name` in group mode — is persisted to an atomic mode-`0600`
+state file (default `~/.pi/agent/deltachat-bridge-state.<pi-session-id>.json`,
+where the id comes from `sessionManager.getSessionId()` sanitized for use in
+a filename, falling back to `default`; override with
+`DELTACHAT_BRIDGE_STATE` / `PI_DC_BRIDGE_STATE`, never containing the token).
+State schema v2 keys explicit targets by `address:<addr>` / `chat_id:<id>`
+and stores the auto-provisioned group under `group` (and a `group` target
+entry) with its cursor. The default per-pi-session state files are safe for
+concurrent sessions (a new pi session id gets a new state file and therefore
+a new group; reload/resume with the same id reuses the stored group and
+cursor), while an explicit shared `DELTACHAT_BRIDGE_STATE` path is only safe
+for sequential use (each process writes its whole in-memory map) — give
+concurrent processes distinct paths. An existing legacy
+`deltachat-bridge-state.json` (v1, keys optionally suffixed `|<session>`) is
+migrated once into the new per-pi-session default file, stripping suffixes.
+A reload with the same epoch resumes instead of
 reinjecting seen messages, while an epoch change still refetches from `0`;
 missing or malformed state is ignored safely. Incoming text is injected with
 `pi.sendUserMessage(text, { deliverAs: "steer" })`, so it starts a turn when
@@ -449,8 +454,8 @@ secrets. Repeated identical poll failures are suppressed until polling
 recovers, so a long outage does not spam the terminal.
 
 Isolated smoke test (fake control API and fake pi, no real Delta Chat/model;
-includes extension-reload cursor persistence and named-session wiring,
-per-session state files, and legacy state migration):
+includes extension-reload cursor persistence, group auto-provision/reuse,
+group-name precedence, per-pi-session state files, and legacy state migration):
 
 ```sh
 node scripts/extension_smoke.mjs
@@ -488,7 +493,8 @@ curl -sS http://127.0.0.1:9100/metrics
 must be in the allowlist: numeric chat ids only when that id is allowlisted or
 the chat is a single (`chatType`) chat whose contact address is allowlisted;
 addresses only when listed in the allowlist and known as a contact. Groups are
-rejected unless their numeric chat id is explicitly allowlisted. Supplying
+permitted when every non-self member is allowlisted (at least one member),
+or when their numeric chat id is explicitly allowlisted. Supplying
 both `chat_id` and `address` to `/send` is rejected as ambiguous (`400`).
 Outbound text longer than `max_reply_chars` is truncated (with a
 `… (truncated)` suffix) before sending, and log/telemetry `chars`
