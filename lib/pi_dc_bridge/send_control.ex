@@ -10,7 +10,7 @@ defmodule PiDcBridge.SendControl do
   use GenServer
   require Logger
 
-  alias PiDcBridge.{Config, DCClient, Inbox, Json, Session, Telemetry}
+  alias PiDcBridge.{Config, DCClient, Inbox, Json, Telemetry}
 
   @max_request_bytes 64 * 1024
 
@@ -241,10 +241,9 @@ defmodule PiDcBridge.SendControl do
   defp dispatch("POST", "/inbox/register", headers, body, _dc, config, inbox) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
-         {:ok, session} <- parse_session_param(payload),
          {:ok, target} <- parse_register_target(payload),
-         :ok <- register_external(inbox, target, session || Session.default()) do
-      {200, target_response(target, session || Session.default())}
+         :ok <- register_external(inbox, target) do
+      {200, target_response(target)}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
     end
@@ -253,10 +252,22 @@ defmodule PiDcBridge.SendControl do
   defp dispatch("POST", "/inbox/unregister", headers, body, _dc, config, inbox) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
-         {:ok, session} <- parse_session_param(payload),
          {:ok, target} <- parse_register_target(payload),
-         :ok <- unregister_external(inbox, target, session || Session.default()) do
-      {200, target_response(target, session || Session.default())}
+         :ok <- unregister_external(inbox, target) do
+      {200, target_response(target)}
+    else
+      {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
+    end
+  end
+
+  defp dispatch("POST", "/sessions", headers, body, dc, config, inbox) do
+    with :ok <- authorize(headers, config),
+         {:ok, payload} <- decode_payload(body),
+         {:ok, name} <- parse_group_name(payload),
+         {:ok, chat_id, join_qr} <- create_group_session(dc, config, inbox, name) do
+      response = %{"ok" => true, "chat_id" => chat_id, "name" => name}
+      response = if join_qr, do: Map.put(response, "join_qr", join_qr), else: response
+      {200, response}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
     end
@@ -265,32 +276,19 @@ defmodule PiDcBridge.SendControl do
   defp dispatch("POST", "/send", headers, body, dc, config, _inbox) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
-         {:ok, session} <- parse_session_param(payload),
          {:ok, text, file_info} <- validate_send(payload, config),
-         text = prefix_session_text(text, session),
          text = truncate_send_text(text, config),
          {:ok, chat_id} <- resolve_target(payload, dc, config),
          {:ok, msg_id} <- send_message(dc, chat_id, text, file_info, config) do
       response = %{"ok" => true, "chat_id" => chat_id, "message_id" => msg_id}
 
       response =
-        cond do
-          file_info && session ->
-            response
-            |> Map.put("filename", file_info.filename)
-            |> Map.put("bytes", file_info.bytes)
-            |> Map.put("session", session)
-
-          file_info ->
-            response
-            |> Map.put("filename", file_info.filename)
-            |> Map.put("bytes", file_info.bytes)
-
-          session ->
-            Map.put(response, "session", session)
-
-          true ->
-            response
+        if file_info do
+          response
+          |> Map.put("filename", file_info.filename)
+          |> Map.put("bytes", file_info.bytes)
+        else
+          response
         end
 
       {200, response}
@@ -306,11 +304,9 @@ defmodule PiDcBridge.SendControl do
   defp handle_inbox_query(query, headers, dc, config, inbox) do
     with :ok <- authorize(headers, config),
          {:ok, params} <- parse_query(query),
-         {:ok, session} <- parse_session_param(params),
          {:ok, target} <- parse_inbox_target(params),
          {:ok, after_seq} <- parse_after_param(params),
-         {:ok, response} <-
-           fetch_inbox(inbox, dc, target, after_seq, session || Session.default()) do
+         {:ok, response} <- fetch_inbox(inbox, dc, target, after_seq) do
       {200, response}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
@@ -355,15 +351,7 @@ defmodule PiDcBridge.SendControl do
 
   defp parse_address_param(_value), do: {:error, 400, "invalid address"}
 
-  defp valid_inbox_address?(address) do
-    case String.split(address, "@") do
-      [local, domain] ->
-        local != "" and domain != "" and not String.contains?(address, [" ", "\t"])
-
-      _ ->
-        false
-    end
-  end
+  defp valid_inbox_address?(address), do: Config.valid_address?(address)
 
   defp parse_query(""), do: {:ok, %{}}
 
@@ -416,45 +404,208 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp target_response({:chat_id, chat_id}, session),
-    do: %{"ok" => true, "chat_id" => chat_id, "session" => session}
+  defp target_response({:chat_id, chat_id}),
+    do: %{"ok" => true, "chat_id" => chat_id}
 
-  defp target_response({:address, address}, session),
-    do: %{"ok" => true, "address" => address, "session" => session}
+  defp target_response({:address, address}),
+    do: %{"ok" => true, "address" => address}
 
-  # Absent `session` is legacy (`nil`); present-but-blank/invalid (including
-  # an explicit JSON `null`, which decodes to `nil`) is a 400. Query params
-  # are always strings, so `?session=` arrives as `""` and is likewise 400;
-  # only a genuinely absent key stays legacy.
-  defp parse_session_param(params) when is_map(params) do
-    cond do
-      not Map.has_key?(params, "session") ->
-        {:ok, nil}
+  defp parse_group_name(payload) do
+    case Map.fetch(payload, "name") do
+      :error ->
+        {:ok, "pi"}
 
-      is_nil(Map.get(params, "session")) ->
-        {:error, 400, "invalid session"}
+      {:ok, nil} ->
+        {:ok, "pi"}
 
-      true ->
-        case Session.parse_optional(Map.get(params, "session")) do
-          {:ok, session} -> {:ok, session}
-          :error -> {:error, 400, "invalid session"}
+      {:ok, value} when is_binary(value) ->
+        trimmed = String.trim(value)
+
+        cond do
+          trimmed == "" -> {:error, 400, "invalid name"}
+          String.length(trimmed) > 64 -> {:error, 400, "invalid name"}
+          Regex.match?(~r/[\x00-\x1f\x7f]/, trimmed) -> {:error, 400, "invalid name"}
+          true -> {:ok, trimmed}
         end
+
+      {:ok, _value} ->
+        {:error, 400, "invalid name"}
     end
   end
 
-  defp parse_session_param(_params), do: {:error, 400, "invalid session"}
+  defp create_group_session(dc, config, inbox, name) do
+    addresses = Config.allowlisted_addresses(config)
 
-  defp prefix_session_text(text, session) when is_binary(text) and not is_nil(session) do
-    if String.trim(text) == "", do: text, else: "[" <> session <> "] " <> text
+    if addresses == [] do
+      {:error, 400, "no allowlisted address"}
+    else
+      with {:ok, account_id} <- current_account(dc),
+           {:ok, contact_ids} <- resolve_addable_contacts(dc, account_id, addresses) do
+        case create_group(dc, account_id, name) do
+          {:ok, chat_id} ->
+            provision_group(dc, inbox, account_id, chat_id, contact_ids, name)
+
+          {:error, _status, _message} = error ->
+            error
+        end
+      end
+    end
   end
 
-  defp prefix_session_text(text, _session), do: text
+  # Steps after group creation, in order: add contacts -> QR -> invite
+  # availability check -> send welcome/promote -> register inbox -> respond.
+  # Any failure after the group exists triggers best-effort cleanup of the
+  # created group before the 500 is returned, so no orphaned group (or TTL
+  # inbox registration for it) is left behind.
+  defp provision_group(dc, inbox, account_id, chat_id, contact_ids, name) do
+    {result, registered?} =
+      try do
+        provision_group_steps(dc, inbox, account_id, chat_id, contact_ids, name)
+      rescue
+        _ -> {{:error, 500, "deltachat account not ready"}, false}
+      catch
+        _kind, _reason -> {{:error, 500, "deltachat account not ready"}, false}
+      end
 
-  defp register_external(inbox, target, session) do
+    case result do
+      {:ok, _chat_id, _join_qr} = ok ->
+        ok
+
+      {:error, _status, _message} = error ->
+        cleanup_created_group(dc, inbox, account_id, chat_id, registered?)
+        error
+    end
+  end
+
+  defp provision_group_steps(dc, inbox, account_id, chat_id, contact_ids, name) do
+    with :ok <- add_contacts_to_group(dc, account_id, chat_id, contact_ids),
+         join_qr <- group_join_qr(dc, account_id, chat_id),
+         :ok <- ensure_invite_available(contact_ids, join_qr),
+         :ok <- send_welcome(dc, account_id, chat_id, name) do
+      case register_group_inbox(inbox, chat_id) do
+        :ok -> {{:ok, chat_id, join_qr}, true}
+        {:error, _status, _message} = error -> {error, false}
+      end
+    else
+      {:error, _status, _message} = error -> {error, false}
+    end
+  end
+
+  defp cleanup_created_group(dc, inbox, account_id, chat_id, registered?) do
+    if registered? do
+      try do
+        Inbox.unregister(inbox, {:chat_id, chat_id})
+      catch
+        _kind, _reason -> :ok
+      end
+    end
+
     try do
-      case Inbox.register(inbox, target, session) do
+      DCClient.delete_chat(dc, account_id, chat_id)
+    catch
+      _kind, _reason -> :ok
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  # Modern Delta Chat core only allows key-contacts in encrypted groups;
+  # contacts freshly created by address are not key-contacts and adding them
+  # fails. So never create contacts here: look up allowlisted addresses,
+  # keep existing contacts that are key-contacts (or whose `isKeyContact`
+  # field is absent, for older cores), and skip missing/non-key contacts.
+  # Skipped members can join via the returned SecureJoin QR code, or become
+  # key-contacts first by exchanging a 1:1 message with the bot.
+  defp resolve_addable_contacts(dc, account_id, addresses) do
+    addresses
+    |> Enum.reduce_while({:ok, []}, fn address, {:ok, acc} ->
+      case DCClient.lookup_contact_id_by_addr(dc, account_id, address) do
+        {:ok, id} when is_integer(id) and id > 0 ->
+          case addable_contact?(dc, account_id, id) do
+            {:ok, true} -> {:cont, {:ok, acc ++ [id]}}
+            {:ok, false} -> {:cont, {:ok, acc}}
+            {:error, _status, _message} = error -> {:halt, error}
+          end
+
+        {:ok, _missing} ->
+          {:cont, {:ok, acc}}
+
+        {:error, _reason} ->
+          {:halt, {:error, 500, "deltachat account not ready"}}
+      end
+    end)
+  end
+
+  # A get_contact RPC error is an explicit failure (halt 500 by the
+  # caller), not a silently skipped contact. Missing contacts are already
+  # skipped at lookup; an existing non-key contact returns {:ok, false}.
+  defp addable_contact?(dc, account_id, contact_id) do
+    case DCClient.get_contact(dc, account_id, contact_id) do
+      {:ok, %{} = contact} -> {:ok, Map.get(contact, "isKeyContact") != false}
+      _ -> {:error, 500, "deltachat account not ready"}
+    end
+  end
+
+  defp group_join_qr(dc, account_id, chat_id) do
+    case DCClient.get_chat_securejoin_qr_code(dc, account_id, chat_id) do
+      {:ok, qr} when is_binary(qr) ->
+        if String.trim(qr) == "", do: nil, else: qr
+
+      _ ->
+        nil
+    end
+  end
+
+  # With at least one addable member a QR failure is non-fatal (the group is
+  # already usable); with none, the QR is the only invite path, so failing
+  # to generate one makes the provisioning request fail.
+  defp ensure_invite_available([], nil), do: {:error, 500, "group invite unavailable"}
+  defp ensure_invite_available(_contact_ids, _join_qr), do: :ok
+
+  defp create_group(dc, account_id, name) do
+    case DCClient.create_group_chat(dc, account_id, name, false) do
+      {:ok, id} when is_integer(id) and id > 0 -> {:ok, id}
+      _ -> {:error, 500, "deltachat account not ready"}
+    end
+  end
+
+  defp add_contacts_to_group(dc, account_id, chat_id, contact_ids) do
+    Enum.reduce_while(contact_ids, :ok, fn contact_id, :ok ->
+      case DCClient.add_contact_to_chat(dc, account_id, chat_id, contact_id) do
+        {:ok, _result} -> {:cont, :ok}
+        {:error, _reason} -> {:halt, {:error, 500, "deltachat account not ready"}}
+      end
+    end)
+  rescue
+    _ -> {:error, 500, "deltachat account not ready"}
+  end
+
+  defp register_group_inbox(inbox, chat_id) do
+    try do
+      case Inbox.register(inbox, {:chat_id, chat_id}) do
         :ok -> :ok
-        {:error, :invalid_session} -> {:error, 400, "invalid session"}
+        _ -> {:error, 500, "inbox unavailable"}
+      end
+    catch
+      _kind, _reason -> {:error, 500, "inbox unavailable"}
+    end
+  end
+
+  defp send_welcome(dc, account_id, chat_id, name) do
+    text = "Welcome to #{name}. Messages here go to this pi session."
+
+    case DCClient.send_message(dc, account_id, chat_id, text) do
+      {:ok, _msg_id} -> :ok
+      _ -> {:error, 500, "send failed"}
+    end
+  end
+
+  defp register_external(inbox, target) do
+    try do
+      case Inbox.register(inbox, target) do
+        :ok -> :ok
         {:error, _reason} -> {:error, 400, "invalid target"}
       end
     catch
@@ -462,11 +613,10 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp unregister_external(inbox, target, session) do
+  defp unregister_external(inbox, target) do
     try do
-      case Inbox.unregister(inbox, target, session) do
+      case Inbox.unregister(inbox, target) do
         :ok -> :ok
-        {:error, :invalid_session} -> {:error, 400, "invalid session"}
         {:error, _reason} -> {:error, 400, "invalid target"}
       end
     catch
@@ -487,28 +637,28 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp fetch_inbox(inbox, _dc, {:chat_id, chat_id}, after_seq, session) do
+  defp fetch_inbox(inbox, _dc, {:chat_id, chat_id}, after_seq) do
     try do
-      {:ok, Inbox.fetch(inbox, chat_id, after_seq, session)}
+      {:ok, Inbox.fetch(inbox, chat_id, after_seq)}
     catch
       _kind, _reason -> {:error, 500, "inbox unavailable"}
     end
   end
 
-  defp fetch_inbox(inbox, dc, {:address, address}, after_seq, session) do
+  defp fetch_inbox(inbox, dc, {:address, address}, after_seq) do
     # Existing-only resolution: polling by address must never create a chat
     # (only /send may). Before any contact/chat exists for the address we
     # return a null chat_id with an empty page so clients can keep polling.
     case resolve_existing_chat_id(dc, address) do
       nil ->
         try do
-          {:ok, %{chat_id: nil, session: session, epoch: Inbox.epoch(inbox), messages: []}}
+          {:ok, %{chat_id: nil, epoch: Inbox.epoch(inbox), messages: []}}
         catch
           _kind, _reason -> {:error, 500, "inbox unavailable"}
         end
 
       chat_id ->
-        fetch_inbox(inbox, dc, {:chat_id, chat_id}, after_seq, session)
+        fetch_inbox(inbox, dc, {:chat_id, chat_id}, after_seq)
     end
   end
 
@@ -549,8 +699,14 @@ defmodule PiDcBridge.SendControl do
     auth = headers["authorization"] || ""
     header_token = headers["x-bridge-token"] || ""
 
+    bearer_token =
+      case auth do
+        "Bearer " <> presented -> presented
+        _ -> ""
+      end
+
     cond do
-      auth == "Bearer #{token}" -> :ok
+      secure_compare(bearer_token, token) -> :ok
       secure_compare(header_token, token) -> :ok
       true -> {:error, 401, "unauthorized"}
     end
@@ -666,7 +822,7 @@ defmodule PiDcBridge.SendControl do
   defp resolve_chat_id(chat_id, dc, config) when is_integer(chat_id) do
     allowed =
       Config.allowlisted_chat_id?(config, chat_id) or
-        single_chat_address_allowlisted?(dc, chat_id, config)
+        chat_address_allowlisted?(dc, chat_id, config)
 
     if allowed do
       {:ok, chat_id}
@@ -705,16 +861,47 @@ defmodule PiDcBridge.SendControl do
 
   defp resolve_address(_address, _dc, _config), do: {:error, 400, "invalid address"}
 
-  defp single_chat_address_allowlisted?(dc, chat_id, config) do
+  # Authorization for a chat-id /send target beyond the numeric allowlist:
+  # only Single/Group/VerifiedGroup chats (case-insensitive) can qualify;
+  # every other or missing chatType (MailingList, Broadcast, unknown, ...)
+  # is denied.
+  # - Single chats: exactly one non-self contact whose address is allowlisted.
+  # - Group/VerifiedGroup chats: at least one non-self member and every
+  #   non-self member's address non-empty and allowlisted. Any
+  #   missing/non-allowlisted member or RPC failure denies.
+  defp chat_address_allowlisted?(dc, chat_id, config) do
     with {:ok, account_id} <- current_account(dc),
          {:ok, %{"chatType" => chat_type}} <-
            DCClient.get_basic_chat_info(dc, account_id, chat_id),
-         true <- is_binary(chat_type) and String.downcase(chat_type) == "single",
+         true <- is_binary(chat_type),
          {:ok, contact_ids} <- DCClient.get_chat_contacts(dc, account_id, chat_id),
-         ids when is_list(ids) <- contact_ids,
-         [contact_id] <- Enum.reject(ids, &(&1 == 1)),
-         {:ok, %{"address" => address}} <- DCClient.get_contact(dc, account_id, contact_id) do
-      Config.allowlisted?(config, address)
+         ids when is_list(ids) <- contact_ids do
+      member_ids = Enum.reject(ids, &(&1 == 1))
+      normalized_type = String.downcase(chat_type)
+      single? = normalized_type == "single"
+      allowed_type? = normalized_type in ["single", "group", "verifiedgroup"]
+
+      cond do
+        not allowed_type? ->
+          false
+
+        single? and length(member_ids) != 1 ->
+          false
+
+        member_ids == [] ->
+          false
+
+        true ->
+          Enum.all?(member_ids, fn contact_id ->
+            case DCClient.get_contact(dc, account_id, contact_id) do
+              {:ok, %{"address" => address}} when is_binary(address) ->
+                String.trim(address) != "" and Config.allowlisted?(config, address)
+
+              _ ->
+                false
+            end
+          end)
+      end
     else
       _ -> false
     end

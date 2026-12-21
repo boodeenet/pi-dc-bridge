@@ -263,6 +263,36 @@ defmodule PiDcBridge.Config do
 
   def allowlisted_chat_id?(_cfg, _chat_id), do: false
 
+  @spec valid_address?(term()) :: boolean()
+  def valid_address?(address) when is_binary(address) do
+    case String.split(address, "@") do
+      [local, domain] ->
+        local != "" and domain != "" and not Regex.match?(~r/\s/, address)
+
+      _ ->
+        false
+    end
+  end
+
+  def valid_address?(_address), do: false
+
+  @doc """
+  Allowlist entries that are email-address-shaped (excluding numeric
+  chat-id entries), normalized (trimmed/lowercased) and deduplicated,
+  in order.
+  """
+  @spec allowlisted_addresses(t()) :: [String.t()]
+  def allowlisted_addresses(%__MODULE__{allowlist: allowlist}) when is_list(allowlist) do
+    allowlist
+    |> Enum.map(fn entry ->
+      entry |> to_string() |> String.trim() |> String.downcase()
+    end)
+    |> Enum.filter(&valid_address?/1)
+    |> Enum.uniq()
+  end
+
+  def allowlisted_addresses(_cfg), do: []
+
   @spec external_chat_id?(t(), integer() | String.t() | nil) :: boolean()
   def external_chat_id?(%__MODULE__{external_chat_ids: ids}, chat_id)
       when is_list(ids) and not is_nil(chat_id) do
@@ -915,15 +945,7 @@ defmodule PiDcBridge.Config do
 
   defp normalize_external_chat_address(_token), do: :error
 
-  defp valid_external_chat_address?(address) do
-    case String.split(address, "@") do
-      [local, domain] ->
-        local != "" and domain != "" and not String.contains?(address, [" ", "\t"])
-
-      _ ->
-        false
-    end
-  end
+  defp valid_external_chat_address?(address), do: valid_address?(address)
 
   defp parse_integer(value) when is_integer(value), do: {:ok, value}
 

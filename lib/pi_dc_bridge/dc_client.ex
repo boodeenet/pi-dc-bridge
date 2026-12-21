@@ -120,6 +120,22 @@ defmodule PiDcBridge.DCClient do
     call(client, "get_chat_id_by_contact_id", [account_id, contact_id])
   end
 
+  def get_chat_securejoin_qr_code(client \\ __MODULE__, account_id, chat_id) do
+    call(client, "get_chat_securejoin_qr_code", [account_id, chat_id])
+  end
+
+  def create_group_chat(client \\ __MODULE__, account_id, name, protected? \\ false) do
+    call(client, "create_group_chat", [account_id, name, protected?])
+  end
+
+  def add_contact_to_chat(client \\ __MODULE__, account_id, chat_id, contact_id) do
+    call(client, "add_contact_to_chat", [account_id, chat_id, contact_id])
+  end
+
+  def delete_chat(client \\ __MODULE__, account_id, chat_id) do
+    call(client, "delete_chat", [account_id, chat_id])
+  end
+
   def markseen(client \\ __MODULE__, account_id, msg_ids) do
     call(client, "markseen_msgs", [account_id, List.wrap(msg_ids)])
   end

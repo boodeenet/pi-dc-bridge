@@ -350,12 +350,12 @@ defmodule PiDcBridge.InboxTest do
 
     {status, body} = post_register.(%{"chat_id" => 15}, auth)
     assert status == 200
-    assert body == %{"ok" => true, "chat_id" => 15, "session" => "default"}
+    assert body == %{"ok" => true, "chat_id" => 15}
     assert Inbox.registered_external?(inbox, 15, nil)
 
     {status, body} = post_register.(%{"address" => " Alice@Example.ORG "}, auth)
     assert status == 200
-    assert body == %{"ok" => true, "address" => "alice@example.org", "session" => "default"}
+    assert body == %{"ok" => true, "address" => "alice@example.org"}
     assert Inbox.registered_external?(inbox, nil, "alice@example.org")
 
     for payload <- [
@@ -407,13 +407,13 @@ defmodule PiDcBridge.InboxTest do
 
     {status, body} = post_unregister.(%{"chat_id" => 15}, auth)
     assert status == 200
-    assert body == %{"ok" => true, "chat_id" => 15, "session" => "default"}
+    assert body == %{"ok" => true, "chat_id" => 15}
     refute Inbox.registered_external?(inbox, 15, nil)
     assert Inbox.registered_external?(inbox, nil, "alice@example.org")
 
     {status, body} = post_unregister.(%{"address" => " Alice@Example.ORG "}, auth)
     assert status == 200
-    assert body == %{"ok" => true, "address" => "alice@example.org", "session" => "default"}
+    assert body == %{"ok" => true, "address" => "alice@example.org"}
     refute Inbox.registered_external?(inbox, nil, "alice@example.org")
 
     for payload <- [
@@ -469,131 +469,124 @@ defmodule PiDcBridge.InboxTest do
     assert status == 404
   end
 
-  test "queues are isolated per session with global monotonic seq" do
+  test "single chat queue with no session field in fetch responses" do
     inbox = start_inbox()
 
-    assert {:ok, %{seq: 1}} =
-             Inbox.push(inbox, 10, %{msg_id: 1, text: "default one", sender: "a@x"})
+    assert {:ok, %{seq: 1}} = Inbox.push(inbox, 10, %{msg_id: 1, text: "one", sender: "a@x"})
+    assert {:ok, %{seq: 2}} = Inbox.push(inbox, 10, %{msg_id: 2, text: "two", sender: "a@x"})
+    assert {:ok, %{seq: 3}} = Inbox.push(inbox, 20, %{msg_id: 3, text: "other", sender: "a@x"})
 
-    assert {:ok, %{seq: 2}} =
-             Inbox.push(inbox, 10, %{msg_id: 2, text: "work one", sender: "a@x"}, "work")
-
-    assert {:ok, %{seq: 3}} =
-             Inbox.push(inbox, 10, %{msg_id: 3, text: "work two", sender: "a@x"}, " Work ")
-
-    assert {:error, :invalid_session} =
-             Inbox.push(inbox, 10, %{msg_id: 4, text: "bad", sender: "a@x"}, "bad name!")
-
-    default_page = Inbox.fetch(inbox, 10, 0)
-    assert default_page.session == "default"
-    assert Enum.map(default_page.messages, & &1.text) == ["default one"]
-
-    work_page = Inbox.fetch(inbox, 10, 0, "work")
-    assert work_page.session == "work"
-    assert work_page.chat_id == 10
-    assert Enum.map(work_page.messages, & &1.seq) == [2, 3]
-    assert Enum.map(work_page.messages, & &1.text) == ["work one", "work two"]
-    assert Enum.map(Inbox.fetch(inbox, 10, 2, "work").messages, & &1.text) == ["work two"]
-    assert Inbox.fetch(inbox, 10, 0, "other").messages == []
+    page = Inbox.fetch(inbox, 10, 0)
+    assert page.chat_id == 10
+    refute Map.has_key?(page, :session)
+    assert Enum.map(page.messages, & &1.text) == ["one", "two"]
+    assert Enum.map(Inbox.fetch(inbox, 10, 1).messages, & &1.text) == ["two"]
+    assert Inbox.fetch(inbox, 99, 0).messages == []
   end
 
-  test "registrations are per session including expiry and active_sessions" do
-    inbox = start_inbox(registration_ttl_ms: 80)
-
-    assert :ok = Inbox.register(inbox, {:chat_id, 10})
-    assert :ok = Inbox.register(inbox, {:chat_id, 10}, "work")
-    assert :ok = Inbox.register(inbox, {:address, "alice@example.org"}, "other")
-
-    assert Inbox.registered_external?(inbox, 10, nil)
-    assert Inbox.registered_external?(inbox, 10, nil, "work")
-    assert Inbox.registered_external?(inbox, 10, nil, "default")
-    refute Inbox.registered_external?(inbox, 10, nil, "other")
-    assert Inbox.registered_external?(inbox, nil, "alice@example.org", "other")
-    refute Inbox.registered_external?(inbox, nil, "alice@example.org", "work")
-    refute Inbox.registered_external?(inbox, 10, nil, "bad name!")
-
-    assert Inbox.active_sessions(inbox, 10, "alice@example.org") == ["default", "other", "work"]
-    assert Inbox.active_sessions(inbox, 10, nil) == ["default", "work"]
-    assert Inbox.active_sessions(inbox, nil, "alice@example.org") == ["other"]
-    assert Inbox.active_sessions(inbox, 99, "bob@example.org") == []
-
-    assert {:error, :invalid_session} = Inbox.register(inbox, {:chat_id, 10}, "bad name!")
-    assert {:error, :invalid_session} = Inbox.unregister(inbox, {:chat_id, 10}, "bad name!")
-
-    assert :ok = Inbox.unregister(inbox, {:chat_id, 10}, "work")
-    refute Inbox.registered_external?(inbox, 10, nil, "work")
-    assert Inbox.registered_external?(inbox, 10, nil, "default")
-    assert Inbox.active_sessions(inbox, 10, nil) == ["default"]
-
-    # Refresh only default; work/other expire on their own TTLs.
-    Process.sleep(50)
-    assert :ok = Inbox.register(inbox, {:chat_id, 10})
-    Process.sleep(50)
-    assert Inbox.registered_external?(inbox, 10, nil, "default")
-    refute Inbox.registered_external?(inbox, nil, "alice@example.org", "other")
-    assert Inbox.active_sessions(inbox, 10, "alice@example.org") == ["default"]
-  end
-
-  test "persistence writes v2 per-session shape mode 0600 and reloads", ctx do
-    path = Path.join(ctx.tmp, "external_registrations_v2.json")
-
+  test "persistence writes flat v2 shape mode 0600 and reloads" do
+    path = Path.join(System.tmp_dir!(), "inbox-flat-#{System.unique_integer([:positive])}.json")
     inbox = start_inbox(storage_path: path, persist_interval_ms: 0)
-    assert :ok = Inbox.register(inbox, {:chat_id, 15}, "work")
     assert :ok = Inbox.register(inbox, {:chat_id, 15})
-    assert :ok = Inbox.register(inbox, {:address, "alice@example.org"}, "work")
+    assert :ok = Inbox.register(inbox, {:address, "alice@example.org"})
 
     decoded = path |> File.read!() |> Json.decode()
     assert decoded["version"] == 2
-    assert Map.keys(decoded["chat_ids"]["15"]) |> Enum.sort() == ["default", "work"]
-    assert is_integer(decoded["chat_ids"]["15"]["work"])
-    assert Map.has_key?(decoded["addresses"]["alice@example.org"], "work")
+    assert is_integer(decoded["chat_ids"]["15"])
+    assert is_integer(decoded["addresses"]["alice@example.org"])
     assert File.stat!(path).mode |> Bitwise.band(0o777) == 0o600
 
     GenServer.stop(inbox)
-
     inbox2 = start_inbox(storage_path: path, persist_interval_ms: 0)
-    assert Inbox.registered_external?(inbox2, 15, nil, "work")
-    assert Inbox.registered_external?(inbox2, 15, nil, "default")
-    assert Inbox.active_sessions(inbox2, 15, "alice@example.org") == ["default", "work"]
-
-    assert :ok = Inbox.unregister(inbox2, {:chat_id, 15}, "work")
-    refute Inbox.registered_external?(inbox2, 15, nil, "work")
-    assert Inbox.registered_external?(inbox2, 15, nil, "default")
+    assert Inbox.registered_external?(inbox2, 15, nil)
+    assert Inbox.registered_external?(inbox2, nil, "alice@example.org")
+    assert :ok = Inbox.unregister(inbox2, {:chat_id, 15})
+    refute Inbox.registered_external?(inbox2, 15, nil)
+    File.rm(path)
   end
 
-  test "legacy persistence format migrates to default session and rewrites v2", ctx do
-    path = Path.join(ctx.tmp, "external_registrations_legacy.json")
-    future = System.system_time(:millisecond) + 60_000
+  test "legacy v2 nested registrations flatten to max unexpired expiry, expired dropped, rewritten flat" do
+    path =
+      Path.join(System.tmp_dir!(), "inbox-legacy2-#{System.unique_integer([:positive])}.json")
+
+    now = System.system_time(:millisecond)
+    future = now + 60_000
+    sooner = now + 10_000
+    past = now - 1_000
 
     File.write!(
       path,
       Json.encode!(%{
-        "addresses" => %{"alice@example.org" => future},
-        "chat_ids" => %{"16" => future, "17" => %{"work" => future, "bad name!" => future}}
+        "version" => 2,
+        "chat_ids" => %{
+          "16" => %{"work" => sooner, "default" => future},
+          "17" => %{"work" => past},
+          "18" => future
+        },
+        "addresses" => %{
+          "a@example.org" => %{"work" => sooner, "other" => future},
+          "b@example.org" => %{"work" => past}
+        }
       })
     )
 
     inbox = start_inbox(storage_path: path, persist_interval_ms: 0)
-    assert Inbox.registered_external?(inbox, nil, "alice@example.org", "default")
-    assert Inbox.registered_external?(inbox, 16, nil, "default")
-    assert Inbox.registered_external?(inbox, 17, nil, "work")
-    refute Inbox.registered_external?(inbox, 17, nil, "default")
-    assert Inbox.active_sessions(inbox, 17, "alice@example.org") == ["default", "work"]
+    assert Inbox.registered_external?(inbox, 16, nil)
+    assert Inbox.registered_external?(inbox, 18, nil)
+    refute Inbox.registered_external?(inbox, 17, nil)
+    assert Inbox.registered_external?(inbox, nil, "a@example.org")
+    refute Inbox.registered_external?(inbox, nil, "b@example.org")
 
-    # Any persist (even an idempotent unregister) rewrites the file as v2.
-    assert :ok = Inbox.unregister(inbox, {:chat_id, 99}, "work")
+    # Next persist rewrites flat format with max expiries (not on load).
+    assert :ok = Inbox.unregister(inbox, {:chat_id, 99})
     decoded = path |> File.read!() |> Json.decode()
     assert decoded["version"] == 2
-    assert decoded["chat_ids"]["16"]["default"] == future
-    assert decoded["addresses"]["alice@example.org"]["default"] == future
-    refute inspect(decoded) =~ "bad name"
+    assert decoded["chat_ids"]["16"] == future
+    assert decoded["chat_ids"]["18"] == future
+    refute Map.has_key?(decoded["chat_ids"], "17")
+    assert decoded["addresses"]["a@example.org"] == future
+    refute Map.has_key?(decoded["addresses"], "b@example.org")
+    File.rm(path)
   end
 
-  test "re-registering after expiry force-persists immediately", ctx do
-    path = Path.join(ctx.tmp, "external_registrations_reregister.json")
+  test "legacy nil/1 flat persistence loads and expired entries dropped" do
+    now = System.system_time(:millisecond)
+    future = now + 60_000
+    past = now - 1_000
 
-    # Long persist interval: only a forced persist (a registration that did
-    # not exist after pruning expired entries) writes the file promptly.
+    for {label, payload} <- [
+          {"nil",
+           %{
+             "chat_ids" => %{"16" => future, "17" => past},
+             "addresses" => %{"a@example.org" => future}
+           }},
+          {"1",
+           %{
+             "version" => 1,
+             "chat_ids" => %{"16" => future},
+             "addresses" => %{"a@example.org" => future, "b@example.org" => past}
+           }}
+        ] do
+      path =
+        Path.join(
+          System.tmp_dir!(),
+          "inbox-legacy#{label}-#{System.unique_integer([:positive])}.json"
+        )
+
+      File.write!(path, Json.encode!(payload))
+      inbox = start_inbox(storage_path: path, persist_interval_ms: 0)
+      assert Inbox.registered_external?(inbox, 16, nil), label
+      assert Inbox.registered_external?(inbox, nil, "a@example.org"), label
+      refute Inbox.registered_external?(inbox, 17, nil)
+      refute Inbox.registered_external?(inbox, nil, "b@example.org")
+      GenServer.stop(inbox)
+      File.rm(path)
+    end
+  end
+
+  test "re-registering after expiry force-persists immediately" do
+    path = Path.join(System.tmp_dir!(), "inbox-rereg-#{System.unique_integer([:positive])}.json")
+
     inbox =
       start_inbox(
         storage_path: path,
@@ -601,27 +594,24 @@ defmodule PiDcBridge.InboxTest do
         persist_interval_ms: 60_000
       )
 
-    assert :ok = Inbox.register(inbox, {:chat_id, 15}, "work")
-
-    first_expiry = Json.decode(File.read!(path))["chat_ids"]["15"]["work"]
-
+    assert :ok = Inbox.register(inbox, {:chat_id, 15})
+    first_expiry = Json.decode(File.read!(path))["chat_ids"]["15"]
     assert is_integer(first_expiry)
 
     Process.sleep(110)
-    refute Inbox.registered_external?(inbox, 15, nil, "work")
+    refute Inbox.registered_external?(inbox, 15, nil)
 
-    # The expired entry still sits in the file with its old expiry; the
-    # re-registration must rewrite it now, not after the persist interval.
-    assert :ok = Inbox.register(inbox, {:chat_id, 15}, "work")
-    assert Inbox.registered_external?(inbox, 15, nil, "work")
-
-    second_expiry = Json.decode(File.read!(path))["chat_ids"]["15"]["work"]
-
+    assert :ok = Inbox.register(inbox, {:chat_id, 15})
+    assert Inbox.registered_external?(inbox, 15, nil)
+    second_expiry = Json.decode(File.read!(path))["chat_ids"]["15"]
     assert second_expiry > first_expiry
+    File.rm(path)
   end
 
-  test "unknown persistence version is ignored safely", ctx do
-    path = Path.join(ctx.tmp, "external_registrations_unknown.json")
+  test "unknown persistence version is ignored safely" do
+    path =
+      Path.join(System.tmp_dir!(), "inbox-unknown-#{System.unique_integer([:positive])}.json")
+
     future = System.system_time(:millisecond) + 60_000
 
     File.write!(
@@ -631,10 +621,10 @@ defmodule PiDcBridge.InboxTest do
 
     inbox = start_inbox(storage_path: path, persist_interval_ms: 0)
     refute Inbox.registered_external?(inbox, 16, nil)
-    assert Inbox.active_sessions(inbox, 16, nil) == []
+    File.rm(path)
   end
 
-  test "HTTP session params echo/default and invalid session is 400 everywhere", ctx do
+  test "HTTP session params are ignored with no session in responses", ctx do
     inbox = start_inbox()
     c = start_control(ctx, inbox)
 
@@ -645,99 +635,24 @@ defmodule PiDcBridge.InboxTest do
       {status, Json.decode(body)}
     end
 
-    assert {200, body} = post.("/inbox/register", %{"chat_id" => 15, "session" => " Work "})
-    assert body == %{"ok" => true, "chat_id" => 15, "session" => "work"}
-    assert Inbox.registered_external?(inbox, 15, nil, "work")
-    refute Inbox.registered_external?(inbox, 15, nil, "default")
+    assert {200, body} = post.("/inbox/register", %{"chat_id" => 15, "session" => "bad name!"})
+    assert body == %{"ok" => true, "chat_id" => 15}
+    assert Inbox.registered_external?(inbox, 15, nil)
 
-    assert {200, body} = post.("/inbox/register", %{"address" => "alice@example.org"})
-    assert body["session"] == "default"
+    assert {200, body} = post.("/inbox/register", %{"chat_id" => 15, "session" => nil})
+    assert body == %{"ok" => true, "chat_id" => 15}
 
-    Inbox.push(inbox, 10, %{msg_id: 1, text: "legacy", sender: "alice@example.org"})
-    Inbox.push(inbox, 10, %{msg_id: 2, text: "work msg", sender: "alice@example.org"}, "work")
-
-    assert {200, body} = get_inbox_raw(c.port, "/inbox?chat_id=10&after=0")
-    assert body["session"] == "default"
-    assert Enum.map(body["messages"], & &1["text"]) == ["legacy"]
+    Inbox.push(inbox, 10, %{msg_id: 1, text: "hello", sender: "alice@example.org"})
 
     assert {200, body} = get_inbox_raw(c.port, "/inbox?chat_id=10&after=0&session=work")
-    assert body["session"] == "work"
-    assert Enum.map(body["messages"], & &1["text"]) == ["work msg"]
+    refute Map.has_key?(body, "session")
+    assert Enum.map(body["messages"], & &1["text"]) == ["hello"]
 
-    # By-address null-chat response carries the session (default or explicit).
-    assert {200, body} =
-             get_inbox_address(c.port, "alice@example.org", 0)
-
-    assert body["chat_id"] == nil
-    assert body["session"] == "default"
-
-    assert {200, body} =
-             get_inbox_raw(c.port, "/inbox?address=alice%40example.org&after=0&session=work")
-
-    assert body["chat_id"] == nil
-    assert body["session"] == "work"
-
-    for {path, payload} <- [
-          {"/inbox/register", %{"chat_id" => 15, "session" => "bad name!"}},
-          {"/inbox/register", %{"chat_id" => 15, "session" => ""}},
-          {"/inbox/register", %{"chat_id" => 15, "session" => 42}},
-          {"/inbox/unregister", %{"chat_id" => 15, "session" => "bad name!"}},
-          {"/inbox/unregister", %{"chat_id" => 15, "session" => "  "}}
-        ] do
-      assert {400, body} = post.(path, payload)
-      assert body == %{"ok" => false, "error" => "invalid session"}
-    end
-
-    for path <- [
-          "/inbox?chat_id=10&after=0&session=",
-          "/inbox?chat_id=10&after=0&session=bad%20name!",
-          "/inbox?address=alice%40example.org&after=0&session=bad%20name!"
-        ] do
-      assert {400, body} = get_inbox_raw(c.port, path)
-      assert body == %{"ok" => false, "error" => "invalid session"}
-    end
+    assert {200, body} = get_inbox_address(c.port, "alice@example.org", 0)
+    refute Map.has_key?(body, "session")
 
     assert {200, body} = post.("/inbox/unregister", %{"chat_id" => 15, "session" => "work"})
-    assert body == %{"ok" => true, "chat_id" => 15, "session" => "work"}
-    refute Inbox.registered_external?(inbox, 15, nil, "work")
-  end
-
-  test "explicit null session is 400 on register, inbox and send", ctx do
-    inbox = start_inbox()
-    c = start_control(ctx, inbox)
-
-    # `session: null` in JSON is an explicit (invalid) value, not the legacy
-    # absent key, so every session-aware endpoint rejects it.
-    for {method, path, payload} <- [
-          {"POST", "/inbox/register", %{"chat_id" => 15, "session" => nil}},
-          {"POST", "/inbox/unregister", %{"chat_id" => 15, "session" => nil}},
-          {"POST", "/send", %{"chat_id" => 15, "text" => "hi", "session" => nil}}
-        ] do
-      {status, body} =
-        TestHelpers.http_request(c.port, method, path, Json.encode!(payload), [])
-
-      assert status == 400, "expected 400 for #{path} session=null, got #{status}"
-      assert Json.decode(body) == %{"ok" => false, "error" => "invalid session"}
-    end
-
-    refute Inbox.registered_external?(inbox, 15, nil, "default")
-
-    # Query-string inbox: an explicitly present but empty `session=` is the
-    # query equivalent of an explicit invalid value (never legacy-absent).
-    assert {400, body} = get_inbox_raw(c.port, "/inbox?chat_id=10&after=0&session=")
-    assert body == %{"ok" => false, "error" => "invalid session"}
-
-    # Absent session stays legacy on the same endpoints.
-    {status, raw} =
-      TestHelpers.http_request(
-        c.port,
-        "POST",
-        "/inbox/register",
-        Json.encode!(%{"chat_id" => 15}),
-        []
-      )
-
-    assert status == 200
-    assert Json.decode(raw) == %{"ok" => true, "chat_id" => 15, "session" => "default"}
+    assert body == %{"ok" => true, "chat_id" => 15}
+    refute Inbox.registered_external?(inbox, 15, nil)
   end
 end

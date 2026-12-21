@@ -1141,4 +1141,35 @@ defmodule PiDcBridge.ConfigTest do
     assert cfg.backup == backup
     assert cfg.password == nil
   end
+
+  test "allowlisted_addresses filters numeric ids, normalizes, dedupes, rejects non-addresses" do
+    cfg = %Config{
+      allowlist: [
+        " Alice@Example.ORG ",
+        "42",
+        "alice@example.org",
+        "not-an-address",
+        "a@b@c",
+        "@example.org",
+        "bob@",
+        "bad addr@example.org",
+        "7",
+        "carol@example.org"
+      ]
+    }
+
+    assert Config.allowlisted_addresses(cfg) == ["alice@example.org", "carol@example.org"]
+    assert Config.valid_address?("a@example.org")
+    refute Config.valid_address?("42")
+    refute Config.valid_address?("a@@example.org")
+    refute Config.valid_address?("a b@example.org")
+    refute Config.valid_address?(nil)
+  end
+
+  test "allowlisted_addresses from loaded config excludes numeric entries" do
+    # Loaded config allowlist is already normalized; helper must still filter.
+    cfg = %Config{allowlist: ["alice@example.org", "42"]}
+    assert Config.allowlisted_addresses(cfg) == ["alice@example.org"]
+    assert Config.allowlisted_addresses(%Config{allowlist: ["42"]}) == []
+  end
 end

@@ -9,20 +9,20 @@ deployment.
 
 ## Active milestone
 
-### Multiplex named external pi sessions in one Delta Chat chat (2026-12-20)
+### Group-per-session external pi sessions (2026-12-21)
 
 Acceptance criteria:
 
-- Extension config gains optional session name (`session`/`session_name`/`sessionName` file keys; `DELTACHAT_BRIDGE_SESSION`/`PI_DC_BRIDGE_SESSION` env; normalized `[a-z0-9._-]{1,32}`). Existing configs without a session keep legacy single-session behavior.
-- Registration/unregistration, inbox fetch, and `/send` are session-aware in the control API and Inbox: `POST /inbox/register|unregister` and `POST /send` accept optional `session`; `GET /inbox` accepts optional `session`; entries and cursors are per session; registrations expire and persist per session with migration from the current persisted format. Invalid session names return 400.
-- Router external chat routing: `@<session> <text>` routes stripped text to that active session; exact `/sessions` replies with active session list; unprefixed text routes when exactly one session is active, otherwise bridge replies listing sessions without guessing; unknown session gets a clear reply; legacy unnamed session displays as `default` and can be addressed with `@default`.
-- Outbound `/send` with a session prefixes non-empty text with `[session] ` before truncation/log/telemetry. Terminal notifications and replies from the extension carry the session tag.
-- Extension polls/registers/sends with its session, persists cursor keyed by target+session, and defaults to a per-session state file so multiple extension processes do not clobber each other.
-- Tests cover Inbox session storage/filtering/persistence/migration, Router routing/commands/ambiguity, SendControl session params/tagging/truncation, and extension smoke session wiring; docs updated.
+- Replace named-session multiplexing with one Delta Chat chat/group per external pi session: remove `@<session>` routing, `/sessions`, session-keyed Inbox queues/registrations, `session` control-API params, `[session]` outbound tags, and `PiDcBridge.Session`.
+- Inbox is keyed by chat id only for queues and registrations, with no session field in responses; persisted registrations migrate from the v2 session-nested format to flat per-target expiries.
+- The bridge exposes `POST /sessions` to create a Delta Chat group for an external pi session: optional validated name, look up allowlisted address contacts, add existing key-contacts (never create address-contacts that modern core rejects), create the group, register the group as external, promote it so invited members see it, and return the new `chat_id` plus a SecureJoin `join_qr` when available for non-key/non-contact allowlisted addresses. Missing allowlisted addresses or invalid names return `400`; if no member can be added and no join QR can be generated return `500`.
+- `/send` permits group chats whose non-self members are all allowlisted (at least one member), in addition to existing single-chat and explicit numeric-allowlist rules.
+- The extension config target (`chat_id`/`address`) becomes optional: with a bridge URL but no target it obtains or reuses its group through `POST /sessions`, storing the group chat id with the inbox cursor in the local mode-`0600` state file (no token). The default state file is per pi session id so concurrent sessions do not clobber each other; `/reload`/resume reuses the group and cursor, a new pi session gets a new group. Explicit targets keep working without group provisioning. Group name defaults from the pi session name or cwd basename with an optional env/file override; the named-session config is removed.
+- Tests cover Inbox flattening/migration, Router single-queue external routing, SendControl session-group creation/group send authorization/no session tagging, fake DC group RPCs, extension smoke auto-provision/reuse/state wiring, and docs updated.
 
 Out of scope:
 
-- Group-chat address-keyed routing, per-session notifications in separate DC chats, and UI for session listing beyond `/sessions`.
+- Deleting Delta Chat groups when a pi session ends, external attachments, and progress streaming/edits.
 
 ## Deferred
 
@@ -30,6 +30,12 @@ Out of scope:
 - External sessions: progress edits/streaming and attachments.
 
 ## Done
+
+### 2026-12-21
+
+- Group-per-session external sessions: removed named-session multiplexing (`PiDcBridge.Session`, `@<session>`/`/sessions`, session params/tags, session-keyed Inbox) and flattened Inbox queues/registrations/persistence with v2 migration; added `POST /sessions` to provision a DC group per pi session from allowlisted key-contacts (or SecureJoin `join_qr` fallback, with best-effort cleanup on failure), extended `/send` to authorize fully allowlisted Single/Group/VerifiedGroup chats, made the extension target optional with per-pi-session state files, one-time legacy/`.default.json` migration, group reuse on reload/new group per session, invite surfacing, and invalid-target guards; tests and docs updated.
+
+- Group-per-session reviewer fixes: `/send` address-derived authorization only for case-insensitive `Single`/`Group`/`VerifiedGroup` chats (other/missing types denied, `get_contact`/`get_chat_contacts` failures deny); `POST /sessions` halts 500 on contact lookup/`get_contact` RPC errors, rejects control characters in group names, orders welcome before registration, and best-effort deletes (`delete_chat` + unregister if registered) a group created before a later step fails; Bearer auth uses `secure_compare`. Extension: invalid explicit targets warn and disable polling instead of provisioning a group, legacy/`.default.json` state migration is one-time (source renamed `.migrated`), and a group arriving after shutdown is unregistered with no state written. Smoke/Elixir regression tests and docs updated.
 
 ### 2026-12-20
 

@@ -1,7 +1,7 @@
 defmodule PiDcBridge.SendControlTest do
   use ExUnit.Case, async: false
 
-  alias PiDcBridge.{Json, SendControl, Telemetry, TestHelpers}
+  alias PiDcBridge.{Inbox, Json, SendControl, Telemetry, TestHelpers}
 
   setup do
     tmp = TestHelpers.tmp_dir("send-control")
@@ -13,15 +13,40 @@ defmodule PiDcBridge.SendControlTest do
 
     preload_data = %{
       "contacts" => [
+        # No isKeyContact field: treated as addable (older-core behavior).
         %{"id" => 55, "address" => "alice@example.org", "name" => "Alice"},
-        %{"id" => 77, "address" => "bob@example.org", "name" => "Bob"}
+        %{"id" => 77, "address" => "bob@example.org", "name" => "Bob", "isKeyContact" => false},
+        %{"id" => 88, "address" => "", "name" => "Empty"},
+        %{"id" => 89, "name" => "NoAddress"}
       ],
       "chats" => [
         %{"id" => 10, "chatType" => "Single", "name" => "Alice"},
         %{"id" => 20, "chatType" => "Group", "name" => "Group chat"},
-        %{"id" => 40, "chatType" => "single", "name" => "Alice lowercase"}
+        %{"id" => 40, "chatType" => "single", "name" => "Alice lowercase"},
+        %{"id" => 21, "chatType" => "Group", "name" => "All allowed group"},
+        %{"id" => 22, "chatType" => "Group", "name" => "Empty group"},
+        %{"id" => 23, "chatType" => "MailingList", "name" => "Mailing list"},
+        %{"id" => 24, "chatType" => "Broadcast", "name" => "Broadcast"},
+        %{"id" => 25, "chatType" => "SomethingElse", "name" => "Unknown type"},
+        %{"id" => 26, "name" => "Missing type"},
+        %{"id" => 27, "chatType" => "Group", "name" => "Empty member address"},
+        %{"id" => 28, "chatType" => "Group", "name" => "Missing member address"},
+        %{"id" => 29, "chatType" => "VerifiedGroup", "name" => "Verified group"}
       ],
-      "chat_contacts" => %{"10" => [1, 55], "20" => [1, 55, 77], "40" => [1, 55]}
+      "chat_contacts" => %{
+        "10" => [1, 55],
+        "20" => [1, 55, 77],
+        "40" => [1, 55],
+        "21" => [1, 55, 77],
+        "22" => [1],
+        "23" => [1, 55],
+        "24" => [1, 55],
+        "25" => [1, 55],
+        "26" => [1, 55],
+        "27" => [1, 88],
+        "28" => [1, 89],
+        "29" => [1, 55]
+      }
     }
 
     File.write!(preload, Json.encode!(preload_data))
@@ -57,6 +82,50 @@ defmodule PiDcBridge.SendControlTest do
     end)
 
     %{cfg: cfg, dc: dc, control: control, port: port}
+  end
+
+  defp start_control_with_inbox(ctx, overrides \\ %{}) do
+    port = TestHelpers.free_port()
+    {:ok, inbox} = Inbox.start_link(name: nil)
+    on_exit(fn -> TestHelpers.stop_if_alive(inbox) end)
+
+    env_overrides =
+      Map.merge(
+        %{
+          "SEND_CONTROL_PORT" => to_string(port),
+          "DC_ALLOWLIST" => "alice@example.org"
+        },
+        overrides
+      )
+
+    cfg = TestHelpers.make_config(ctx.tmp, env_overrides)
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+    {:ok, control} = SendControl.start_link(config: cfg, dc: dc, inbox: inbox, name: nil)
+
+    on_exit(fn ->
+      TestHelpers.stop_if_alive(control)
+      TestHelpers.stop_if_alive(dc)
+    end)
+
+    %{cfg: cfg, dc: dc, control: control, port: port, inbox: inbox}
+  end
+
+  defp post_sessions(port, payload, headers \\ []) do
+    body = if is_binary(payload), do: payload, else: Json.encode!(payload)
+    {status, response_body} = TestHelpers.http_request(port, "POST", "/sessions", body, headers)
+    {status, Json.decode(response_body)}
+  end
+
+  defp dc_entries(ctx, method) do
+    ctx.dc_log
+    |> TestHelpers.log_entries()
+    |> Enum.filter(&(&1["method"] == method))
+  end
+
+  defp first_logged_chat_id(ctx, method) do
+    [entry | _] = dc_entries(ctx, method)
+    [1, chat_id | _rest] = entry["params"]
+    chat_id
   end
 
   defp post_send(port, payload, headers \\ []) do
@@ -119,6 +188,52 @@ defmodule PiDcBridge.SendControlTest do
     assert send_msgs(ctx.dc_log) == []
   end
 
+  test "denies MailingList/Broadcast/unknown/missing chatType for /send", ctx do
+    s = start_control(ctx)
+
+    for chat_id <- [23, 24, 25, 26] do
+      {status, response} = post_send(s.port, %{"chat_id" => chat_id, "text" => "denied type"})
+      assert status == 403, "expected 403 for chat #{chat_id}, got #{status}: #{inspect(response)}"
+      assert response["ok"] == false
+    end
+
+    assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "accepts VerifiedGroup chatType for /send", ctx do
+    s = start_control(ctx)
+    {status, response} = post_send(s.port, %{"chat_id" => 29, "text" => "verified hello"})
+    assert status == 200, inspect(response)
+    assert response["chat_id"] == 29
+  end
+
+  test "group member with empty or missing address is denied for /send", ctx do
+    s = start_control(ctx)
+
+    for chat_id <- [27, 28] do
+      {status, _} = post_send(s.port, %{"chat_id" => chat_id, "text" => "bad member"})
+      assert status == 403, "expected 403 for chat #{chat_id}"
+    end
+
+    assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "/send denies when get_contact or get_chat_contacts RPC fails", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_contact"})
+    s = start_control(ctx)
+    {status, _} = post_send(s.port, %{"chat_id" => 10, "text" => "rpc fail"})
+    assert status == 403
+    assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "/send denies when get_chat_contacts RPC fails", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_chat_contacts"})
+    s = start_control(ctx)
+    {status, _} = post_send(s.port, %{"chat_id" => 20, "text" => "rpc fail"})
+    assert status == 403
+    assert send_msgs(ctx.dc_log) == []
+  end
+
   test "accepts lowercase single chatType from get_basic_chat_info", ctx do
     s = start_control(ctx)
 
@@ -139,9 +254,9 @@ defmodule PiDcBridge.SendControlTest do
     assert send_msgs(ctx.dc_log) == []
   end
 
-  test "rejects address-derived group chat but keeps numeric allowlist group", ctx do
-    # alice is allowlisted only; chat 20 is a group (preload chatType Group)
-    # whose contacts include alice, so address-derived allowlisting must fail.
+  test "rejects group chat with a non-allowlisted member", ctx do
+    # alice is allowlisted only; chat 20 is a group whose contacts include
+    # bob (not allowlisted), so group authorization must fail.
     s = start_control(ctx)
     {status, _} = post_send(s.port, %{"chat_id" => 20, "text" => "group"})
     assert status == 403
@@ -386,103 +501,234 @@ defmodule PiDcBridge.SendControlTest do
     refute inspect(metadata) =~ "topsecret"
   end
 
-  test "session prefixes non-empty text before truncation and telemetry", ctx do
-    s = start_control(ctx, %{"MAX_REPLY_CHARS" => "10"})
-    test_pid = self()
-    id = "send-session-#{System.unique_integer([:positive])}"
-
-    :ok =
-      Telemetry.attach(id, fn event, measurements, metadata ->
-        send(test_pid, {:telemetry, event, measurements, metadata})
-      end)
-
-    on_exit(fn -> Telemetry.detach(id) end)
+  test "fully allowlisted group sends succeed; session keys are ignored untagged", ctx do
+    s = start_control(ctx, %{"DC_ALLOWLIST" => "alice@example.org,bob@example.org"})
 
     {status, response} =
-      post_send(s.port, %{
-        "chat_id" => 10,
-        "text" => String.duplicate("a", 50),
-        "session" => " Work "
-      })
+      post_send(s.port, %{"chat_id" => 21, "text" => "hello group", "session" => "bad name!"})
 
-    assert status == 200
-    assert response["session"] == "work"
+    assert status == 200, inspect(response)
+    assert response["chat_id"] == 21
+    refute Map.has_key?(response, "session")
 
     TestHelpers.wait_until!(fn -> send_msgs(ctx.dc_log) != [] end)
-    [[1, 10, %{"text" => sent_text}]] = send_msgs(ctx.dc_log)
-    # Prefix is inserted before truncation, so truncation cuts the prefixed text.
-    assert sent_text ==
-             String.slice("[work] " <> String.duplicate("a", 50), 0, 10) <> "\n\u2026 (truncated)"
-
-    assert String.starts_with?(sent_text, "[work] aaa")
-
-    assert_receive {:telemetry, [:pi_dc_bridge, :send, :outbound], %{chars: chars}, _meta},
-                   2_000
-
-    assert chars == String.length(sent_text)
+    assert send_msgs(ctx.dc_log) == [[1, 21, %{"text" => "hello group"}]]
   end
 
-  test "session prefix is omitted without session, present for explicit default, absent for file-only",
-       ctx do
+  test "empty group (no non-self members) is rejected for /send", ctx do
+    s = start_control(ctx, %{"DC_ALLOWLIST" => "alice@example.org,bob@example.org"})
+    {status, _} = post_send(s.port, %{"chat_id" => 22, "text" => "anyone?"})
+    assert status == 403
+    assert send_msgs(ctx.dc_log) == []
+  end
+
+  test "session key on /send does not tag text or add response fields", ctx do
     s = start_control(ctx)
-    path = Path.join(ctx.tmp, "note.txt")
-    File.write!(path, "data")
 
-    {200, resp} = post_send(s.port, %{"chat_id" => 10, "text" => "plain"})
-    refute Map.has_key?(resp, "session")
+    for payload <- [
+          %{"chat_id" => 10, "text" => "plain", "session" => "work"},
+          %{"chat_id" => 10, "text" => "null session", "session" => nil},
+          %{"chat_id" => 10, "text" => "bad session", "session" => "bad name!"}
+        ] do
+      {status, response} = post_send(s.port, payload)
+      assert status == 200, inspect(response)
+      refute Map.has_key?(response, "session")
+    end
 
-    {200, resp} =
-      post_send(s.port, %{"chat_id" => 10, "text" => "tagged", "session" => "default"})
-
-    assert resp["session"] == "default"
-
-    {200, resp} = post_send(s.port, %{"chat_id" => 10, "file" => path, "session" => "work"})
-    assert resp["session"] == "work"
-    assert resp["filename"] == "note.txt"
-
-    {200, _resp} =
-      post_send(s.port, %{
-        "chat_id" => 10,
-        "text" => "with file",
-        "file" => path,
-        "session" => "work"
-      })
-
-    # Whitespace-only text on a file-only send stays untagged.
-    {200, resp} =
-      post_send(s.port, %{
-        "chat_id" => 10,
-        "text" => "   ",
-        "file" => path,
-        "session" => "work"
-      })
-
-    assert resp["session"] == "work"
-
-    TestHelpers.wait_until!(fn -> length(send_msgs(ctx.dc_log)) >= 5 end)
+    TestHelpers.wait_until!(fn -> length(send_msgs(ctx.dc_log)) >= 3 end)
 
     assert send_msgs(ctx.dc_log) == [
              [1, 10, %{"text" => "plain"}],
-             [1, 10, %{"text" => "[default] tagged"}],
-             [1, 10, %{"text" => "", "file" => path, "filename" => "note.txt"}],
-             [1, 10, %{"text" => "[work] with file", "file" => path, "filename" => "note.txt"}],
-             [1, 10, %{"text" => "   ", "file" => path, "filename" => "note.txt"}]
+             [1, 10, %{"text" => "null session"}],
+             [1, 10, %{"text" => "bad session"}]
            ]
   end
 
-  test "invalid session on /send is 400 and sends nothing", ctx do
-    s = start_control(ctx)
+  test "POST /sessions creates group with default and custom names, registers and welcomes",
+       ctx do
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "alice@example.org,carol@example.org"})
 
-    # `nil` encodes as JSON `null`: an explicit null is invalid, unlike an
-    # absent `session` key (legacy, covered by the tagging test above).
-    for session <- ["", "   ", "bad name!", String.duplicate("a", 33), 42, true, nil] do
-      {status, response} =
-        post_send(s.port, %{"chat_id" => 10, "text" => "hi", "session" => session})
+    {status, response} = post_sessions(s.port, %{})
+    assert status == 200, inspect(response)
+    assert response["ok"] == true
+    assert response["name"] == "pi"
+    chat_id = response["chat_id"]
+    assert is_integer(chat_id) and chat_id > 0
+    assert Inbox.registered_external?(s.inbox, chat_id, nil)
 
-      assert status == 400, "expected 400 for session=#{inspect(session)}"
-      assert response == %{"ok" => false, "error" => "invalid session"}
+    # Existing alice contact (no isKeyContact field) is added; missing carol
+    # is never created (modern core rejects address-only contacts in
+    # encrypted groups) and instead joins via the returned QR code.
+    assert dc_entries(ctx, "create_contact") == []
+    assert response["join_qr"] == "delta://join/#{chat_id}"
+
+    assert Enum.map(dc_entries(ctx, "create_group_chat"), & &1["params"]) == [[1, "pi", false]]
+
+    add_params = Enum.map(dc_entries(ctx, "add_contact_to_chat"), & &1["params"])
+    assert add_params == [[1, chat_id, 55]]
+
+    assert Enum.map(dc_entries(ctx, "get_chat_securejoin_qr_code"), & &1["params"]) == [
+             [1, chat_id]
+           ]
+
+    TestHelpers.wait_until!(fn -> send_msgs(ctx.dc_log) != [] end)
+    [[1, ^chat_id, %{"text" => welcome}]] = send_msgs(ctx.dc_log)
+    assert welcome =~ "pi"
+
+    # Trimmed custom name.
+    {status, response2} = post_sessions(s.port, %{"name" => "  My Project  "})
+    assert status == 200
+    assert response2["name"] == "My Project"
+    assert response2["chat_id"] != chat_id
+    assert Inbox.registered_external?(s.inbox, response2["chat_id"], nil)
+
+    # Explicit null name defaults to "pi".
+    {status, response3} = post_sessions(s.port, %{"name" => nil})
+    assert status == 200
+    assert response3["name"] == "pi"
+  end
+
+  test "POST /sessions validates name, allowlisted addresses and auth", ctx do
+    s = start_control_with_inbox(ctx, %{"SEND_CONTROL_TOKEN" => "sekret"})
+
+    for payload <- [
+          %{"name" => ""},
+          %{"name" => "   "},
+          %{"name" => String.duplicate("a", 65)},
+          %{"name" => "bad\x00name"},
+          %{"name" => "bad\x1fname"},
+          %{"name" => "bad\x7fname"},
+          %{"name" => "a\tb"},
+          %{"name" => 42},
+          %{"name" => true}
+        ] do
+      {status, response} = post_sessions(s.port, payload, [{"x-bridge-token", "sekret"}])
+      assert status == 400, "expected 400 for #{inspect(payload)}, got #{status}"
+      assert response == %{"ok" => false, "error" => "invalid name"}
     end
 
-    assert send_msgs(ctx.dc_log) == []
+    {status, _} = post_sessions(s.port, %{"name" => "ok"})
+    assert status == 401
+
+    {status, response} =
+      post_sessions(s.port, %{"name" => String.duplicate("a", 64)}, [
+        {"x-bridge-token", "sekret"}
+      ])
+
+    assert status == 200, inspect(response)
+  end
+
+  test "POST /sessions with numeric-only allowlist returns 400 no allowlisted address", ctx do
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "42"})
+    {status, response} = post_sessions(s.port, %{})
+    assert status == 400
+    assert response == %{"ok" => false, "error" => "no allowlisted address"}
+  end
+
+  test "POST /sessions skips non-key contacts and returns join_qr", ctx do
+    s =
+      start_control_with_inbox(ctx, %{
+        "DC_ALLOWLIST" => "bob@example.org,carol@example.org"
+      })
+
+    {status, response} = post_sessions(s.port, %{"name" => "invite only"})
+    assert status == 200, inspect(response)
+    chat_id = response["chat_id"]
+    assert response["join_qr"] == "delta://join/#{chat_id}"
+    assert Inbox.registered_external?(s.inbox, chat_id, nil)
+    # Bob exists but isKeyContact=false; carol does not exist: neither added,
+    # and no contact is created.
+    assert dc_entries(ctx, "create_contact") == []
+    assert dc_entries(ctx, "add_contact_to_chat") == []
+
+    TestHelpers.wait_until!(fn -> send_msgs(ctx.dc_log) != [] end)
+    [[1, ^chat_id, %{"text" => welcome}]] = send_msgs(ctx.dc_log)
+    assert welcome =~ "invite only"
+  end
+
+  test "POST /sessions with no existing contact returns join_qr", ctx do
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "carol@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "carol only"})
+    assert status == 200, inspect(response)
+    assert response["join_qr"] == "delta://join/#{response["chat_id"]}"
+    assert dc_entries(ctx, "create_contact") == []
+    assert dc_entries(ctx, "add_contact_to_chat") == []
+  end
+
+  test "POST /sessions QR failure with no addable contact returns 500 and deletes the group",
+       ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_chat_securejoin_qr_code"})
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "carol@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "no invite"})
+    assert status == 500
+    assert response == %{"ok" => false, "error" => "group invite unavailable"}
+    chat_id = first_logged_chat_id(ctx, "get_chat_securejoin_qr_code")
+    assert Enum.map(dc_entries(ctx, "delete_chat"), & &1["params"]) == [[1, chat_id]]
+  end
+
+  test "POST /sessions QR failure with an addable contact still returns 200 without join_qr",
+       ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_chat_securejoin_qr_code"})
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "alice@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "alice only"})
+    assert status == 200, inspect(response)
+    assert response["ok"] == true
+    refute Map.has_key?(response, "join_qr")
+
+    assert Enum.map(dc_entries(ctx, "add_contact_to_chat"), & &1["params"]) == [
+             [1, response["chat_id"], 55]
+           ]
+
+    assert dc_entries(ctx, "delete_chat") == []
+  end
+
+  test "POST /sessions welcome failure deletes the created group", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "send_msg"})
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "alice@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "welcome boom"})
+    assert status == 500
+    assert response == %{"ok" => false, "error" => "send failed"}
+    chat_id = first_logged_chat_id(ctx, "get_chat_securejoin_qr_code")
+    assert Enum.map(dc_entries(ctx, "delete_chat"), & &1["params"]) == [[1, chat_id]]
+    refute Inbox.registered_external?(s.inbox, chat_id, nil)
+  end
+
+  test "POST /sessions register failure deletes the created group after welcome", ctx do
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "alice@example.org"})
+    TestHelpers.stop_if_alive(s.inbox)
+    {status, response} = post_sessions(s.port, %{"name" => "register boom"})
+    assert status == 500
+    assert response == %{"ok" => false, "error" => "inbox unavailable"}
+    chat_id = first_logged_chat_id(ctx, "add_contact_to_chat")
+    assert Enum.map(dc_entries(ctx, "delete_chat"), & &1["params"]) == [[1, chat_id]]
+    # Welcome/promote runs before registration in the new order.
+    assert Enum.map(send_msgs(ctx.dc_log), fn [1, id, _data] -> id end) == [chat_id]
+  end
+
+  test "POST /sessions get_contact RPC failure returns 500 before creating a group", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_contact"})
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "alice@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "contact boom"})
+    assert status == 500
+    assert response == %{"ok" => false, "error" => "deltachat account not ready"}
+    assert dc_entries(ctx, "create_group_chat") == []
+    assert dc_entries(ctx, "delete_chat") == []
+  end
+
+  test "POST /sessions lookup RPC failure returns 500 before creating a group", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "lookup_contact_id_by_addr"})
+    s = start_control_with_inbox(ctx, %{"DC_ALLOWLIST" => "alice@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "lookup boom"})
+    assert status == 500
+    assert response == %{"ok" => false, "error" => "deltachat account not ready"}
+    assert dc_entries(ctx, "create_group_chat") == []
+  end
+
+  test "POST /sessions RPC failure returns 500", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "create_group_chat"})
+    s = start_control_with_inbox(ctx)
+    {status, response} = post_sessions(s.port, %{"name" => "boom"})
+    assert status == 500
+    assert response["ok"] == false
   end
 end
