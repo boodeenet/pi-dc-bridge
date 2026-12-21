@@ -8,12 +8,16 @@ Type=simple
 User=pi_dc_bridge
 Group=pi_dc_bridge
 WorkingDirectory=/usr/local/pi_dc_bridge
+UMask=0077
+RuntimeDirectory=pi_dc_bridge
+RuntimeDirectoryMode=0700
 Environment=PI_DC_CONFIG=/etc/pi_dc_bridge/config.json
 Environment=LOG_FILE=/var/log/pi_dc_bridge/bridge.log
 Environment=RELEASE_NODE=pi_dc_bridge@127.0.0.1
+Environment=RELEASE_TMP=/run/pi_dc_bridge
 EnvironmentFile=/etc/pi_dc_bridge/pi_dc_bridge.env
 ExecStart=/usr/local/pi_dc_bridge/bin/pi_dc_bridge start
-ExecStop=/usr/local/pi_dc_bridge/bin/pi_dc_bridge stop
+ExecStop=-/usr/local/pi_dc_bridge/bin/pi_dc_bridge stop
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
