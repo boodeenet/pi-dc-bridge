@@ -440,6 +440,7 @@ set -a; . /etc/pi_dc_bridge/pi_dc_bridge.env; set +a
 [ -n "${RELEASE_COOKIE:-}" ] || { echo "RELEASE_COOKIE is empty" >&2; exit 1; }
 cd /usr/local/pi_dc_bridge
 runuser -u "$SERVICE_USER" -- env \
+  RELEASE_COOKIE="$RELEASE_COOKIE" \
   PI_DC_CONFIG=/etc/pi_dc_bridge/config.json \
   LOG_FILE=/var/log/pi_dc_bridge/bridge.log \
   HOME=/var/lib/pi_dc_bridge \
