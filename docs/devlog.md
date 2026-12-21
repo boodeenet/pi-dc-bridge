@@ -9,6 +9,18 @@ deployment.
 
 ## Active milestone
 
+### Idempotent Linux install script (2026-12-21)
+
+Acceptance criteria:
+
+- Add `scripts/install-linux.sh` POSIX `sh` idempotent installer for systemd Linux with `--release DIR`, `--config PATH`, `--no-start`, `--help`, neutral env-overridable defaults matching the unit (`pi_dc_bridge` user/group, `/usr/local/pi_dc_bridge`, `/etc/pi_dc_bridge/config.json`, `/etc/pi_dc_bridge/pi_dc_bridge.env`, `/var/log/pi_dc_bridge/bridge.log`, `/etc/systemd/system`), root/systemd/system-account/path pre-flight validation (no reserved system dirs, no whitespace/unsafe template values, no self-copy), creating group/user/home idempotently, `0700` release/log/accounts/data dirs with root-owned `0750` config/env dir and root-only env file, copying the release without deleting `accounts/`/`data/`, installing config/cookie env only when missing (validating the last cookie assignment), templating unit paths/user/group, stopping an active service before updating files with failure recovery, `systemctl daemon-reload`/enable/start unless `--no-start`, and preserving config/cookie/accounts/data on rerun.
+- `docs/linux.md` leads with the one-command script (build release, `scripts/install-linux.sh --config ...`) and documents env overrides/update/checks, with detailed manual steps kept as reference; README references the installer.
+- Add tests covering script existence/executable/`sh -n`, POSIX/neutral defaults and flags, validation/guards/unit templating/service ordering, help/unknown flags, and docs/README references.
+
+Out of scope:
+
+- Distro packages, non-systemd init, and installing `pi`, Node or `deltachat-rpc-server`.
+
 ### Linux systemd deployment docs and unit (2026-12-21)
 
 Acceptance criteria:
@@ -44,6 +56,8 @@ Out of scope:
 ## Done
 
 ### 2026-12-21
+
+- Linux install script: added idempotent `scripts/install-linux.sh` (root/systemd/path pre-flight, idempotent user/group/home, non-destructive release copy with stop-before-copy and failure restart recovery, root-owned `0750` config/env dir with service-owned config and root-only cookie env, guarded config/cookie validation, templated systemd unit, `--no-start` semantics), rewrote `docs/linux.md` script-first with manual reference, README mention, static/behavioral installer tests.
 
 - Linux systemd deployment: bundled `pi_dc_bridge.service` overlay (neutral user/paths, env-file cookie/overrides, foreground release start, tolerant RPC stop, `UMask=0077`, runtime dir, restart/timeout settings), `docs/linux.md` general systemd install/update/log/health/PATH/epmd guidance, README links, generalized executable PATH hint, and unit/docs regression tests.
 

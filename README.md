@@ -277,7 +277,10 @@ for the same reason as above: `accounts/` is created relative to it.
 Platform-specific service instructions are in
 [docs/linux.md](docs/linux.md) for the bundled systemd unit, and in
 [docs/freebsd.md](docs/freebsd.md) for the bundled FreeBSD rc.d script and
-`daemon(8)`.
+`daemon(8)`. On Linux, after building the release, install or update with
+`scripts/install-linux.sh` (e.g.
+`sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json`);
+see [docs/linux.md](docs/linux.md) for its flags and environment overrides.
 
 ### Introspection
 
