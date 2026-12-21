@@ -28,29 +28,37 @@ type BridgeConfig = {
   token?: string;
   chatId?: number;
   address?: string;
-  // Normalized explicit session name; undefined = legacy mode (no `session`
-  // field is sent anywhere and the bridge treats the inbox as `default`).
-  session?: string;
+  // Optional configured group-name override (env/file). When no explicit
+  // target is configured the extension provisions/reuses a group via
+  // POST /sessions using this name if set.
+  groupName?: string;
   pollMs: number;
   notify: NotifyLevel;
   longRunMs: number;
 };
 
-const SESSION_RE = /^[a-z0-9._-]{1,32}$/;
-const SESSION_ENV_NAMES = ["DELTACHAT_BRIDGE_SESSION", "PI_DC_BRIDGE_SESSION"];
-const SESSION_FILE_KEYS = ["session", "session_name", "sessionName"];
 const DEFAULT_SESSION = "default";
+const GROUP_NAME_ENV_NAMES = [
+  "DELTACHAT_BRIDGE_GROUP_NAME",
+  "PI_DC_BRIDGE_GROUP_NAME",
+];
+const GROUP_NAME_FILE_KEYS = ["group_name", "groupName"];
 
-function parseSession(value: unknown): string | undefined {
+function sanitizeSessionIdComponent(value: unknown): string {
+  if (typeof value !== "string") return "default";
+  const sanitized = value
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, "_")
+    .replace(/^\.+/, "")
+    .slice(0, 64);
+  return sanitized !== "" ? sanitized : "default";
+}
+
+function clampGroupName(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
-  const normalized = value.trim().toLowerCase();
-  if (normalized === "" || !SESSION_RE.test(normalized)) {
-    process.stderr.write(
-      "[deltachat-bridge] ignoring invalid session name; using legacy mode\n"
-    );
-    return undefined;
-  }
-  return normalized;
+  const trimmed = value.trim();
+  if (trimmed === "") return undefined;
+  return Array.from(trimmed).slice(0, 64).join("");
 }
 
 function parseAddress(value: unknown): string | undefined {
@@ -70,11 +78,11 @@ const CONFIG_FILENAME = ".pi/agent/deltachat-bridge.json";
 const STATE_FILENAME = ".pi/agent/deltachat-bridge-state.json";
 const STATE_DIR = ".pi/agent";
 
-function defaultStatePath(session: string): string {
+function defaultStatePath(sessionId: string): string {
   return path.join(
     os.homedir(),
     STATE_DIR,
-    `deltachat-bridge-state.${session}.json`
+    `deltachat-bridge-state.${sanitizeSessionIdComponent(sessionId)}.json`
   );
 }
 
@@ -82,29 +90,34 @@ function explicitStateEnv(): string | undefined {
   return firstEnv(["DELTACHAT_BRIDGE_STATE", "PI_DC_BRIDGE_STATE"]);
 }
 
-type SavedCursor = { epoch: string; after: number };
+type SavedCursor = {
+  epoch: string;
+  after: number;
+  chat_id?: number;
+  name?: string;
+};
+
+type SavedGroup = { chat_id: number; name?: string; epoch: string; after: number };
+
+type LoadedState = { targets: Map<string, SavedCursor>; group?: SavedGroup };
 
 let stateTmpCounter = 0;
 
-function resolveStatePath(cfg?: BridgeConfig): string {
-  return (
-    explicitStateEnv() ||
-    defaultStatePath(cfg?.session ?? DEFAULT_SESSION)
-  );
+function resolveStatePath(sessionId?: string): string {
+  return explicitStateEnv() || defaultStatePath(sessionId ?? DEFAULT_SESSION);
 }
 
 function targetKey(cfg: BridgeConfig): string {
-  const target = cfg.address
-    ? `address:${cfg.address}`
-    : `chat_id:${String(cfg.chatId)}`;
-  return `${target}|${cfg.session ?? DEFAULT_SESSION}`;
+  if (cfg.address) return `address:${cfg.address}`;
+  if (cfg.chatId !== undefined) return `chat_id:${String(cfg.chatId)}`;
+  return "group";
 }
 
-// Legacy cursor keys had no `|session` suffix; they belong to `default`.
-// Only a well-formed `|<session>` suffix counts as already normalized;
-// a stray `|` elsewhere (e.g. in a hand-edited key) does not.
+// Legacy (v1) cursor keys may carry a `|<session>` suffix from the removed
+// named-session scheme; strip a well-formed trailing suffix so cursors
+// migrate to the flat target keys.
 function normalizeStateKey(key: string): string {
-  return /\|[a-z0-9._-]{1,32}$/.test(key) ? key : `${key}|${DEFAULT_SESSION}`;
+  return key.replace(/\|[a-z0-9._-]{1,32}$/, "");
 }
 
 function parseNonNegativeInt(value: unknown): number | undefined {
@@ -116,30 +129,89 @@ function parseNonNegativeInt(value: unknown): number | undefined {
   return undefined;
 }
 
-function loadState(statePath: string): Map<string, SavedCursor> {
-  const result = new Map<string, SavedCursor>();
+function parseSavedGroup(value: unknown): SavedGroup | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const chatId =
+    parsePositiveInt(record.chat_id) ?? parsePositiveInt(record.chatId);
+  if (chatId === undefined) return undefined;
+  const epoch = typeof record.epoch === "string" ? record.epoch : "";
+  const after = parseNonNegativeInt(record.after) ?? 0;
+  const name =
+    typeof record.name === "string" && record.name.trim() !== ""
+      ? record.name
+      : undefined;
+  return { chat_id: chatId, name, epoch, after };
+}
+
+function loadState(statePath: string): LoadedState {
+  const result: LoadedState = { targets: new Map<string, SavedCursor>() };
   const file = readLocalFile(statePath);
   if (Object.keys(file).length === 0) return result;
-  if (file.version !== undefined && file.version !== 1) return result;
+  if (file.version !== undefined && file.version !== 1 && file.version !== 2)
+    return result;
+
+  // Top-level group (v2), falling back to a `group` target entry.
+  const group = parseSavedGroup(file.group);
+  if (group) result.group = group;
+
   const targets = file.targets;
   if (!targets || typeof targets !== "object" || Array.isArray(targets)) return result;
 
   let sawInvalid = false;
-  for (const [key, entry] of Object.entries(targets as Record<string, unknown>)) {
+  for (const [rawKey, entry] of Object.entries(targets as Record<string, unknown>)) {
+    const key = normalizeStateKey(rawKey);
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
       sawInvalid = true;
       continue;
     }
     const record = entry as Record<string, unknown>;
-    // Only epoch/after are read; a `token` field, if present in a stale or
-    // hand-edited file, is deliberately ignored and never echoed.
+    // Only epoch/after/chat_id/name are read; a `token` field, if present
+    // in a stale or hand-edited file, is deliberately ignored.
+    if (key === "group" || record.chat_id !== undefined || record.chatId !== undefined) {
+      const g = parseSavedGroup(record);
+      if (g) {
+        if (!result.group) result.group = g;
+        // Synthesize a cursor entry so poll/resume logic keyed by
+        // `stateTargetKey === "group"` works unchanged.
+        result.targets.set("group", {
+          epoch: g.epoch,
+          after: g.after,
+          chat_id: g.chat_id,
+          name: g.name,
+        });
+        continue;
+      }
+      if (key !== "group") {
+        // fall through to plain cursor validation below
+      } else {
+        sawInvalid = true;
+        continue;
+      }
+    }
     const epoch = record.epoch;
     const after = parseNonNegativeInt(record.after);
     if (typeof epoch !== "string" || epoch.trim() === "" || after === undefined) {
       sawInvalid = true;
       continue;
     }
-    result.set(normalizeStateKey(key), { epoch, after });
+    const chatId = parsePositiveInt(record.chat_id) ?? parsePositiveInt(record.chatId);
+    const name =
+      typeof record.name === "string" && record.name.trim() !== ""
+        ? record.name
+        : undefined;
+    result.targets.set(key, {
+      epoch,
+      after,
+      ...(chatId !== undefined ? { chat_id: chatId } : {}),
+      ...(name !== undefined ? { name } : {}),
+    });
+  }
+  if (!result.group) {
+    const g = result.targets.get("group");
+    if (g && g.chat_id !== undefined) {
+      result.group = { chat_id: g.chat_id, name: g.name, epoch: g.epoch, after: g.after };
+    }
   }
   if (sawInvalid) {
     process.stderr.write(
@@ -149,15 +221,20 @@ function loadState(statePath: string): Map<string, SavedCursor> {
   return result;
 }
 
-function saveState(statePath: string, map: Map<string, SavedCursor>): void {
+function saveState(
+  statePath: string,
+  map: Map<string, SavedCursor>,
+  group?: SavedGroup
+): void {
   let tmpPath: string | null = null;
   try {
     const dir = path.dirname(statePath);
     fs.mkdirSync(dir, { recursive: true });
     tmpPath = `${statePath}.tmp-${process.pid}-${++stateTmpCounter}`;
     const payload = JSON.stringify({
-      version: 1,
+      version: 2,
       targets: Object.fromEntries(map.entries()),
+      ...(group ? { group } : {}),
     });
     fs.writeFileSync(tmpPath, payload, { mode: 0o600 });
     try {
@@ -279,7 +356,7 @@ function loadConfig(): BridgeConfig | null {
   } else {
     chatId = parsePositiveInt(fileChatId);
   }
-  if (address === undefined && chatId === undefined) return null;
+  // No explicit target is fine: group mode provisions/reuses a group.
 
   const pollMs =
     parsePositiveInt(firstEnv(["DELTACHAT_BRIDGE_POLL_MS", "PI_DC_BRIDGE_POLL_MS"])) ??
@@ -316,16 +393,15 @@ function loadConfig(): BridgeConfig | null {
   const url = String(rawUrl).trim().replace(/\/+$/, "");
   if (!url) return null;
 
-  // Env takes precedence over file keys; an invalid explicit value falls
-  // back to legacy mode (no session) rather than to the other source.
-  const sessionEnv = firstEnv(SESSION_ENV_NAMES);
-  let session: string | undefined;
-  if (sessionEnv !== undefined) {
-    session = parseSession(sessionEnv);
+  // Optional group-name override: env over file, trimmed, blank ignored.
+  let groupName: string | undefined;
+  const groupEnv = firstEnv(GROUP_NAME_ENV_NAMES);
+  if (groupEnv !== undefined) {
+    groupName = clampGroupName(groupEnv);
   } else {
-    for (const key of SESSION_FILE_KEYS) {
+    for (const key of GROUP_NAME_FILE_KEYS) {
       if (file[key] !== undefined) {
-        session = parseSession(file[key]);
+        groupName = clampGroupName(file[key]);
         break;
       }
     }
@@ -336,7 +412,7 @@ function loadConfig(): BridgeConfig | null {
     token: token || undefined,
     chatId,
     address,
-    session,
+    groupName,
     pollMs,
     notify,
     longRunMs,
@@ -436,25 +512,32 @@ export default function (pi: ExtensionAPI) {
   let stopped = false;
   let savedByTarget = new Map<string, SavedCursor>();
   let statePath = resolveStatePath();
+  let piSessionId = DEFAULT_SESSION;
+  let piSessionName: string | undefined;
+  let piCwd: string | undefined;
+  let groupChatId: number | undefined;
+  let groupNameStored: string | undefined;
+  let savedGroup: SavedGroup | undefined;
+  let lastProvisionError: string | null = null;
 
-  const loadStateForConfig = (cfg: BridgeConfig): Map<string, SavedCursor> => {
-    const resolved = resolveStatePath(cfg);
+  const loadStateForConfig = (cfg: BridgeConfig): LoadedState => {
+    void cfg;
+    const resolved = resolveStatePath(piSessionId);
     const loaded = loadState(resolved);
     // One-time legacy migration: the old default state file
-    // (`deltachat-bridge-state.json`) is adopted into the per-session
-    // `...state.default.json` file (keys normalized to `|default` by
-    // loadState) so reloading does not lose the cursor and reinject.
+    // (`deltachat-bridge-state.json`, v1 keys possibly with `|<session>`
+    // suffixes, normalized by loadState) is adopted into the new
+    // per-pi-session default file so reloading does not lose the cursor.
     if (
       !explicitStateEnv() &&
-      (cfg.session ?? DEFAULT_SESSION) === DEFAULT_SESSION &&
       !fs.existsSync(resolved)
     ) {
       const legacyPath = path.join(os.homedir(), STATE_FILENAME);
       if (legacyPath !== resolved && fs.existsSync(legacyPath)) {
         const legacy = loadState(legacyPath);
-        // Only write the migrated file when there is actually a cursor
-        // to migrate; an empty/malformed legacy file creates nothing.
-        if (legacy.size > 0) saveState(resolved, legacy);
+        if (legacy.targets.size > 0 || legacy.group) {
+          saveState(resolved, legacy.targets, legacy.group);
+        }
         return legacy;
       }
     }
@@ -463,9 +546,44 @@ export default function (pi: ExtensionAPI) {
   let stateTargetKey = "";
 
   const persistCursor = (): void => {
-    if (lastEpoch === null || stateTargetKey === "") return;
+    if (stateTargetKey === "") return;
+    if (stateTargetKey === "group") {
+      if (groupChatId === undefined) return;
+      savedGroup = {
+        chat_id: groupChatId,
+        name: groupNameStored,
+        epoch: lastEpoch ?? savedGroup?.epoch ?? "",
+        after,
+      };
+      savedByTarget.set("group", {
+        epoch: savedGroup.epoch,
+        after,
+        chat_id: groupChatId,
+        name: groupNameStored,
+      });
+      saveState(statePath, savedByTarget, savedGroup);
+      return;
+    }
+    if (lastEpoch === null) return;
     savedByTarget.set(stateTargetKey, { epoch: lastEpoch, after });
-    saveState(statePath, savedByTarget);
+    saveState(statePath, savedByTarget, savedGroup);
+  };
+
+  const persistGroupNow = (): void => {
+    if (groupChatId === undefined) return;
+    savedGroup = {
+      chat_id: groupChatId,
+      name: groupNameStored,
+      epoch: lastEpoch ?? savedGroup?.epoch ?? "",
+      after,
+    };
+    savedByTarget.set("group", {
+      epoch: savedGroup.epoch,
+      after,
+      chat_id: groupChatId,
+      name: groupNameStored,
+    });
+    saveState(statePath, savedByTarget, savedGroup);
   };
 
   const advanceCursor = (seq: number): void => {
@@ -479,15 +597,70 @@ export default function (pi: ExtensionAPI) {
     return headers;
   };
 
+  const isGroupMode = (cfg: BridgeConfig): boolean =>
+    cfg.address === undefined && cfg.chatId === undefined;
+
+  const effectiveChatId = (cfg: BridgeConfig): number | undefined =>
+    cfg.address !== undefined ? undefined : cfg.chatId ?? groupChatId;
+
+  const resolveGroupName = (cfg: BridgeConfig): string => {
+    const configured = clampGroupName(cfg.groupName);
+    if (configured) return configured;
+    const fromSession = clampGroupName(piSessionName);
+    if (fromSession) return fromSession;
+    const cwd = piCwd || process.cwd();
+    const base = path.basename(cwd);
+    const fromCwd = clampGroupName(base === "/" || base === "." ? "" : base);
+    if (fromCwd) return fromCwd;
+    return "pi";
+  };
+
+  const ensureGroup = async (cfg: BridgeConfig): Promise<boolean> => {
+    if (!isGroupMode(cfg)) return true;
+    if (groupChatId !== undefined) return true;
+    if (savedGroup && savedGroup.chat_id > 0) {
+      groupChatId = savedGroup.chat_id;
+      groupNameStored = savedGroup.name;
+      return true;
+    }
+    const name = resolveGroupName(cfg);
+    const headers = authHeaders(cfg);
+    headers["content-type"] = "application/json";
+    try {
+      const response: any = await fetchJson(
+        `${cfg.url}/sessions`,
+        { method: "POST", headers, body: JSON.stringify({ name }) },
+        "create session group"
+      );
+      if (stopped) return false;
+      const chatId = parsePositiveInt(response?.chat_id);
+      if (!response || response.ok !== true || chatId === undefined) {
+        throw new Error("create session group response missing chat_id");
+      }
+      groupChatId = chatId;
+      groupNameStored =
+        typeof response.name === "string" && response.name.trim() !== ""
+          ? response.name
+          : name;
+      lastProvisionError = null;
+      persistGroupNow();
+      return !stopped;
+    } catch (error) {
+      if (stopped) return false;
+      const detail = failureDetail(error, cfg.token);
+      if (detail !== lastProvisionError) {
+        lastProvisionError = detail;
+        logFailure("create session group failed", error, cfg.token);
+      }
+      return false;
+    }
+  };
+
   const fetchInbox = async (cfg: BridgeConfig, afterSeq: number): Promise<any> => {
     const target = cfg.address
       ? `address=${encodeURIComponent(cfg.address)}`
-      : `chat_id=${encodeURIComponent(String(cfg.chatId))}`;
-    const sessionParam =
-      cfg.session !== undefined
-        ? `&session=${encodeURIComponent(cfg.session)}`
-        : "";
-    const url = `${cfg.url}/inbox?${target}&after=${afterSeq}${sessionParam}`;
+      : `chat_id=${encodeURIComponent(String(effectiveChatId(cfg)))}`;
+    const url = `${cfg.url}/inbox?${target}&after=${afterSeq}`;
     const headers = authHeaders(cfg);
     return await fetchJson(url, { method: "GET", headers }, "inbox");
   };
@@ -499,10 +672,11 @@ export default function (pi: ExtensionAPI) {
 
     const headers = authHeaders(cfg);
     headers["content-type"] = "application/json";
+    const chatId = effectiveChatId(cfg);
+    if (!cfg.address && chatId === undefined) return;
     const body: Record<string, unknown> = cfg.address
       ? { address: cfg.address }
-      : { chat_id: cfg.chatId };
-    if (cfg.session !== undefined) body.session = cfg.session;
+      : { chat_id: chatId };
 
     try {
       await fetchJson(
@@ -532,10 +706,11 @@ export default function (pi: ExtensionAPI) {
   const unregisterExternal = async (cfg: BridgeConfig): Promise<void> => {
     const headers = authHeaders(cfg);
     headers["content-type"] = "application/json";
+    const chatId = effectiveChatId(cfg);
+    if (!cfg.address && chatId === undefined) return;
     const body: Record<string, unknown> = cfg.address
       ? { address: cfg.address }
-      : { chat_id: cfg.chatId };
-    if (cfg.session !== undefined) body.session = cfg.session;
+      : { chat_id: chatId };
 
     try {
       await fetchJson(
@@ -552,13 +727,15 @@ export default function (pi: ExtensionAPI) {
   };
 
   const postReply = async (cfg: BridgeConfig, text: string): Promise<void> => {
+    const chatId = effectiveChatId(cfg);
+    if (!cfg.address && chatId === undefined) {
+      throw new Error("no bridge target available");
+    }
     const headers = authHeaders(cfg);
     headers["content-type"] = "application/json";
     const body: Record<string, unknown> = cfg.address
       ? { address: cfg.address, text }
-      : { chat_id: cfg.chatId, text };
-    // The bridge applies the `[session] ` tag; never prefix text here.
-    if (cfg.session !== undefined) body.session = cfg.session;
+      : { chat_id: chatId, text };
     await fetchJson(
       `${cfg.url}/send`,
       { method: "POST", headers, body: JSON.stringify(body) },
@@ -572,6 +749,8 @@ export default function (pi: ExtensionAPI) {
     polling = true;
 
     try {
+      if (!(await ensureGroup(cfg))) return;
+      if (stopped) return;
       let response: any = null;
 
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -684,12 +863,30 @@ export default function (pi: ExtensionAPI) {
     }
 
     config = loadConfig();
+    groupChatId = undefined;
+    groupNameStored = undefined;
+    savedGroup = undefined;
+    lastProvisionError = null;
 
     if (config) {
-      statePath = resolveStatePath(config);
+      statePath = resolveStatePath(piSessionId);
+      const loaded = loadStateForConfig(config);
+      savedByTarget = loaded.targets;
+      savedGroup = loaded.group;
       stateTargetKey = targetKey(config);
-      savedByTarget = loadStateForConfig(config);
       lastEpoch = null;
+      if (isGroupMode(config) && savedGroup && savedGroup.chat_id > 0) {
+        groupChatId = savedGroup.chat_id;
+        groupNameStored = savedGroup.name;
+        if (!savedByTarget.has("group")) {
+          savedByTarget.set("group", {
+            epoch: savedGroup.epoch,
+            after: savedGroup.after,
+            chat_id: savedGroup.chat_id,
+            name: savedGroup.name,
+          });
+        }
+      }
       // Optimistically resume the persisted cursor: the first poll then
       // carries it directly when the epoch is unchanged. If the epoch
       // turns out to have changed, pollOnce discards that response and
@@ -700,7 +897,7 @@ export default function (pi: ExtensionAPI) {
 
     if (!config) {
       process.stderr.write(
-        "[deltachat-bridge] not configured: set DELTACHAT_BRIDGE_CHAT_ADDRESS or DELTACHAT_BRIDGE_CHAT_ID and DELTACHAT_BRIDGE_URL or create ~/.pi/agent/deltachat-bridge.json\n"
+        "[deltachat-bridge] not configured: set DELTACHAT_BRIDGE_URL or create ~/.pi/agent/deltachat-bridge.json\n"
       );
       return;
     }
@@ -732,7 +929,58 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  pi.on("session_start", async () => {
+  const captureSessionContext = (ctx: any, event?: any): void => {
+    const sm = ctx?.sessionManager ?? event?.sessionManager;
+    const ev = event && typeof event === "object" ? event : {};
+    let sid: unknown;
+    try {
+      sid =
+        typeof sm?.getSessionId === "function"
+          ? sm.getSessionId()
+          : (sm?.sessionId ?? ev.sessionId ?? ev.session_id);
+    } catch {
+      sid = undefined;
+    }
+    piSessionId =
+      typeof sid === "string" && sid.trim() !== "" ? sid.trim() : DEFAULT_SESSION;
+
+    let sname: unknown;
+    try {
+      sname =
+        typeof sm?.getSessionName === "function" ? sm.getSessionName() : undefined;
+    } catch {
+      sname = undefined;
+    }
+    if (typeof sname !== "string" || sname.trim() === "") {
+      try {
+        const header =
+          typeof sm?.getHeader === "function" ? sm.getHeader() : undefined;
+        sname = header?.name;
+      } catch {
+        sname = undefined;
+      }
+    }
+    if (typeof sname !== "string" || sname.trim() === "") {
+      sname =
+        sm?.sessionName ?? sm?.name ?? ev.sessionName ?? ev.session_name ?? ev.name;
+    }
+    piSessionName =
+      typeof sname === "string" && sname.trim() !== "" ? sname : undefined;
+
+    let cwd: unknown = ctx?.cwd ?? ev.cwd;
+    if (typeof cwd !== "string" || cwd.trim() === "") {
+      try {
+        cwd =
+          typeof sm?.getCwd === "function" ? sm.getCwd() : sm?.cwd;
+      } catch {
+        cwd = undefined;
+      }
+    }
+    piCwd = typeof cwd === "string" && cwd.trim() !== "" ? cwd : undefined;
+  };
+
+  pi.on("session_start", async (event: any, ctx: any) => {
+    captureSessionContext(ctx, event);
     startPolling();
   });
 

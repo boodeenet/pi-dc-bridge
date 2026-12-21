@@ -27,6 +27,11 @@ const state = {
   inFlightInbox: 0,
   registerDelayMs: 0,
   inFlightRegister: 0,
+  sessionCreations: [],
+  failSessions: false,
+  sessionDelayMs: 0,
+  inFlightSessions: 0,
+  nextGroupChatId: 555,
 };
 
 const server = http.createServer((req, res) => {
@@ -39,7 +44,6 @@ const server = http.createServer((req, res) => {
       chat_id: url.searchParams.get("chat_id"),
       address: url.searchParams.get("address"),
       after: url.searchParams.get("after"),
-      session: url.searchParams.get("session"),
     });
     if (!authorized) {
       res.writeHead(401, { "content-type": "application/json" });
@@ -112,6 +116,38 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (url.pathname === "/sessions" && req.method === "POST") {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      let payload = {};
+      try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
+      state.sessionCreations.push({ payload, authorized });
+      const respond = () => {
+        if (!authorized) {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+          return;
+        }
+        if (state.failSessions) {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "boom" }));
+          return;
+        }
+        const chatId = state.nextGroupChatId++;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, chat_id: chatId, name: payload.name ?? "pi" }));
+      };
+      if (state.sessionDelayMs > 0) {
+        state.inFlightSessions += 1;
+        setTimeout(() => { state.inFlightSessions -= 1; respond(); }, state.sessionDelayMs);
+      } else {
+        respond();
+      }
+    });
+    return;
+  }
+
   if (url.pathname === "/send" && req.method === "POST") {
     let body = "";
     req.on("data", (chunk) => (body += chunk));
@@ -166,12 +202,27 @@ function waitFor(check, label, timeout = 3000) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function createFakePi() {
+function createFakePi(ctxOpts = {}) {
   const handlers = new Map();
   const injections = [];
   const injectionStarts = [];
   let failInjectionOnce = false;
   let injectionDelayMs = 0;
+  const sessionCtx = {
+    sessionId: "smoke-session-1",
+    sessionName: undefined,
+    cwd: "/tmp/smoke-project",
+    ...ctxOpts,
+  };
+
+  const makeCtx = () => ({
+    cwd: sessionCtx.cwd,
+    sessionManager: {
+      getSessionId: () => sessionCtx.sessionId,
+      getSessionName: () => sessionCtx.sessionName,
+      getCwd: () => sessionCtx.cwd,
+    },
+  });
 
   const pi = {
     on(event, handler) {
@@ -188,9 +239,9 @@ function createFakePi() {
     },
   };
 
-  const emit = async (event, payload) => {
+  const emit = async (event, payload, ctxOverride) => {
     const handler = handlers.get(event);
-    if (handler) await handler(payload);
+    if (handler) await handler(payload, ctxOverride || makeCtx());
   };
 
   return {
@@ -198,6 +249,8 @@ function createFakePi() {
     injections,
     injectionStarts,
     emit,
+    makeCtx,
+    setSessionContext(patch) { Object.assign(sessionCtx, patch); },
     failNextInjection() {
       failInjectionOnce = true;
     },
@@ -220,8 +273,8 @@ const TARGET_ENV_NAMES = [
   "PI_DC_BRIDGE_CONFIG",
   "DELTACHAT_BRIDGE_STATE",
   "PI_DC_BRIDGE_STATE",
-  "DELTACHAT_BRIDGE_SESSION",
-  "PI_DC_BRIDGE_SESSION",
+  "DELTACHAT_BRIDGE_GROUP_NAME",
+  "PI_DC_BRIDGE_GROUP_NAME",
 ];
 
 const cleanupDirs = [];
@@ -308,8 +361,11 @@ function setEnv(baseUrl, overrides = {}) {
     delete process.env[key];
   }
 
-  if (overrides.session !== undefined) {
-    process.env[overrides.sessionEnv || "DELTACHAT_BRIDGE_SESSION"] = overrides.session;
+  if (overrides.groupName !== undefined) {
+    process.env[overrides.groupNameEnv || "DELTACHAT_BRIDGE_GROUP_NAME"] = overrides.groupName;
+  }
+  if (overrides.piSessionId !== undefined) {
+    // consumed by createFakePi via exercise helpers, not env
   }
   if (overrides.notify !== undefined) {
     process.env.DELTACHAT_BRIDGE_NOTIFY = overrides.notify;
@@ -348,6 +404,11 @@ function resetServer(epoch, messages = []) {
   state.inFlightInbox = 0;
   state.registerDelayMs = 0;
   state.inFlightRegister = 0;
+  state.sessionCreations.length = 0;
+  state.failSessions = false;
+  state.sessionDelayMs = 0;
+  state.inFlightSessions = 0;
+  state.nextGroupChatId = 555;
 }
 
 let configCounter = 0;
@@ -391,13 +452,13 @@ async function exerciseReload(mod, baseUrl, { statePath, firstWait, setupSecond,
   };
 }
 
-async function exerciseTarget(mod, baseUrl, { label, envOverrides = {}, epoch, forceNullChatId = false, text }) {
+async function exerciseTarget(mod, baseUrl, { label, envOverrides = {}, epoch, forceNullChatId = false, text, sessionContext }) {
   const question = text || `${label} question`;
   const reply = `${label} reply`;
   setEnv(baseUrl, envOverrides);
   resetServer(epoch, [{ seq: 1, msg_id: 401, text: question, sender: "alice@example.org" }]);
   state.forceNullChatId = forceNullChatId;
-  const fake = createFakePi();
+  const fake = createFakePi(sessionContext);
   mod.default(fake.pi);
   await fake.emit("session_start");
   await waitFor(() => fake.injections.some((i) => i.text === question), `${label} injection`);
@@ -749,24 +810,6 @@ async function main() {
       assert.equal(r.sends[0].payload.chat_id, CHAT_ID);
     }
 
-    // Not configured: stderr mentions both CHAT_ADDRESS and CHAT_ID.
-    {
-      setEnv(baseUrl, { chatId: null });
-      resetServer("epoch-not-configured");
-      const nc = createFakePi();
-      mod.default(nc.pi);
-      const before = stderrLines.length;
-      await nc.emit("session_start");
-      await waitFor(
-        () => stderrLines.slice(before).some((l) => l.includes("not configured")),
-        "not-configured stderr"
-      );
-      const line = stderrLines.slice(before).find((l) => l.includes("not configured"));
-      assert.ok(line.includes("CHAT_ADDRESS"), line);
-      assert.ok(line.includes("CHAT_ID"), line);
-      await nc.emit("session_shutdown", {});
-    }
-
     // ---------------------------------------------------------------------
     // Scenario E: shutdown race - in-flight poll must not inject/register
     // ---------------------------------------------------------------------
@@ -871,7 +914,7 @@ async function main() {
     // Scenario H: cursor persistence across extension reloads
     // ---------------------------------------------------------------------
     {
-      const key = `chat_id:${CHAT_ID}|default`;
+      const key = `chat_id:${CHAT_ID}`;
 
       // (a) Same-epoch reload: first poll carries the persisted `after`
       // and already-seen messages are not reinjected.
@@ -892,7 +935,7 @@ async function main() {
       const content = fs.readFileSync(r.statePath, "utf8");
       assert.ok(!content.includes(TOKEN), "state file must not contain the token");
       assert.deepEqual(JSON.parse(content), {
-        version: 1,
+        version: 2,
         targets: { [key]: { epoch: "epoch-reload", after: 2 } },
       });
       assert.ok(
@@ -1013,134 +1056,227 @@ async function main() {
     }
 
     // ---------------------------------------------------------------------
-    // Scenario I: named sessions via env, file keys, invalid fallback
+    // Scenario I: group auto-provisioning, reuse, precedence, failure/shutdown
     // ---------------------------------------------------------------------
     {
-      const r = await exerciseTarget(mod, baseUrl, {
-        label: "session env",
-        epoch: "epoch-session-env",
-        envOverrides: { session: " Work " },
-      });
-      assert.equal(r.queries[0].session, "work");
-      assert.deepEqual(r.registrations, [{ chat_id: CHAT_ID, session: "work" }]);
-      assert.deepEqual(r.unregistrations, [{ chat_id: CHAT_ID, session: "work" }]);
-      assert.equal(r.sends[0].payload.session, "work");
-      assert.equal(r.sends[0].payload.text, r.reply, "extension must not add the [session] prefix");
-    }
-    {
-      const r = await exerciseTarget(mod, baseUrl, {
-        label: "session alias env",
-        epoch: "epoch-session-alias",
-        envOverrides: { session: "Other", sessionEnv: "PI_DC_BRIDGE_SESSION" },
-      });
-      assert.equal(r.queries[0].session, "other");
-      assert.deepEqual(r.registrations, [{ chat_id: CHAT_ID, session: "other" }]);
-    }
-    for (const key of ["session", "session_name", "sessionName"]) {
-      const cfgPath = writeConfigFile({
-        url: baseUrl,
-        token: TOKEN,
-        poll_ms: 25,
-        [key]: " Work ",
-      });
-      const r = await exerciseTarget(mod, baseUrl, {
-        label: `file session ${key}`,
-        epoch: `epoch-session-file-${key}`,
-        envOverrides: { configPath: cfgPath },
-      });
-      assert.equal(r.queries[0].session, "work", `file key ${key}`);
-      assert.deepEqual(r.registrations, [{ chat_id: CHAT_ID, session: "work" }]);
-      assert.equal(r.sends[0].payload.session, "work");
-    }
-    {
-      // Explicit `default` counts as configured and is sent.
-      const r = await exerciseTarget(mod, baseUrl, {
-        label: "explicit default session",
-        epoch: "epoch-session-default",
-        envOverrides: { session: "default" },
-      });
-      assert.equal(r.queries[0].session, "default");
-      assert.deepEqual(r.registrations, [{ chat_id: CHAT_ID, session: "default" }]);
-      const saved = JSON.parse(fs.readFileSync(r.statePath, "utf8"));
-      assert.deepEqual(Object.keys(saved.targets), [`chat_id:${CHAT_ID}|default`]);
-    }
-    {
-      // Invalid session: warning plus legacy mode (no session field anywhere).
-      const before = stderrLines.length;
-      const r = await exerciseTarget(mod, baseUrl, {
-        label: "invalid session",
-        epoch: "epoch-session-invalid",
-        envOverrides: { session: "bad name!" },
-      });
-      assert.ok(
-        stderrLines.slice(before).some((l) => l.includes("ignoring invalid session name")),
-        "invalid session must warn"
-      );
-      assert.equal(r.queries[0].session, null);
-      assert.deepEqual(r.registrations, [{ chat_id: CHAT_ID }]);
-      assert.deepEqual(r.unregistrations, [{ chat_id: CHAT_ID }]);
-      assert.ok(!("session" in r.sends[0].payload), "legacy send must omit session");
-    }
-
-    // ---------------------------------------------------------------------
-    // Scenario J: per-session default state files in one HOME do not clobber
-    // ---------------------------------------------------------------------
-    {
-      const home = freshHomeDir("multi");
-      const prevHome = process.env.HOME;
-      const runDefaultPath = async (session, epoch, label) => {
-        setEnv(baseUrl);
-        delete process.env.DELTACHAT_BRIDGE_STATE;
-        delete process.env.PI_DC_BRIDGE_STATE;
-        process.env.HOME = home;
-        if (session !== undefined) process.env.DELTACHAT_BRIDGE_SESSION = session;
-        resetServer(epoch, [
-          { seq: 1, msg_id: 1901, text: `${label} question`, sender: "alice@example.org" },
-        ]);
-        const fake = createFakePi();
+      const attemptName = async (label, { envOverrides = {}, sessionContext } = {}) => {
+        setEnv(baseUrl, { chatId: null, ...envOverrides });
+        resetServer(`epoch-group-${label}`, []);
+        const fake = createFakePi(sessionContext);
         mod.default(fake.pi);
         await fake.emit("session_start");
-        await waitFor(() => fake.injections.length === 1, `${label} injection`);
-        const queries = state.inboxQueries.map((q) => ({ ...q }));
+        await waitFor(() => state.sessionCreations.length === 1, `${label} provisioning`);
+        const payload = { ...state.sessionCreations[0].payload };
+        const authorized = state.sessionCreations[0].authorized;
         await fake.emit("session_shutdown", {});
-        return { fake, queries };
+        return { payload, authorized };
       };
+
+      // session name wins over cwd
+      {
+        const r = await attemptName("sessname", {
+          sessionContext: { sessionId: "grp-1", sessionName: "My Session", cwd: "/tmp/other-proj" },
+        });
+        assert.deepEqual(r.payload, { name: "My Session" });
+        assert.equal(r.authorized, true);
+      }
+      // cwd basename fallback
+      {
+        const r = await attemptName("cwd", {
+          sessionContext: { sessionId: "grp-2", cwd: "/tmp/myproj" },
+        });
+        assert.deepEqual(r.payload, { name: "myproj" });
+      }
+      // "pi" fallback
+      {
+        const r = await attemptName("pi", {
+          sessionContext: { sessionId: "grp-3", cwd: "/" },
+        });
+        assert.deepEqual(r.payload, { name: "pi" });
+      }
+      // env override wins over session name (also PI_ alias)
+      {
+        const r = await attemptName("envname", {
+          envOverrides: { groupName: " Env Name ", groupNameEnv: "PI_DC_BRIDGE_GROUP_NAME" },
+          sessionContext: { sessionId: "grp-4", sessionName: "Session Name", cwd: "/tmp/x" },
+        });
+        assert.deepEqual(r.payload, { name: "Env Name" });
+      }
+      // blank env override ignored -> session name
+      {
+        const r = await attemptName("blankenv", {
+          envOverrides: { groupName: "   " },
+          sessionContext: { sessionId: "grp-4b", sessionName: "Session Name", cwd: "/tmp/x" },
+        });
+        assert.deepEqual(r.payload, { name: "Session Name" });
+      }
+      // file overrides group_name / groupName win over session name
+      for (const [key2, expected] of [["group_name", "File Name"], ["groupName", "Camel Name"]]) {
+        const cfgPath = writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, chatId: undefined, [key2]: expected });
+        const r = await attemptName(`file-${key2}`, {
+          envOverrides: { configPath: cfgPath },
+          sessionContext: { sessionId: "grp-5", sessionName: "Session Name", cwd: "/tmp/x" },
+        });
+        assert.deepEqual(r.payload, { name: expected }, `file key ${key2}`);
+      }
+
+      // Full auto-provision flow: poll/register/send use returned chat_id;
+      // state stores group + cursor, mode 0600, no token.
+      {
+        const sp = freshStatePath("group");
+        setEnv(baseUrl, { chatId: null, statePath: sp });
+        resetServer("epoch-group-full", [
+          { seq: 1, msg_id: 3001, text: "group hello", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "grp-full", sessionName: "Full Group" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => fake.injections.some((i) => i.text === "group hello"), "group injection");
+        assert.equal(state.sessionCreations.length, 1);
+        assert.deepEqual(state.sessionCreations[0].payload, { name: "Full Group" });
+        assert.equal(state.sessionCreations[0].authorized, true);
+        assert.equal(state.inboxQueries[0].chat_id, "555");
+        assert.deepEqual(state.registrations, [{ chat_id: 555 }]);
+
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "group reply" }] },
+        });
+        await fake.emit("agent_settled", {});
+        await waitFor(() => state.sends.length === 1, "group reply send");
+        assert.equal(state.sends[0].payload.chat_id, 555);
+        assert.equal(state.sends[0].payload.text, "group reply");
+        assert.ok(!("session" in state.sends[0].payload));
+        await fake.emit("session_shutdown", {});
+        assert.deepEqual(state.unregistrations, [{ chat_id: 555 }]);
+
+        const saved = JSON.parse(fs.readFileSync(sp, "utf8"));
+        assert.equal(saved.version, 2);
+        assert.equal(saved.group.chat_id, 555);
+        assert.equal(saved.group.name, "Full Group");
+        assert.equal(saved.group.after, 1);
+        assert.equal(saved.targets.group.chat_id, 555);
+        assert.equal(fs.statSync(sp).mode & 0o777, 0o600);
+        assert.ok(!fs.readFileSync(sp, "utf8").includes(TOKEN));
+
+        // Reload same pi session id + same state file: reuse group/cursor, no /sessions.
+        state.sessionCreations.length = 0;
+        state.messages = [
+          { seq: 1, msg_id: 3001, text: "group hello", sender: "alice@example.org" },
+          { seq: 2, msg_id: 3002, text: "group second", sender: "alice@example.org" },
+        ];
+        setEnv(baseUrl, { chatId: null, statePath: sp });
+        const fake2 = createFakePi({ sessionId: "grp-full", sessionName: "Full Group" });
+        mod.default(fake2.pi);
+        await fake2.emit("session_start");
+        await waitFor(() => fake2.injections.some((i) => i.text === "group second"), "group reload injection");
+        await sleep(80);
+        assert.deepEqual(fake2.injections.map((i) => i.text), ["group second"]);
+        assert.equal(state.sessionCreations.length, 0, "reload must reuse stored group");
+        await fake2.emit("session_shutdown", {});
+      }
+
+      // Explicit target never calls POST /sessions.
+      {
+        const r = await exerciseTarget(mod, baseUrl, {
+          label: "explicit no sessions call",
+          epoch: "epoch-explicit-nosessions",
+          envOverrides: { chatId: CHAT_ID },
+        });
+        assert.equal(r.sends[0].payload.chat_id, CHAT_ID);
+        assert.equal(state.sessionCreations.length, 0);
+      }
+
+      // Provisioning failure: logged (redacted), no poll of undefined target, retries.
+      {
+        const sp = freshStatePath("group-fail");
+        setEnv(baseUrl, { chatId: null, statePath: sp });
+        resetServer("epoch-group-fail", [
+          { seq: 1, msg_id: 3101, text: "after provision", sender: "alice@example.org" },
+        ]);
+        state.failSessions = true;
+        const fake = createFakePi({ sessionId: "grp-fail", sessionName: "Fail Group" });
+        mod.default(fake.pi);
+        const before = stderrLines.length;
+        await fake.emit("session_start");
+        await waitFor(
+          () => stderrLines.slice(before).some((l) => l.includes("create session group failed")),
+          "provisioning failure log"
+        );
+        await sleep(90);
+        assert.equal(state.inboxQueries.length, 0, "must not poll an undefined target");
+        state.failSessions = false;
+        await waitFor(() => fake.injections.some((i) => i.text === "after provision"), "provision retry injection");
+        assert.ok(state.sessionCreations.length >= 2, "provisioning must retry on later ticks");
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Shutdown during provisioning: group not used/registered after response.
+      {
+        const sp = freshStatePath("group-shutdown");
+        setEnv(baseUrl, { chatId: null, statePath: sp });
+        resetServer("epoch-group-shutdown", []);
+        state.sessionDelayMs = 300;
+        const fake = createFakePi({ sessionId: "grp-shutdown", sessionName: "Slow Group" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => state.inFlightSessions >= 1, "provisioning in flight");
+        await fake.emit("session_shutdown", {});
+        await sleep(450);
+        state.sessionDelayMs = 0;
+        assert.equal(state.inboxQueries.length, 0, "shutdown during provisioning must not poll");
+        assert.equal(state.registrations.length, 0, "shutdown during provisioning must not register");
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario J: per-pi-session default state files (new id = new group),
+    // sanitized session id component
+    // ---------------------------------------------------------------------
+    {
+      const home = freshHomeDir("groups");
+      const prevHome = process.env.HOME;
       try {
         const agentDir = path.join(home, ".pi", "agent");
-        const workState = path.join(agentDir, "deltachat-bridge-state.work.json");
-        const otherState = path.join(agentDir, "deltachat-bridge-state.other.json");
-        const defaultState = path.join(agentDir, "deltachat-bridge-state.default.json");
+        const runGroup = async (sessionId, epoch, label) => {
+          setEnv(baseUrl, { chatId: null });
+          delete process.env.DELTACHAT_BRIDGE_STATE;
+          delete process.env.PI_DC_BRIDGE_STATE;
+          process.env.HOME = home;
+          resetServer(epoch, [
+            { seq: 1, msg_id: 3201, text: `${label} question`, sender: "alice@example.org" },
+          ]);
+          const fake = createFakePi({ sessionId, sessionName: label });
+          mod.default(fake.pi);
+          await fake.emit("session_start");
+          await waitFor(() => fake.injections.length === 1, `${label} injection`);
+          const creations = state.sessionCreations.map((c) => ({ ...c.payload }));
+          await fake.emit("session_shutdown", {});
+          return { fake, creations };
+        };
 
-        const w = await runDefaultPath("work", "epoch-home-work", "work home");
-        assert.equal(w.queries[0].session, "work");
-        assert.ok(fs.existsSync(workState), "work session state file");
-        const workContent = fs.readFileSync(workState, "utf8");
-        assert.deepEqual(JSON.parse(workContent).targets, {
-          [`chat_id:${CHAT_ID}|work`]: { epoch: "epoch-home-work", after: 1 },
-        });
+        const g1 = await runGroup("sess-one", "epoch-home-g1", "one");
+        assert.deepEqual(g1.creations, [{ name: "one" }]);
+        const f1 = path.join(agentDir, "deltachat-bridge-state.sess-one.json");
+        assert.ok(fs.existsSync(f1), "sess-one state file");
+        assert.equal(JSON.parse(fs.readFileSync(f1, "utf8")).group.chat_id, 555);
 
-        const o = await runDefaultPath("other", "epoch-home-other", "other home");
-        assert.equal(o.queries[0].session, "other");
-        assert.ok(fs.existsSync(otherState), "other session state file");
-        assert.equal(
-          fs.readFileSync(workState, "utf8"),
-          workContent,
-          "other session must not clobber work state"
-        );
-        assert.deepEqual(JSON.parse(fs.readFileSync(otherState, "utf8")).targets, {
-          [`chat_id:${CHAT_ID}|other`]: { epoch: "epoch-home-other", after: 1 },
-        });
+        const g2 = await runGroup("sess-two", "epoch-home-g2", "two");
+        assert.deepEqual(g2.creations, [{ name: "two" }]);
+        const f2 = path.join(agentDir, "deltachat-bridge-state.sess-two.json");
+        assert.ok(fs.existsSync(f2), "sess-two state file");
+        assert.equal(JSON.parse(fs.readFileSync(f2, "utf8")).group.chat_id, 555);
+        assert.ok(fs.existsSync(f1));
+        assert.equal(JSON.parse(fs.readFileSync(f1, "utf8")).group.chat_id, 555);
 
-        const d = await runDefaultPath(undefined, "epoch-home-default", "default home");
-        assert.equal(d.queries[0].session, null);
-        assert.ok(fs.existsSync(defaultState), "legacy session state file");
-        assert.deepEqual(JSON.parse(fs.readFileSync(defaultState, "utf8")).targets, {
-          [`chat_id:${CHAT_ID}|default`]: { epoch: "epoch-home-default", after: 1 },
-        });
+        // Sanitized session id: traversal separators become underscores.
+        const g3 = await runGroup("../evil/session!", "epoch-home-g3", "three");
+        assert.equal(g3.creations.length, 1);
+        const sanitized = path.join(agentDir, "deltachat-bridge-state._evil_session_.json");
+        assert.ok(fs.existsSync(sanitized), "sanitized state file");
       } finally {
         if (prevHome === undefined) delete process.env.HOME;
         else process.env.HOME = prevHome;
-        delete process.env.DELTACHAT_BRIDGE_SESSION;
       }
     }
 
@@ -1156,14 +1292,13 @@ async function main() {
         path.join(agentDir, "deltachat-bridge-state.json"),
         JSON.stringify({
           version: 1,
-          targets: { [`chat_id:${CHAT_ID}`]: { epoch: "epoch-legacy-migrate", after: 1 } },
+          targets: { [`chat_id:${CHAT_ID}|work`]: { epoch: "epoch-legacy-migrate", after: 1 } },
         })
       );
       try {
         setEnv(baseUrl);
         delete process.env.DELTACHAT_BRIDGE_STATE;
         delete process.env.PI_DC_BRIDGE_STATE;
-        delete process.env.DELTACHAT_BRIDGE_SESSION;
         process.env.HOME = home;
         resetServer("epoch-legacy-migrate", [
           { seq: 1, msg_id: 2001, text: "already seen legacy", sender: "alice@example.org" },
@@ -1177,64 +1312,18 @@ async function main() {
           "legacy migration injection"
         );
         assert.equal(state.inboxQueries[0].after, "1", "legacy cursor must resume");
-        assert.equal(state.inboxQueries[0].session, null);
         await sleep(60);
         assert.deepEqual(fake.injections.map((i) => i.text), ["new legacy message"]);
         await fake.emit("session_shutdown", {});
-        const migrated = path.join(agentDir, "deltachat-bridge-state.default.json");
-        assert.ok(fs.existsSync(migrated), "legacy state must migrate to per-session default file");
+        const migrated = path.join(agentDir, "deltachat-bridge-state.smoke-session-1.json");
+        assert.ok(fs.existsSync(migrated), "legacy state must migrate to per-pi-session file");
         assert.deepEqual(JSON.parse(fs.readFileSync(migrated, "utf8")).targets, {
-          [`chat_id:${CHAT_ID}|default`]: { epoch: "epoch-legacy-migrate", after: 2 },
+          [`chat_id:${CHAT_ID}`]: { epoch: "epoch-legacy-migrate", after: 2 },
         });
       } finally {
         if (prevHome === undefined) delete process.env.HOME;
         else process.env.HOME = prevHome;
       }
-    }
-
-    // ---------------------------------------------------------------------
-    // Scenario L: explicit shared state file keeps per-session keys under
-    // sequential use (processes run one after another here; concurrent
-    // processes sharing one explicit path can clobber each other, so use
-    // distinct paths per process); legacy keys without a suffix resume
-    // as `default`
-    // ---------------------------------------------------------------------
-    {
-      const sp = freshStatePath("shared");
-      await exerciseTarget(mod, baseUrl, {
-        label: "shared work",
-        epoch: "epoch-shared",
-        envOverrides: { session: "work", statePath: sp },
-      });
-      await exerciseTarget(mod, baseUrl, {
-        label: "shared other",
-        epoch: "epoch-shared",
-        envOverrides: { session: "other", statePath: sp },
-      });
-      const saved = JSON.parse(fs.readFileSync(sp, "utf8"));
-      assert.deepEqual(saved.targets[`chat_id:${CHAT_ID}|work`], { epoch: "epoch-shared", after: 1 });
-      assert.deepEqual(saved.targets[`chat_id:${CHAT_ID}|other`], { epoch: "epoch-shared", after: 1 });
-
-      const sp2 = writeStateFile({
-        version: 1,
-        targets: { [`chat_id:${CHAT_ID}`]: { epoch: "epoch-explicit-legacy", after: 1 } },
-      });
-      setEnv(baseUrl, { statePath: sp2 });
-      resetServer("epoch-explicit-legacy", [
-        { seq: 2, msg_id: 2101, text: "explicit legacy resumed", sender: "alice@example.org" },
-      ]);
-      const fake = createFakePi();
-      mod.default(fake.pi);
-      await fake.emit("session_start");
-      await waitFor(
-        () => fake.injections.some((i) => i.text === "explicit legacy resumed"),
-        "explicit legacy key injection"
-      );
-      assert.equal(state.inboxQueries[0].after, "1");
-      await fake.emit("session_shutdown", {});
-      assert.deepEqual(JSON.parse(fs.readFileSync(sp2, "utf8")).targets, {
-        [`chat_id:${CHAT_ID}|default`]: { epoch: "epoch-explicit-legacy", after: 2 },
-      });
     }
 
     assert.ok(
