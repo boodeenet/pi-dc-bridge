@@ -79,6 +79,30 @@ defmodule PiDcBridge.DCClientTest do
     assert Enum.uniq(ids) == ids
   end
 
+  test "fake dc server ignores partial .tmp incoming files", %{tmp: tmp, incoming: incoming} do
+    cfg = TestHelpers.make_config(tmp)
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+    on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
+    :ok = DCClient.subscribe(dc)
+
+    # A writer still publishing (`.tmp` before its atomic rename) must be
+    # ignored, not ingested/deleted — let the fake poll the directory a few
+    # times, then confirm the complete file still ingests normally.
+    File.mkdir_p!(incoming)
+    partial = Path.join(incoming, "event-999999.json.tmp")
+    File.write!(partial, "{partial")
+    Process.sleep(200)
+    assert File.exists?(partial)
+
+    TestHelpers.write_incoming(
+      incoming,
+      TestHelpers.incoming(10, 601, "hello", "alice@example.org")
+      |> Map.put("contextId", 1)
+    )
+
+    assert_receive {:dc_event, %{"event" => %{"kind" => "IncomingMsg", "msgId" => 601}}}, 3_000
+  end
+
   test "reuses existing account on restart", %{tmp: tmp, log: log} do
     cfg = TestHelpers.make_config(tmp)
     {:ok, dc} = TestHelpers.start_dc(cfg)
