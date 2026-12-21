@@ -27,6 +27,8 @@ defmodule FakeDcServer do
     state = %{
       next_account: 1,
       next_msg: 100,
+      next_contact: nil,
+      next_chat: nil,
       accounts: Map.new(preload["accounts"] || [], fn a -> {a["id"], a} end),
       messages: map_by_id(preload["messages"] || []),
       contacts: map_by_id(preload["contacts"] || []),
@@ -56,6 +58,20 @@ defmodule FakeDcServer do
       end
 
     state = %{state | next_account: next_account}
+
+    next_contact =
+      case preload["next_contact"] do
+        n when is_integer(n) -> n
+        _ -> max_next_id(state.contacts, 10)
+      end
+
+    next_chat =
+      case preload["next_chat"] do
+        n when is_integer(n) -> n
+        _ -> max_next_id(state.chats, 1000)
+      end
+
+    state = %{state | next_contact: next_contact, next_chat: next_chat}
 
     if is_binary(state.incoming_dir) do
       File.mkdir_p!(state.incoming_dir)
@@ -108,6 +124,13 @@ defmodule FakeDcServer do
     case Map.keys(accounts) do
       [] -> 1
       ids -> Enum.max(ids) + 1
+    end
+  end
+
+  defp max_next_id(map, default) do
+    case Map.keys(map) do
+      [] -> default
+      ids -> max(Enum.max(ids) + 1, default)
     end
   end
 
@@ -327,6 +350,72 @@ defmodule FakeDcServer do
     state
   end
 
+  defp handle_method("create_contact", [_account_id, address, name], id, state) do
+    contact_id = state.next_contact || 10
+
+    contact = %{
+      "id" => contact_id,
+      "address" => address,
+      "name" => name,
+      "displayName" => name,
+      "authName" => "",
+      "color" => "#000000",
+      "e2eeAvail" => true,
+      "freshness" => "Fresh",
+      "isBlocked" => false,
+      "isBot" => false,
+      "isKeyContact" => false,
+      "lastSeen" => 0,
+      "status" => ""
+    }
+
+    state = %{
+      state
+      | next_contact: contact_id + 1,
+        contacts: Map.put(state.contacts, contact_id, contact)
+    }
+
+    reply(id, :result, contact_id)
+    state
+  end
+
+  defp handle_method("create_group_chat", [_account_id, name, _protected], id, state) do
+    chat_id = state.next_chat || 1000
+
+    chat = %{
+      "id" => chat_id,
+      "name" => name,
+      "chatType" => "Group",
+      "archived" => false,
+      "color" => "#000000",
+      "isContactRequest" => false,
+      "isDeviceChat" => false,
+      "isEncrypted" => true,
+      "isMuted" => false,
+      "isSelfTalk" => false,
+      "isUnpromoted" => true,
+      "pinned" => false
+    }
+
+    state = %{
+      state
+      | next_chat: chat_id + 1,
+        chats: Map.put(state.chats, chat_id, chat),
+        chat_contacts: Map.put(state.chat_contacts, chat_id, [1])
+    }
+
+    reply(id, :result, chat_id)
+    state
+  end
+
+  defp handle_method("add_contact_to_chat", [_account_id, chat_id, contact_id], id, state) do
+    existing = Map.get(state.chat_contacts, chat_id, [1])
+    updated = if contact_id in existing, do: existing, else: existing ++ [contact_id]
+    state = %{state | chat_contacts: Map.put(state.chat_contacts, chat_id, updated)}
+    reply(id, :result, nil)
+    state
+  end
+
   defp handle_method("create_chat_by_contact_id", [_account_id, contact_id], id, state) do
     chat_id = 1000 + contact_id
     state = %{state | chat_contacts: Map.put(state.chat_contacts, chat_id, [1, contact_id])}
@@ -385,7 +474,19 @@ defmodule FakeDcServer do
         message
       end
 
-    state = %{state | next_msg: msg_id + 1, messages: Map.put(state.messages, msg_id, message)}
+    chats =
+      case Map.get(state.chats, chat_id) do
+        %{} = chat -> Map.put(state.chats, chat_id, Map.put(chat, "isUnpromoted", false))
+        _ -> state.chats
+      end
+
+    state = %{
+      state
+      | next_msg: msg_id + 1,
+        messages: Map.put(state.messages, msg_id, message),
+        chats: chats
+    }
+
     reply(id, :result, msg_id)
     state
   end

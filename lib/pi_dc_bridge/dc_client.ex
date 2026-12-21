@@ -120,6 +120,23 @@ defmodule PiDcBridge.DCClient do
     call(client, "get_chat_id_by_contact_id", [account_id, contact_id])
   end
 
+  @doc """
+  Create a contact. The public argument order is `(name, address)`;
+  the real `deltachat-rpc-server` expects `[account_id, address, name]`
+  (verified against the installed server).
+  """
+  def create_contact(client \\ __MODULE__, account_id, name, address) do
+    call(client, "create_contact", [account_id, address, name])
+  end
+
+  def create_group_chat(client \\ __MODULE__, account_id, name, protected? \\ false) do
+    call(client, "create_group_chat", [account_id, name, protected?])
+  end
+
+  def add_contact_to_chat(client \\ __MODULE__, account_id, chat_id, contact_id) do
+    call(client, "add_contact_to_chat", [account_id, chat_id, contact_id])
+  end
+
   def markseen(client \\ __MODULE__, account_id, msg_ids) do
     call(client, "markseen_msgs", [account_id, List.wrap(msg_ids)])
   end
