@@ -23,6 +23,55 @@ service user/group `pi_dc_bridge`, release directory
 environment file `/etc/pi_dc_bridge/pi_dc_bridge.env`, and log
 `/var/log/pi_dc_bridge/bridge.log`.
 
+## Install or update with the script
+
+The primary install and update path on Linux is the idempotent installer
+`scripts/install-linux.sh`. Build the release from the repository root, then
+run the script as root:
+
+```sh
+MIX_ENV=prod mix release pi_dc_bridge
+sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json
+```
+
+Run it from the repository root. `--config` points at your config (e.g.
+`~/pi-dc-bridge-config.json` as created in the README; the unquoted `~` is
+expanded by your shell before `sudo` runs) and `--release` defaults to
+`_build/prod/rel/pi_dc_bridge`.
+
+The script creates the service group/user and home idempotently, creates the
+release, config, log and state directories mode `0700`, copies the release
+without deleting `accounts/` or `data/`, installs the config and the cookie
+environment file only when they are missing (an existing config and cookie
+are never overwritten; an existing cookie is validated before anything
+changes), templates the bundled systemd unit from the release copy with the
+configured paths/user/group, reloads systemd, enables the service, and
+starts it. To install or update without starting the service (for example to
+review the unit first), pass `--no-start`; start it afterwards with
+`systemctl start pi_dc_bridge`.
+
+Flags (both `--flag VALUE` and `--flag=VALUE` forms work):
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--release DIR` | `_build/prod/rel/pi_dc_bridge` | Built release directory |
+| `--config PATH` | `./config.json` | Source config, installed only if the target config is missing |
+| `--no-start` | | Install/enable only; do not start the service |
+| `-h`, `--help` | | Show usage |
+
+All paths and the service identity can be overridden in the environment:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `pi_dc_bridge_user` | `pi_dc_bridge` | Service user |
+| `pi_dc_bridge_group` | `pi_dc_bridge` | Service group |
+| `pi_dc_bridge_dir` | `/usr/local/pi_dc_bridge` | Release directory |
+| `pi_dc_bridge_config` | `/etc/pi_dc_bridge/config.json` | Config path |
+| `pi_dc_bridge_env_file` | `/etc/pi_dc_bridge/pi_dc_bridge.env` | Root-only cookie env file path |
+| `pi_dc_bridge_log` | `/var/log/pi_dc_bridge/bridge.log` | Log path |
+| `pi_dc_bridge_unit_dir` | `/etc/systemd/system` | Directory for the installed unit |
+| `pi_dc_bridge_home` | `/var/lib/pi_dc_bridge` | Home for a newly created service user |
+
 ## Release
 
 Build the release from the repository root:
@@ -41,9 +90,167 @@ For the systemd service, `/etc/pi_dc_bridge/pi_dc_bridge.env` is
 authoritative for `RELEASE_COOKIE` (and any `PATH`/`RELEASE_DISTRIBUTION`/
 `RELEASE_TMP` overrides) and takes precedence over the release fallback.
 
-## Install
+## Check status, logs and health
 
-Run as root.
+```sh
+systemctl status pi_dc_bridge
+journalctl -u pi_dc_bridge -n 100 --no-pager
+tail -f /var/log/pi_dc_bridge/bridge.log
+curl -sS http://127.0.0.1:4567/health
+```
+
+Adjust the port in the health check to `send_control_port` from your config
+if you changed it. `bridge.log` is the primary app log (Logger file output
+selected by `LOG_FILE` in the unit) for normal application logs. The journal
+additionally captures stdout/stderr, including early VM/boot output and
+crashes: startup validation errors (for example a missing `pi`/
+`deltachat-rpc-server` executable or a bad config path, raised while the
+release boots) go to the journal/stderr, not to `bridge.log`, so check
+`journalctl -u pi_dc_bridge` first for startup validation failures and use
+`bridge.log` for normal app logs.
+
+## Update
+
+Update by building a new release and re-running the installer; there is no
+separate update procedure. On an update the script stops an active service
+(`systemctl stop pi_dc_bridge`) before copying the new release files over the
+installation (`cp -a _build/prod/rel/pi_dc_bridge/. /usr/local/pi_dc_bridge/`),
+so the running node is not replaced under a live VM, and starts it again
+(`systemctl start pi_dc_bridge`) unless `--no-start` was passed. It preserves
+`accounts/` and `data/`, and leaves the existing
+`/etc/pi_dc_bridge/config.json` and the `RELEASE_COOKIE` in
+`/etc/pi_dc_bridge/pi_dc_bridge.env` untouched: never overwrite existing
+config or cookie on update.
+
+```sh
+MIX_ENV=prod mix release pi_dc_bridge
+sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json
+```
+
+With `--no-start` an update leaves a previously running service stopped;
+start it with `systemctl start pi_dc_bridge` when ready. Then re-check
+status, logs and `/health` as above. Do not re-run manual config or cookie
+install steps on update: the script's guarded config install leaves an
+existing config in place, and an existing cookie is validated, never
+regenerated.
+
+## The systemd unit
+
+The bundled unit runs `bin/pi_dc_bridge start` in the foreground
+(`Type=simple`) so systemd tracks the BEAM VM directly, stops it with
+`bin/pi_dc_bridge stop` (`ExecStop=-/usr/local/pi_dc_bridge/bin/pi_dc_bridge stop`;
+the leading `-` makes the stop tolerant of an already-dead or stopped node,
+so a `systemctl stop` after a failed/dead start does not report a spurious
+failure), and restarts it on failure (`Restart=on-failure`,
+`RestartSec=5`). Graceful stop is bounded by `TimeoutStopSec=30` with
+`KillMode=mixed`. It sets `UMask=0077` (new files/directories are not
+world-readable by default), `RuntimeDirectory=pi_dc_bridge` with
+`RuntimeDirectoryMode=0700` and `Environment=RELEASE_TMP=/run/pi_dc_bridge`
+for runtime
+state, `PI_DC_CONFIG`, `LOG_FILE` and
+`RELEASE_NODE=pi_dc_bridge@127.0.0.1`, and reads
+`/etc/pi_dc_bridge/pi_dc_bridge.env` via `EnvironmentFile` for
+`RELEASE_COOKIE` and optional overrides. `WorkingDirectory` is the stable
+release directory `/usr/local/pi_dc_bridge`; `deltachat-rpc-server` stores
+its account database in `accounts/` under that directory, so keep it stable.
+
+Manage it with `systemctl start|stop|restart|status pi_dc_bridge` as root.
+
+Size-based log rotation is handled by the bridge itself, not by systemd:
+rotated archives (`bridge.log.0`, `bridge.log.1`, …) are created in the same
+directory as the log file (`/var/log/pi_dc_bridge` by default). Rotation is
+bounded by `log_max_no_bytes`/`log_max_no_files` from the bridge config
+(defaults `5242880` bytes / `5` archives), or `LOG_MAX_NO_BYTES`/
+`LOG_MAX_NO_FILES` set in `/etc/pi_dc_bridge/pi_dc_bridge.env` or as unit
+`Environment=` entries.
+
+## Local `pi`, Node, and service user
+
+The unit runs as `User=pi_dc_bridge`/`Group=pi_dc_bridge` by default. This
+deployment does not install `deltachat-rpc-server`, `pi` or Node, and it does
+not modify any other user's home directory. `pi` is commonly a Node program
+installed for one user (e.g. under `/home/<user>/.local/bin`), so the service
+must run as a user that can execute it, reach its home/config, and access the
+project (`default_cwd`) it works in:
+
+- Choose a suitable `User=` (and matching `Group=`): either keep
+  `pi_dc_bridge` (created by the script with home `/var/lib/pi_dc_bridge`;
+  install `pi`/Node for that user or on a shared path) or edit
+  `User=`/`Group=` in the installed unit to an existing user that owns the
+  local `pi`/Node install (and has `pi` configured under its home), then
+  `systemctl daemon-reload`. If you change them, set `SERVICE_USER`/
+  `SERVICE_GROUP` in the manual snippets below (or `pi_dc_bridge_user`/
+  `pi_dc_bridge_group` for the script) to the same values. Make sure that
+  user can traverse and read/write `/usr/local/pi_dc_bridge` (including
+  `accounts/` and `data/`), `/etc/pi_dc_bridge/config.json`,
+  `/var/log/pi_dc_bridge`, and the project directory.
+- Put user-local tool directories first on `PATH` via
+  `/etc/pi_dc_bridge/pi_dc_bridge.env`, e.g.
+  `PATH=/home/<user>/.local/bin:/usr/local/bin:/usr/bin:/bin` (adjust the
+  home directory to the service user). systemd starts services with a
+  minimal `PATH`, so this entry overrides it and propagates to the child
+  `pi`/`deltachat-rpc-server` processes. Alternatively set absolute
+  `PI_BIN`/`DC_SERVER` paths in the config or the same env file.
+- Restart after changing these: `systemctl restart pi_dc_bridge`.
+
+If executable validation fails, check `journalctl -u pi_dc_bridge` (the
+journal, where startup validation errors on stderr appear — not
+`bridge.log`) for a
+`bad path: <label> executable not found or not executable: <path>` message.
+"Executable not found" under systemd is usually a `PATH`/service-user
+problem (a `PATH` without the tool's directory in `pi_dc_bridge.env`, or a
+service user that cannot traverse the install/home), not a missing release
+binary.
+
+## Erlang distribution and epmd
+
+The release defaults to a named Erlang node (`RELEASE_DISTRIBUTION=name` via
+`rel/env.sh.eex`, `RELEASE_NODE=pi_dc_bridge@127.0.0.1` in the unit).
+Starting the release therefore starts `epmd` (the Erlang Port Mapper
+Daemon, TCP port 4369). It is used by `bin/pi_dc_bridge remote`,
+`bin/pi_dc_bridge stop` (the unit's `ExecStop`), `bin/pi_dc_bridge pid`, and
+remote `:observer`. Under systemd `epmd` may stay running after the bridge
+stops or be reaped with the service cgroup; either way it is not a health
+indicator — use `systemctl status pi_dc_bridge` and the `/health` endpoint
+to tell whether the bridge itself is running.
+
+The default unit keeps distribution enabled and the RPC `ExecStop` so
+`systemctl stop` can ask the node to stop gracefully via
+`bin/pi_dc_bridge stop` (tolerated with the `-` prefix if the node is
+already gone). If remote introspection and RPC-based stop are not needed,
+set `RELEASE_DISTRIBUTION=none` in `/etc/pi_dc_bridge/pi_dc_bridge.env` to
+avoid starting `epmd`, and add a systemd drop-in that disables the RPC
+`ExecStop` — with distribution off there is no node for `bin/pi_dc_bridge stop`
+to reach, and systemd's SIGTERM to the main BEAM process (within
+`TimeoutStopSec`) should stop it instead:
+
+```sh
+systemctl edit pi_dc_bridge
+```
+
+In the editor, add a `[Service]` section with an empty `ExecStop=` to reset
+the inherited stop command:
+
+```ini
+[Service]
+ExecStop=
+```
+
+Then apply it and restart/stop as usual:
+
+```sh
+systemctl daemon-reload
+systemctl restart pi_dc_bridge
+```
+
+With that drop-in in place, `systemctl stop|restart pi_dc_bridge` sends
+SIGTERM to the BEAM within `TimeoutStopSec` rather than relying on
+`bin/pi_dc_bridge stop` reaching a distributed node.
+
+## Manual reference
+
+The steps below are the manual equivalents of what `scripts/install-linux.sh`
+does, kept as a reference for non-standard setups. Run as root.
 
 Define the service user/group variables used throughout the snippets below.
 They must match the unit's `User=`/`Group=`; if you change them here, edit
@@ -135,7 +342,7 @@ grep -q '^RELEASE_COOKIE=.' /etc/pi_dc_bridge/pi_dc_bridge.env || \
 
 The environment file is plain `KEY=VALUE` lines (no `export`, no shell
 quoting). It holds `RELEASE_COOKIE=...` and any optional overrides such as
-`PATH=...` (see "Local `pi`, Node, and service user" below).
+`PATH=...` (see "Local `pi`, Node, and service user" above).
 
 Install the bundled unit and enable/start the service:
 
@@ -146,93 +353,7 @@ install -m 644 \
 systemctl daemon-reload && systemctl enable --now pi_dc_bridge
 ```
 
-## Check status, logs and health
-
-```sh
-systemctl status pi_dc_bridge
-journalctl -u pi_dc_bridge -n 100 --no-pager
-tail -f /var/log/pi_dc_bridge/bridge.log
-curl -sS http://127.0.0.1:4567/health
-```
-
-Adjust the port in the health check to `send_control_port` from your config
-if you changed it. `bridge.log` is the primary app log (Logger file output
-selected by `LOG_FILE` in the unit) for normal application logs. The journal
-additionally captures stdout/stderr, including early VM/boot output and
-crashes: startup validation errors (for example a missing `pi`/
-`deltachat-rpc-server` executable or a bad config path, raised while the
-release boots) go to the journal/stderr, not to `bridge.log`, so check
-`journalctl -u pi_dc_bridge` first for startup validation failures and use
-`bridge.log` for normal app logs.
-
-## The systemd unit
-
-The bundled unit runs `bin/pi_dc_bridge start` in the foreground
-(`Type=simple`) so systemd tracks the BEAM VM directly, stops it with
-`bin/pi_dc_bridge stop` (`ExecStop=-/usr/local/pi_dc_bridge/bin/pi_dc_bridge stop`;
-the leading `-` makes the stop tolerant of an already-dead or stopped node,
-so a `systemctl stop` after a failed/dead start does not report a spurious
-failure), and restarts it on failure (`Restart=on-failure`,
-`RestartSec=5`). Graceful stop is bounded by `TimeoutStopSec=30` with
-`KillMode=mixed`. It sets `UMask=0077` (new files/directories are not
-world-readable by default), `RuntimeDirectory=pi_dc_bridge` with
-`RuntimeDirectoryMode=0700` and `Environment=RELEASE_TMP=/run/pi_dc_bridge`
-for runtime
-state, `PI_DC_CONFIG`, `LOG_FILE` and
-`RELEASE_NODE=pi_dc_bridge@127.0.0.1`, and reads
-`/etc/pi_dc_bridge/pi_dc_bridge.env` via `EnvironmentFile` for
-`RELEASE_COOKIE` and optional overrides. `WorkingDirectory` is the stable
-release directory `/usr/local/pi_dc_bridge`; `deltachat-rpc-server` stores
-its account database in `accounts/` under that directory, so keep it stable.
-
-Manage it with `systemctl start|stop|restart|status pi_dc_bridge` as root.
-
-Size-based log rotation is handled by the bridge itself, not by systemd:
-rotated archives (`bridge.log.0`, `bridge.log.1`, …) are created in the same
-directory as the log file (`/var/log/pi_dc_bridge` by default). Rotation is
-bounded by `log_max_no_bytes`/`log_max_no_files` from the bridge config
-(defaults `5242880` bytes / `5` archives), or `LOG_MAX_NO_BYTES`/
-`LOG_MAX_NO_FILES` set in `/etc/pi_dc_bridge/pi_dc_bridge.env` or as unit
-`Environment=` entries.
-
-## Local `pi`, Node, and service user
-
-The unit runs as `User=pi_dc_bridge`/`Group=pi_dc_bridge` by default. This
-deployment does not install `deltachat-rpc-server`, `pi` or Node, and it does
-not modify any other user's home directory. `pi` is commonly a Node program
-installed for one user (e.g. under `/home/<user>/.local/bin`), so the service
-must run as a user that can execute it, reach its home/config, and access the
-project (`default_cwd`) it works in:
-
-- Choose a suitable `User=` (and matching `Group=`): either keep
-  `pi_dc_bridge` (created above with home `/var/lib/pi_dc_bridge`; install
-  `pi`/Node for that user or on a shared path) or edit `User=`/`Group=` in
-  the installed unit to an existing user that owns the local `pi`/Node
-  install (and has `pi` configured under its home), then
-  `systemctl daemon-reload`. If you change them, set `SERVICE_USER`/
-  `SERVICE_GROUP` in the snippets above to the same values. Make sure that
-  user can traverse and read/write `/usr/local/pi_dc_bridge` (including
-  `accounts/` and `data/`), `/etc/pi_dc_bridge/config.json`,
-  `/var/log/pi_dc_bridge`, and the project directory.
-- Put user-local tool directories first on `PATH` via
-  `/etc/pi_dc_bridge/pi_dc_bridge.env`, e.g.
-  `PATH=/home/<user>/.local/bin:/usr/local/bin:/usr/bin:/bin` (adjust the
-  home directory to the service user). systemd starts services with a
-  minimal `PATH`, so this entry overrides it and propagates to the child
-  `pi`/`deltachat-rpc-server` processes. Alternatively set absolute
-  `PI_BIN`/`DC_SERVER` paths in the config or the same env file.
-- Restart after changing these: `systemctl restart pi_dc_bridge`.
-
-If executable validation fails, check `journalctl -u pi_dc_bridge` (the
-journal, where startup validation errors on stderr appear — not
-`bridge.log`) for a
-`bad path: <label> executable not found or not executable: <path>` message.
-"Executable not found" under systemd is usually a `PATH`/service-user
-problem (a `PATH` without the tool's directory in `pi_dc_bridge.env`, or a
-service user that cannot traverse the install/home), not a missing release
-binary.
-
-## Update
+### Manual update equivalent
 
 Build a new release, then **stop the service before copying new release
 files** over the installation, so the running node is not replaced under a
@@ -265,54 +386,9 @@ systemctl status pi_dc_bridge
 ```
 
 Then re-check status, logs and `/health` as above. Do not re-run the config
-or cookie install steps from "Install" on update: the guarded config install
+or cookie install steps above on update: the guarded config install
 (`if [ ! -f /etc/pi_dc_bridge/config.json ] …`) leaves an existing config in
 place, and an existing cookie is validated, never regenerated.
-
-## Erlang distribution and epmd
-
-The release defaults to a named Erlang node (`RELEASE_DISTRIBUTION=name` via
-`rel/env.sh.eex`, `RELEASE_NODE=pi_dc_bridge@127.0.0.1` in the unit).
-Starting the release therefore starts `epmd` (the Erlang Port Mapper
-Daemon, TCP port 4369). It is used by `bin/pi_dc_bridge remote`,
-`bin/pi_dc_bridge stop` (the unit's `ExecStop`), `bin/pi_dc_bridge pid`, and
-remote `:observer`. Under systemd `epmd` may stay running after the bridge
-stops or be reaped with the service cgroup; either way it is not a health
-indicator — use `systemctl status pi_dc_bridge` and the `/health` endpoint
-to tell whether the bridge itself is running.
-
-The default unit keeps distribution enabled and the RPC `ExecStop` so
-`systemctl stop` can ask the node to stop gracefully via
-`bin/pi_dc_bridge stop` (tolerated with the `-` prefix if the node is
-already gone). If remote introspection and RPC-based stop are not needed,
-set `RELEASE_DISTRIBUTION=none` in `/etc/pi_dc_bridge/pi_dc_bridge.env` to
-avoid starting `epmd`, and add a systemd drop-in that disables the RPC
-`ExecStop` — with distribution off there is no node for `bin/pi_dc_bridge stop`
-to reach, and systemd's SIGTERM to the main BEAM process (within
-`TimeoutStopSec`) should stop it instead:
-
-```sh
-systemctl edit pi_dc_bridge
-```
-
-In the editor, add a `[Service]` section with an empty `ExecStop=` to reset
-the inherited stop command:
-
-```ini
-[Service]
-ExecStop=
-```
-
-Then apply it and restart/stop as usual:
-
-```sh
-systemctl daemon-reload
-systemctl restart pi_dc_bridge
-```
-
-With that drop-in in place, `systemctl stop|restart pi_dc_bridge` sends
-SIGTERM to the BEAM within `TimeoutStopSec` rather than relying on
-`bin/pi_dc_bridge stop` reaching a distributed node.
 
 ## Manual equivalent
 

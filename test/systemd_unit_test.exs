@@ -27,6 +27,11 @@ defmodule PiDcBridge.SystemdUnitTest do
     end
   end
 
+  # Content from `heading` up to the next top-level (`## `) heading.
+  defp section_between(content, heading) do
+    content |> section_after(heading) |> String.split("\n## ", parts: 2) |> hd()
+  end
+
   test "systemd unit exists with neutral user/paths and required settings" do
     assert File.exists?(@unit)
     content = File.read!(@unit)
@@ -212,8 +217,17 @@ defmodule PiDcBridge.SystemdUnitTest do
       assert docs =~ needle, "docs/linux.md is missing: #{inspect(needle)}"
     end
 
-    # Update flow stops the service BEFORE copying new release files.
-    update = section_after(docs, "## Update")
+    # Update flow (now script-led): rebuild + rerun the installer, which
+    # stops the service BEFORE copying new release files and starts it
+    # again afterwards (unless --no-start). Bounded to the Update section
+    # so the manual reference below does not satisfy these checks.
+    update = section_between(docs, "## Update")
+    assert update =~ "scripts/install-linux.sh"
+    assert update =~ "MIX_ENV=prod mix release pi_dc_bridge"
+    assert update =~ "--no-start"
+    build_idx = :binary.match(update, "MIX_ENV=prod mix release pi_dc_bridge") |> elem(0)
+    script_idx = :binary.match(update, "sudo scripts/install-linux.sh") |> elem(0)
+    assert build_idx < script_idx
     stop_idx = :binary.match(update, "systemctl stop pi_dc_bridge") |> elem(0)
     copy_idx = :binary.match(update, "cp -a _build/prod/rel/pi_dc_bridge/.") |> elem(0)
     start_idx = :binary.match(update, "systemctl start pi_dc_bridge") |> elem(0)
