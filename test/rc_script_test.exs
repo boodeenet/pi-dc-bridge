@@ -43,6 +43,12 @@ defmodule PiDcBridge.RcScriptTest do
     assert wait =~ ~s(kill -KILL "${pid}")
     assert wait =~ ~s(rm -f "${pidfile}")
 
+    # Restrictive umask is set before log directory/file setup in start.
+    assert start =~ "umask 077"
+    umask_pos = :binary.match(start, "umask 077") |> elem(0)
+    mkdir_pos = :binary.match(start, "mkdir -p") |> elem(0)
+    assert umask_pos < mkdir_pos
+
     # Start cleans a stale/invalid pidfile before daemon(8), but a live pid
     # is a hard stop, never removed.
     assert start =~ ~s(rm -f "${pidfile}")
