@@ -131,7 +131,7 @@ defmodule PiDcBridge.LinuxInstallScriptTest do
     assert stop_idx < copy_idx
 
     # Release hints, openssl only needed when creating the env file.
-    assert content =~ "MIX_ENV=prod mix release pi_dc_bridge"
+    assert content =~ "MIX_ENV=prod mix release pi_dc_bridge --overwrite"
     assert content =~ "elif ! command -v openssl >/dev/null 2>&1"
     assert content =~ "command -v nologin"
     assert content =~ "/sbin/nologin"
@@ -794,7 +794,7 @@ defmodule PiDcBridge.LinuxInstallScriptTest do
     refute docs =~ "_pi_dc_bridge"
 
     # Primary path, in order.
-    assert idx(docs, "MIX_ENV=prod mix release pi_dc_bridge") <
+    assert idx(docs, "MIX_ENV=prod mix release pi_dc_bridge --overwrite") <
              idx(docs, "sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json")
 
     for needle <- [
@@ -883,7 +883,7 @@ defmodule PiDcBridge.LinuxInstallScriptTest do
 
     # Update section: rebuild + rerun the script, stop before copy.
     update = section_between(docs, "## Update")
-    assert update =~ "MIX_ENV=prod mix release pi_dc_bridge"
+    assert update =~ "MIX_ENV=prod mix release pi_dc_bridge --overwrite"
     assert update =~ "scripts/install-linux.sh"
     assert update =~ "--no-start"
     assert update =~ "restarts a previously stopped service"

@@ -7,7 +7,14 @@ defmodule PiDcBridge.ExtensionTest do
   test "extension isolated smoke test passes" do
     case System.find_executable("node") do
       nil ->
-        :ok
+        if System.get_env("ALLOW_MISSING_NODE") == "1" do
+          :ok
+        else
+          flunk(
+            "node executable not found on PATH; extension smoke test requires node " <>
+              "(set ALLOW_MISSING_NODE=1 to skip explicitly)"
+          )
+        end
 
       node ->
         script = Path.expand("scripts/extension_smoke.mjs", File.cwd!())

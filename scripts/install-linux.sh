@@ -64,7 +64,7 @@ Environment (all overridable):
                           (default: /var/lib/pi_dc_bridge)
 
 Examples:
-  MIX_ENV=prod mix release pi_dc_bridge
+  MIX_ENV=prod mix release pi_dc_bridge --overwrite
   sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json
   sudo env pi_dc_bridge_user=svc scripts/install-linux.sh
   sudo scripts/install-linux.sh --release=_build/prod/rel/pi_dc_bridge --no-start
@@ -357,12 +357,12 @@ fi
 
 if [ ! -f "${release_dir}/bin/pi_dc_bridge" ]; then
 	echo "error: release not found: ${release_dir}/bin/pi_dc_bridge" >&2
-	echo "error: build it first: MIX_ENV=prod mix release pi_dc_bridge" >&2
+	echo "error: build it first: MIX_ENV=prod mix release pi_dc_bridge --overwrite" >&2
 	exit 1
 fi
 if [ ! -f "${release_dir}/etc/systemd/system/pi_dc_bridge.service" ]; then
 	echo "error: release systemd unit not found: ${release_dir}/etc/systemd/system/pi_dc_bridge.service" >&2
-	echo "error: build it first: MIX_ENV=prod mix release pi_dc_bridge" >&2
+	echo "error: build it first: MIX_ENV=prod mix release pi_dc_bridge --overwrite" >&2
 	exit 1
 fi
 

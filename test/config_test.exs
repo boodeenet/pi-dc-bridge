@@ -151,6 +151,95 @@ defmodule PiDcBridge.ConfigTest do
     assert msg =~ "missing value for flag --account-qr"
   end
 
+  test "unknown flags are rejected without echoing the value", %{tmp: tmp} do
+    env = TestHelpers.base_env(tmp)
+    assert {:error, msg} = Config.load(["--bogus", "sentinel-value"], env)
+    assert msg =~ "unknown flag --bogus"
+    refute msg =~ "sentinel-value"
+
+    assert {:error, msg} = Config.load(["--bogus=sentinel-value"], env)
+    assert msg =~ "unknown flag --bogus"
+    refute msg =~ "sentinel-value"
+
+    assert {:error, msg} = Config.load(["--no-bogus", "x"], env)
+    assert msg =~ "unknown flag --no-bogus"
+  end
+
+  test "all documented flags still parse", %{tmp: tmp} do
+    env = TestHelpers.base_env(tmp)
+    backup = Path.join(tmp, "flags.backup")
+    File.write!(backup, "backup")
+    work = TestHelpers.work_dir(tmp)
+    config_path = Path.join(tmp, "flags.json")
+    assert :ok = Config.write_file(config_path, %{"addr" => "bridge@example.org"})
+
+    # Each flag individually (with a valid value) must be accepted; account_qr
+    # and backup are exercised against an env without password/addr conflicts
+    # by using fresh loads below where needed.
+    flag_values = [
+      {"--config", config_path},
+      {"--addr", "flag@example.org"},
+      {"--password", "flagpass"},
+      {"--backup", backup},
+      {"--allowlist", "alice@example.org"},
+      {"--allow", "alice@example.org"},
+      {"--data-dir", Path.join(tmp, "flag-data")},
+      {"--dc-server", TestHelpers.fake_dc_path()},
+      {"--pi", TestHelpers.fake_pi_path()},
+      {"--pi-args", "--mode rpc"},
+      {"--cwd", work},
+      {"--progress-debounce-ms", "150"},
+      {"--progress-min-interval-ms", "50"},
+      {"--max-reply-chars", "4000"},
+      {"--max-attachment-bytes", "1024"},
+      {"--steer-mode", "steer"},
+      {"--send-control-port", "0"},
+      {"--send-control-bind", "127.0.0.1"},
+      {"--send-control-token", "flagtok"},
+      {"--metrics-port", "0"},
+      {"--metrics-bind", "127.0.0.1"},
+      {"--log-level", "warning"},
+      {"--log-max-no-bytes", "1048576"},
+      {"--log-max-bytes", "1048576"},
+      {"--log-max-no-files", "3"},
+      {"--log-max-files", "3"},
+      {"--group-ttl-ms", "1000"},
+      {"--commands", "/help"},
+      {"--chats", "{}"},
+      {"--external-chat-ids", "42"},
+      {"--external-chat-addresses", "alice@example.org"}
+    ]
+
+    for {flag, value} <- flag_values do
+      # Space-separated values starting with "--" (only --pi-args here) are
+      # treated as a missing value by the pre-existing parser; the = form
+      # is the supported spelling for those.
+      unless String.starts_with?(value, "--") do
+        assert {:ok, _cfg} = Config.load([flag, value], env),
+               "expected #{flag} to parse, got error"
+      end
+
+      assert {:ok, _cfg} = Config.load(["#{flag}=#{value}"], env),
+             "expected #{flag}=... to parse"
+    end
+
+    # Boolean-style and account_qr flags.
+    assert {:ok, cfg} = Config.load(["--ack"], env)
+    assert cfg.ack_enabled == true
+    assert {:ok, cfg} = Config.load(["--no-ack"], env)
+    assert cfg.ack_enabled == false
+
+    qr_env =
+      env
+      |> Map.delete("DC_ADDR")
+      |> Map.delete("DC_PASSWORD")
+
+    assert {:ok, cfg} =
+             Config.load(["--account-qr", "DCACCOUNT:flag"], qr_env)
+
+    assert cfg.account_qr == "DCACCOUNT:flag"
+  end
+
   test "secrets are redacted in inspect output", %{tmp: tmp} do
     env =
       TestHelpers.base_env(tmp)
@@ -1508,6 +1597,156 @@ defmodule PiDcBridge.ConfigTest do
 
     assert {:ok, cfg} = Config.load([], env)
     assert cfg.account_qr == "DCACCOUNT:flat"
+  end
+
+  test "whitespace-only values fall through across CLI, env, and file sources", %{tmp: tmp} do
+    config_path = Path.join(tmp, "whitespace-fallthrough.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "file@example.org",
+               "password" => "filepass",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work
+             })
+
+    file_env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD", "DC_ACCOUNT_QR"])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    # Whitespace-only CLI --addr falls through to env.
+    env_env = Map.put(file_env, "DC_ADDR", "env@example.org")
+    assert {:ok, cfg} = Config.load(["--addr", "   "], env_env)
+    assert cfg.addr == "env@example.org"
+
+    # Whitespace-only env DC_ADDR falls through to file.
+    ws_env = Map.put(file_env, "DC_ADDR", "   ")
+    assert {:ok, cfg} = Config.load([], ws_env)
+    assert cfg.addr == "file@example.org"
+
+    # Whitespace-only env account_qr falls through to file value. (File has
+    # a password, which cannot combine with a QR, so use a QR-only file.)
+    assert :ok =
+             Config.write_file(config_path, %{
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "account_qr" => "DCACCOUNT:file"
+             })
+
+    qr_env = Map.put(file_env, "DC_ACCOUNT_QR", "   ")
+    assert {:ok, cfg} = Config.load([], qr_env)
+    assert cfg.account_qr == "DCACCOUNT:file"
+
+    # Whitespace-only file account_qr resolves to nil (password present).
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "account_qr" => "   "
+             })
+
+    assert {:ok, cfg} = Config.load([], file_env)
+    assert cfg.account_qr == nil
+  end
+
+  test "whitespace-only send_control_token resolves to nil", %{tmp: tmp} do
+    config_path = Path.join(tmp, "whitespace-token.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "send_control_token" => "   "
+             })
+
+    file_env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD", "SEND_CONTROL_TOKEN"])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], file_env)
+    assert cfg.send_control_token == nil
+
+    # Whitespace-only env token also falls through to nil (not the file-less default "").
+    env = Map.put(TestHelpers.base_env(tmp), "SEND_CONTROL_TOKEN", "   ")
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.send_control_token == nil
+  end
+
+  test "legacy dc.account_qr alias is lifted when flat key is whitespace-only", %{tmp: tmp} do
+    config_path = Path.join(tmp, "legacy-qr-whitespace.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "dc" => %{"account_qr" => "DCACCOUNT:legacy"},
+               "account_qr" => "   ",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work
+             })
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.delete("DC_ADDR")
+      |> Map.delete("DC_PASSWORD")
+      |> Map.delete("DC_ACCOUNT_QR")
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.account_qr == "DCACCOUNT:legacy"
+
+    # Flat non-blank still wins over the legacy alias.
+    assert :ok =
+             Config.write_file(config_path, %{
+               "dc" => %{"account_qr" => "DCACCOUNT:legacy"},
+               "account_qr" => "DCACCOUNT:flat",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work
+             })
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.account_qr == "DCACCOUNT:flat"
+  end
+
+  test "non-binary file values are preserved (false, lists, integers)", %{tmp: tmp} do
+    config_path = Path.join(tmp, "non-binary-values.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "ack_enabled" => false,
+               "pi_args" => ["--mode", "rpc"],
+               "send_control_port" => 4568
+             })
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop([
+        "DC_ADDR",
+        "DC_PASSWORD",
+        "DC_ALLOWLIST",
+        "DEFAULT_CWD",
+        "ACK_ENABLED",
+        "PI_ARGS",
+        "SEND_CONTROL_PORT"
+      ])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.ack_enabled == false
+    assert cfg.pi_args == ["--mode", "rpc"]
+    assert cfg.send_control_port == 4568
   end
 
   test "allowlisted_addresses from loaded config excludes numeric entries" do

@@ -47,6 +47,8 @@ pi_dc_bridge_start()
 {
 	local cookie pid
 
+	umask 077
+
 	if [ ! -f "${pi_dc_bridge_cookie_file}" ]; then
 		warn "${pi_dc_bridge_cookie_file} is missing; set RELEASE_COOKIE or create the cookie file"
 		return 1

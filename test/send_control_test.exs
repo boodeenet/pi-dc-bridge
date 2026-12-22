@@ -165,9 +165,20 @@ defmodule PiDcBridge.SendControlTest do
 
   defp set_pg_clock(s, value), do: Agent.update(s.clock_agent, fn _ -> value end)
 
+  defp with_json_content_type(headers) do
+    if Enum.any?(headers, fn {k, _v} -> String.downcase(k) == "content-type" end) do
+      headers
+    else
+      [{"content-type", "application/json"} | headers]
+    end
+  end
+
   defp post_sessions(port, payload, headers \\ []) do
     body = if is_binary(payload), do: payload, else: Json.encode!(payload)
-    {status, response_body} = TestHelpers.http_request(port, "POST", "/sessions", body, headers)
+
+    {status, response_body} =
+      TestHelpers.http_request(port, "POST", "/sessions", body, with_json_content_type(headers))
+
     {status, Json.decode(response_body)}
   end
 
@@ -185,8 +196,35 @@ defmodule PiDcBridge.SendControlTest do
 
   defp post_send(port, payload, headers \\ []) do
     body = if is_binary(payload), do: payload, else: Json.encode!(payload)
-    {status, response_body} = TestHelpers.http_request(port, "POST", "/send", body, headers)
+
+    {status, response_body} =
+      TestHelpers.http_request(port, "POST", "/send", body, with_json_content_type(headers))
+
     {status, Json.decode(response_body)}
+  end
+
+  defp raw_http(port, request) do
+    {:ok, sock} =
+      :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, packet: :raw, active: false], 2_000)
+
+    :ok = :gen_tcp.send(sock, request)
+    response = raw_read_all(sock, "")
+    :gen_tcp.close(sock)
+    response
+  end
+
+  defp raw_read_all(sock, acc) do
+    case :gen_tcp.recv(sock, 0, 2_000) do
+      {:ok, data} -> raw_read_all(sock, acc <> data)
+      _ -> acc
+    end
+  end
+
+  defp raw_status(response) do
+    [_version, status | _] =
+      response |> String.split("\r\n", parts: 2) |> hd() |> String.split(" ")
+
+    String.to_integer(status)
   end
 
   defp send_msgs(dc_log) do
@@ -422,6 +460,105 @@ defmodule PiDcBridge.SendControlTest do
 
     {status, _} = TestHelpers.http_request(s.port, "GET", "/nope", "", [])
     assert status == 404
+  end
+
+  test "POST mutations require JSON content-type and reject Origin when no token is set", ctx do
+    s = start_control(ctx)
+    payload = %{"chat_id" => 10, "text" => "csrf probe"}
+
+    for ct <- ["text/plain", "application/x-www-form-urlencoded"] do
+      {status, response} =
+        post_send(s.port, payload, [{"content-type", ct}])
+
+      assert status == 415, "expected 415 for #{ct}, got #{status}: #{inspect(response)}"
+      assert response == %{"ok" => false, "error" => "content-type must be application/json"}
+    end
+
+    # No content-type header at all (bypass the helper default).
+    {status, body} =
+      TestHelpers.http_request(s.port, "POST", "/send", Json.encode!(payload), [])
+
+    assert status == 415
+    assert Json.decode(body)["error"] =~ "content-type"
+
+    # Origin present (any non-empty value) is rejected even with JSON.
+    {status, response} =
+      post_send(s.port, payload, [{"origin", "http://evil.example"}])
+
+    assert status == 403
+    assert response == %{"ok" => false, "error" => "cross-origin request not allowed"}
+
+    # Content-type parameters are allowed.
+    {status, _} =
+      post_send(s.port, payload, [{"content-type", "application/json; charset=utf-8"}])
+
+    assert status == 200
+
+    # Empty Origin is not a cross-origin signal.
+    {status, _} = post_send(s.port, payload, [{"origin", ""}])
+    assert status == 200
+
+    # control_send.sh-shaped request (JSON content-type, bearer when set)
+    # must be accepted; here with no token configured.
+    {status, _} =
+      TestHelpers.http_request(s.port, "POST", "/send", Json.encode!(payload), [
+        {"content-type", "application/json"}
+      ])
+
+    assert status == 200
+  end
+
+  test "POST mutation guards run before token auth, and 401 still wins after guards pass", ctx do
+    s = start_control(ctx, %{"SEND_CONTROL_TOKEN" => "sekret-token"})
+    payload = %{"chat_id" => 10, "text" => "guarded"}
+
+    # Wrong content-type beats auth.
+    {status, _} = post_send(s.port, payload, [{"content-type", "text/plain"}])
+    assert status == 415
+
+    # Origin beats auth.
+    {status, _} = post_send(s.port, payload, [{"origin", "http://evil.example"}])
+    assert status == 403
+
+    # Valid JSON content-type (helper default) with wrong/no auth -> 401.
+    {status, _} = post_send(s.port, payload)
+    assert status == 401
+
+    {status, _} =
+      post_send(s.port, payload, [{"authorization", "Bearer wrong"}])
+
+    assert status == 401
+  end
+
+  test "strict content-length parsing rejects junk/negative and oversized values", ctx do
+    s = start_control(ctx)
+
+    for {cl, expected} <- [{"10abc", 400}, {"-1", 400}, {"99999999", 413}] do
+      request =
+        "POST /send HTTP/1.1\r\nhost: 127.0.0.1\r\n" <>
+          "content-type: application/json\r\n" <>
+          "content-length: #{cl}\r\nconnection: close\r\n\r\n" <>
+          "{}"
+
+      response = raw_http(s.port, request)
+      status = raw_status(response)
+
+      assert status == expected,
+             "content-length #{inspect(cl)}: expected #{expected}, got #{status}: #{response}"
+
+      assert response =~ "application/json"
+    end
+
+    # A well-formed numeric content-length still works.
+    body = Json.encode!(%{"chat_id" => 10, "text" => "cl ok"})
+
+    request =
+      "POST /send HTTP/1.1\r\nhost: 127.0.0.1\r\n" <>
+        "content-type: application/json\r\n" <>
+        "content-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n" <>
+        body
+
+    assert raw_status(raw_http(s.port, request)) == 200
   end
 
   test "file send with and without text succeeds", ctx do
@@ -848,7 +985,8 @@ defmodule PiDcBridge.SendControlTest do
         s.port,
         "POST",
         "/inbox/register",
-        Json.encode!(%{"chat_id" => 10})
+        Json.encode!(%{"chat_id" => 10}),
+        [{"content-type", "application/json"}]
       )
 
     assert status == 200
@@ -862,7 +1000,8 @@ defmodule PiDcBridge.SendControlTest do
         s.port,
         "POST",
         "/inbox/unregister",
-        Json.encode!(%{"chat_id" => 10})
+        Json.encode!(%{"chat_id" => 10}),
+        [{"content-type", "application/json"}]
       )
 
     assert status == 200
@@ -890,7 +1029,8 @@ defmodule PiDcBridge.SendControlTest do
         s.port,
         "POST",
         "/inbox/register",
-        Json.encode!(%{"chat_id" => 999})
+        Json.encode!(%{"chat_id" => 999}),
+        [{"content-type", "application/json"}]
       )
 
     assert status == 200

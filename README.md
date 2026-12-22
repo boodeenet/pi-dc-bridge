@@ -69,6 +69,12 @@ provisions one from a chatmail `DCACCOUNT:`/`DCLOGIN:` QR when `account_qr` is
 set, persists the account id under `data_dir`, logs the configured address
 (token-free), best-effort logs the account contact SecureJoin QR for
 QR-provisioned accounts, and logs `deltachat rpc server ready account_id=...`.
+If a stored `account.id` fails its account check, a token-free warning is
+logged and a new account is created. If provisioning of a newly created
+account fails, the bridge best-effort deletes that new account (never a
+pre-existing one), logs a token-free `dc_setup_failed` error, and does
+not persist `account.id`; repeated setup failures exhaust the supervisor
+restart intensity and terminate the application instead of looping.
 
 Check that it is up:
 
@@ -255,7 +261,7 @@ is unchanged.
 
 | Command | What it does |
 | --- | --- |
-| `/cd <path>` | Changes the working directory for that chat only and restarts its pi process; refused while running |
+| `/cd <path>` | Changes the working directory for that chat only and restarts its pi process; surrounding whitespace is ignored; refused while running |
 | `/pwd` | Shows the chat working directory |
 | `/mode steer\|follow_up\|queue` | Overrides the steering mode for that chat |
 | `/abort` | Sends `abort` to pi |
@@ -367,7 +373,10 @@ migration rules are in [docs/control-api.md](docs/control-api.md).
 When `send_control_port` is non-zero the bridge serves a local HTTP endpoint
 that reuses the running `DCClient`, so it never fights the Delta Chat account
 lock. `GET /health` is unauthenticated; every other route requires
-`send_control_token` when configured.
+`send_control_token` when configured. All `POST` routes also require
+`content-type: application/json` (`415` otherwise) and reject requests
+with an `Origin` header (`403`) — this blocks browser simple-request
+CSRF even when no token is configured.
 
 ```sh
 curl -sS http://127.0.0.1:4567/health
@@ -428,8 +437,11 @@ Exported counters:
 Build the release:
 
 ```sh
-MIX_ENV=prod mix release pi_dc_bridge
+MIX_ENV=prod mix release pi_dc_bridge --overwrite
 ```
+
+(`--overwrite` replaces an existing release directory, so rebuilds are
+idempotent.)
 
 Run it with the service environment:
 
@@ -480,7 +492,8 @@ metrics, the control endpoints, external routing, group pruning, and
 chatmail QR account provisioning.
 
 Isolated extension smoke test (fake control API and fake pi, no Delta Chat or
-model needed):
+model needed). `mix test` runs it and fails if `node` is not on `PATH`;
+set `ALLOW_MISSING_NODE=1` to skip it explicitly on hosts without Node:
 
 ```sh
 node scripts/extension_smoke.mjs

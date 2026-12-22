@@ -50,7 +50,7 @@ Environment (mirrors the rc.d variables):
                              pi_dc_bridge_env="PATH=/home/<user>/.local/bin:/usr/local/bin:/usr/bin:/bin"
 
 Examples:
-  MIX_ENV=prod mix release pi_dc_bridge
+  MIX_ENV=prod mix release pi_dc_bridge --overwrite
   scripts/install-freebsd.sh --config config.json
   pi_dc_bridge_user=<user> scripts/install-freebsd.sh --no-start
 EOF
@@ -103,7 +103,7 @@ done
 # Validate before changing anything.
 if [ ! -f "${release_dir}/bin/pi_dc_bridge" ]; then
 	echo "error: release not found: ${release_dir}/bin/pi_dc_bridge" >&2
-	echo "error: build it first: MIX_ENV=prod mix release pi_dc_bridge" >&2
+	echo "error: build it first: MIX_ENV=prod mix release pi_dc_bridge --overwrite" >&2
 	exit 1
 fi
 if [ ! -f "${release_dir}/etc/rc.d/pi_dc_bridge" ]; then

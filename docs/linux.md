@@ -30,9 +30,12 @@ The primary install and update path on Linux is the idempotent installer
 run the script as root:
 
 ```sh
-MIX_ENV=prod mix release pi_dc_bridge
+MIX_ENV=prod mix release pi_dc_bridge --overwrite
 sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json
 ```
+
+(`--overwrite` replaces an existing release directory, so rebuilds are
+idempotent.)
 
 Run it as root. `sudo` strips environment variables, so pass overrides
 with `sudo env` (e.g. `sudo env pi_dc_bridge_user=svc_user scripts/install-linux.sh --config ~/pi-dc-bridge-config.json`)
@@ -88,7 +91,7 @@ because plain `sudo VAR=value …` does not keep the variables):
 Build the release from the repository root:
 
 ```sh
-MIX_ENV=prod mix release pi_dc_bridge
+MIX_ENV=prod mix release pi_dc_bridge --overwrite
 ```
 
 The release includes `bin/pi_dc_bridge`, `rel/env.sh.eex` defaults for a
@@ -135,7 +138,7 @@ service (restarts a previously stopped service) with
 config or cookie on update.
 
 ```sh
-MIX_ENV=prod mix release pi_dc_bridge
+MIX_ENV=prod mix release pi_dc_bridge --overwrite
 sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json
 ```
 
@@ -400,7 +403,7 @@ start:
 ```sh
 SERVICE_USER=pi_dc_bridge
 SERVICE_GROUP=pi_dc_bridge
-MIX_ENV=prod mix release pi_dc_bridge
+MIX_ENV=prod mix release pi_dc_bridge --overwrite
 systemctl stop pi_dc_bridge
 cp -Rp _build/prod/rel/pi_dc_bridge/. /usr/local/pi_dc_bridge/
 install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_GROUP" \

@@ -319,15 +319,17 @@ defmodule PiDcBridge.Chat do
   defp dispatch_command(command, rest, state) do
     case command do
       "/cd" ->
+        trimmed = String.trim(rest)
+
         cond do
-          rest == "" ->
+          trimmed == "" ->
             reply(state, "usage: /cd <path>")
 
           state.status != :idle ->
             reply(state, "cannot /cd while running")
 
           true ->
-            new_cwd = Path.expand(rest, state.cwd)
+            new_cwd = Path.expand(trimmed, state.cwd)
 
             if File.dir?(new_cwd) do
               state = stop_pi(state)

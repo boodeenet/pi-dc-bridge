@@ -366,7 +366,9 @@ defmodule PiDcBridge.InboxTest do
       body = if is_binary(payload), do: payload, else: Json.encode!(payload)
 
       {status, response_body} =
-        TestHelpers.http_request(c.port, "POST", "/inbox/register", body, headers)
+        TestHelpers.http_request(c.port, "POST", "/inbox/register", body, [
+          {"content-type", "application/json"} | headers
+        ])
 
       {status, Json.decode(response_body)}
     end
@@ -423,7 +425,9 @@ defmodule PiDcBridge.InboxTest do
       body = Json.encode!(payload)
 
       {status, response_body} =
-        TestHelpers.http_request(c.port, "POST", "/inbox/unregister", body, headers)
+        TestHelpers.http_request(c.port, "POST", "/inbox/unregister", body, [
+          {"content-type", "application/json"} | headers
+        ])
 
       {status, Json.decode(response_body)}
     end
@@ -493,7 +497,11 @@ defmodule PiDcBridge.InboxTest do
     assert status == 200
     assert Json.decode(body)["ok"] == true
 
-    {status, _} = TestHelpers.http_request(c.port, "POST", "/inbox", "{}", [])
+    {status, _} =
+      TestHelpers.http_request(c.port, "POST", "/inbox", "{}", [
+        {"content-type", "application/json"}
+      ])
+
     assert status == 404
 
     {status, _} = TestHelpers.http_request(c.port, "GET", "/nope", "", [])
@@ -661,7 +669,9 @@ defmodule PiDcBridge.InboxTest do
 
     post = fn path, payload ->
       {status, body} =
-        TestHelpers.http_request(c.port, "POST", path, Json.encode!(payload), [])
+        TestHelpers.http_request(c.port, "POST", path, Json.encode!(payload), [
+          {"content-type", "application/json"}
+        ])
 
       {status, Json.decode(body)}
     end

@@ -554,7 +554,7 @@ defmodule PiDcBridge.ProvisionedGroups do
 
     try do
       File.mkdir_p!(Path.dirname(path))
-      {:ok, fd} = File.open(tmp, [:write, :binary, :exclusive, {:mode, 0o600}])
+      {:ok, fd} = File.open(tmp, [:write, :binary, :exclusive])
 
       try do
         :ok = File.chmod(tmp, 0o600)

@@ -16,6 +16,17 @@ Missing or wrong credentials return `401` with
 `{"ok": false, "error": "unauthorized"}`. The token is never logged or
 returned in responses.
 
+All `POST` routes (`/inbox/register`, `/inbox/unregister`, `/sessions`,
+`/send`) additionally require `content-type: application/json`
+(parameters such as `; charset=utf-8` are allowed; otherwise `415`) and
+reject any request carrying a non-empty `Origin` header (`403`), before
+token auth is checked. `GET /health` and `GET /inbox` are unaffected.
+Browsers always send `Origin` on cross-origin POSTs and cannot send a
+JSON content-type without a CORS preflight, so these checks prevent
+browser simple-request CSRF even when `send_control_token` is unset;
+non-browser clients (curl, `scripts/control_send.sh`, the pi extension)
+already send JSON content-type and are unaffected.
+
 ## Endpoints
 
 ### `GET /health`
@@ -688,8 +699,8 @@ reimport, the directory-lock protocol (fresh empty-owner grace, live-pid
 locks never stolen on age, dead-pid stale recovery, bounded timeout with
 no save/clobber even when provisioning succeeds, foreign-nonce release
 ownership, atomic-temp cleanup/mode, no lock/temp leftovers normally), and
-that the token never appears in stderr. `mix test` also runs it when `node`
-is on `PATH`.
+that the token never appears in stderr. `mix test` runs it and fails when
+`node` is not on `PATH`; set `ALLOW_MISSING_NODE=1` to skip explicitly.
 
 ### Manual live check (tmux)
 

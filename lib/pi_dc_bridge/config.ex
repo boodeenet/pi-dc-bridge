@@ -45,6 +45,8 @@ defmodule PiDcBridge.Config do
 
   @type t :: %__MODULE__{}
 
+  @known_flags ~w(config addr password backup account-qr allowlist allow data-dir dc-server pi pi-args cwd progress-debounce-ms progress-min-interval-ms max-reply-chars max-attachment-bytes steer-mode send-control-port send-control-bind send-control-token metrics-port metrics-bind log-level log-max-no-bytes log-max-bytes log-max-no-files log-max-files ack group-ttl-ms commands chats external-chat-ids external-chat-addresses)
+
   @steer_modes ~w(steer follow_up queue)
   @log_levels ~w(debug info notice warning error critical)
 
@@ -431,22 +433,28 @@ defmodule PiDcBridge.Config do
   end
 
   defp parse_flags(["--" <> flag | rest], acc) do
-    case String.split(flag, "=", parts: 2) do
-      [key, value] ->
-        parse_flags(rest, Map.put(acc, key, value))
+    key = flag |> String.split("=", parts: 2) |> hd()
 
-      [_key] ->
-        case rest do
-          [value | tail] ->
-            if String.starts_with?(value, "--") do
+    if key not in @known_flags do
+      {:error, "unknown flag --#{key}"}
+    else
+      case String.split(flag, "=", parts: 2) do
+        [^key, value] ->
+          parse_flags(rest, Map.put(acc, key, value))
+
+        [_key] ->
+          case rest do
+            [value | tail] ->
+              if String.starts_with?(value, "--") do
+                {:error, "missing value for flag --#{flag}"}
+              else
+                parse_flags(tail, Map.put(acc, flag, value))
+              end
+
+            [] ->
               {:error, "missing value for flag --#{flag}"}
-            else
-              parse_flags(tail, Map.put(acc, flag, value))
-            end
-
-          [] ->
-            {:error, "missing value for flag --#{flag}"}
-        end
+          end
+      end
     end
   end
 
@@ -481,7 +489,7 @@ defmodule PiDcBridge.Config do
   defp normalize_file_config(_), do: %{}
 
   defp put_alias(map, key, value) do
-    if Map.get(map, key) in [nil, ""] and value not in [nil, ""] do
+    if blank?(Map.get(map, key)) and not blank?(value) do
       Map.put(map, key, value)
     else
       map
@@ -526,8 +534,15 @@ defmodule PiDcBridge.Config do
     error -> {:error, Exception.message(error)}
   end
 
+  # Whitespace-only strings count as absent and fall through to the next
+  # source. Non-binaries (false, 0, lists, ...) are never blank, so e.g. a
+  # file `"ack_enabled" => false` or `"pi_args" => [...]` is preserved.
+  defp blank?(value) when is_nil(value), do: true
+  defp blank?(value) when is_binary(value), do: String.trim(value) == ""
+  defp blank?(_value), do: false
+
   defp first_present(values) do
-    Enum.find(values, &(&1 not in [nil, ""]))
+    Enum.find(values, &(not blank?(&1)))
   end
 
   defp first_present_including_empty(values), do: Enum.find(values, &(not is_nil(&1)))

@@ -82,6 +82,10 @@ defmodule PiDcBridge.InstallScriptTest do
     assert content =~ "pi_dc_bridge_env"
     assert content =~ "service pi_dc_bridge start"
     assert content =~ "service pi_dc_bridge status"
+    # Release rebuild hints use --overwrite so rerunning the build replaces
+    # an existing release directory.
+    assert content =~ "MIX_ENV=prod mix release pi_dc_bridge --overwrite"
+    assert content =~ "build it first: MIX_ENV=prod mix release pi_dc_bridge --overwrite"
   end
 
   test "install script --help exits 0 and rejects unknown flags" do
@@ -92,6 +96,7 @@ defmodule PiDcBridge.InstallScriptTest do
       assert output =~ "--config"
       assert output =~ "--no-start"
       assert output =~ "pi_dc_bridge_env"
+      assert output =~ "MIX_ENV=prod mix release pi_dc_bridge --overwrite"
 
       assert {output, status} =
                System.cmd("sh", [@script, "--bogus"], stderr_to_stdout: true)
