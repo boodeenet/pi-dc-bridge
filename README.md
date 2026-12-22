@@ -261,7 +261,7 @@ is unchanged.
 
 | Command | What it does |
 | --- | --- |
-| `/cd <path>` | Changes the working directory for that chat only and restarts its pi process; refused while running |
+| `/cd <path>` | Changes the working directory for that chat only and restarts its pi process; surrounding whitespace is ignored; refused while running |
 | `/pwd` | Shows the chat working directory |
 | `/mode steer\|follow_up\|queue` | Overrides the steering mode for that chat |
 | `/abort` | Sends `abort` to pi |

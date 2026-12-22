@@ -176,6 +176,36 @@ defmodule PiDcBridge.ChatTest do
     )
   end
 
+  test "/cd trims surrounding whitespace and shows usage for whitespace-only arg", ctx do
+    start_stack(ctx.tmp)
+    sub = Path.join(TestHelpers.work_dir(ctx.tmp), "sub")
+    File.mkdir_p!(sub)
+
+    inject(ctx, 10, 301, "/cd sub   ")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t == "cwd: #{sub}" end)
+    end)
+
+    inject(ctx, 10, 302, "/cd    ")
+
+    TestHelpers.wait_until!(fn ->
+      Enum.any?(sent_messages(ctx.dc_log), fn {c, t} ->
+        c == 10 and t == "usage: /cd <path>"
+      end)
+    end)
+
+    # Let the restarted pi boot before cleanup.
+    inject(ctx, 10, 303, "after cd")
+
+    TestHelpers.wait_until!(
+      fn ->
+        Enum.any?(sent_messages(ctx.dc_log), fn {c, t} -> c == 10 and t == "Echo: after cd" end)
+      end,
+      5_000
+    )
+  end
+
   test "queues messages while running when mode is queue", ctx do
     ctx =
       Map.merge(
