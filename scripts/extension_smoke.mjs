@@ -31,6 +31,7 @@ const state = {
   inFlightRegister: 0,
   sessionCreations: [],
   failSessions: false,
+  failSessionsWithToken: false,
   sessionJoinQr: null,
   sessionDelayMs: 0,
   inFlightSessions: 0,
@@ -131,6 +132,13 @@ const server = http.createServer((req, res) => {
         if (!authorized) {
           res.writeHead(401, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+          return;
+        }
+        if (state.failSessionsWithToken) {
+          // Error detail deliberately echoes the token: the extension
+          // must redact it (*** ) in the deduped failure log.
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: `boom ${TOKEN} boom` }));
           return;
         }
         if (state.failSessions) {
@@ -296,6 +304,8 @@ const TARGET_ENV_NAMES = [
   "PI_DC_BRIDGE_STATE",
   "DELTACHAT_BRIDGE_GROUP_NAME",
   "PI_DC_BRIDGE_GROUP_NAME",
+  "DELTACHAT_BRIDGE_LAZY_GROUP",
+  "PI_DC_BRIDGE_LAZY_GROUP",
 ];
 
 const cleanupDirs = [];
@@ -443,6 +453,9 @@ function setEnv(baseUrl, overrides = {}) {
   if (overrides.groupName !== undefined) {
     process.env[overrides.groupNameEnv || "DELTACHAT_BRIDGE_GROUP_NAME"] = overrides.groupName;
   }
+  if (overrides.lazyGroup !== undefined) {
+    process.env[overrides.lazyGroupEnv || "DELTACHAT_BRIDGE_LAZY_GROUP"] = overrides.lazyGroup;
+  }
   if (overrides.notify !== undefined) {
     process.env.DELTACHAT_BRIDGE_NOTIFY = overrides.notify;
   }
@@ -482,6 +495,7 @@ function resetServer(epoch, messages = [], opts = {}) {
   state.inFlightRegister = 0;
   state.sessionCreations.length = 0;
   state.failSessions = false;
+  state.failSessionsWithToken = false;
   state.sessionJoinQr = null;
   state.sessionDelayMs = 0;
   state.inFlightSessions = 0;
@@ -1442,6 +1456,481 @@ async function main() {
         chatId: null,
         configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, address: "nope" }),
       });
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario I3: lazy group provisioning (opt-in): idle poll, first-
+    // notify provisioning, failure dedupe/retry, shutdown/reload races,
+    // stored-group reuse, config parsing/precedence, eager default
+    // ---------------------------------------------------------------------
+    {
+      const lazyNotify = async (fake, text) => {
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text }] },
+        });
+        await fake.emit("agent_settled", {});
+      };
+
+      // Classify lazy vs eager by whether the first polls provision.
+      const classifyLazy = async (label, envOverrides = {}) => {
+        const sp = freshStatePath(`lazy-classify-${label}`);
+        setEnv(baseUrl, { chatId: null, statePath: sp, ...envOverrides });
+        resetServer(`epoch-lazy-classify-${label}`, []);
+        const fake = createFakePi({ sessionId: `lazy-classify-${label}`, sessionName: "Lazy Classify" });
+        mod.default(fake.pi);
+        const before = stderrLines.length;
+        await fake.emit("session_start");
+        // Eager sessions provision on the first poll tick: wait for that
+        // instead of a fixed sleep. Lazy sessions reach the timeout with
+        // zero creations (several poll intervals have elapsed by then).
+        try {
+          await waitFor(() => state.sessionCreations.length >= 1, `classify ${label} provisioning`, 180);
+        } catch { /* lazy: no provisioning within the window */ }
+        const creations = state.sessionCreations.length;
+        const warnings = stderrLines.slice(before).filter((l) => l.includes("invalid lazy group setting"));
+        await fake.emit("session_shutdown", {});
+        assert.ok(warnings.every((l) => !l.includes(TOKEN)), `${label}: lazy warning must not leak token`);
+        return { lazy: creations === 0, creations, warnings, statePath: sp };
+      };
+
+      for (const v of ["1", "true", " YES ", "On"]) {
+        const r = await classifyLazy(`truthy-${v.trim().toLowerCase()}`, { lazyGroup: v, notify: "high" });
+        assert.equal(r.lazy, true, `truthy env ${JSON.stringify(v)} must enable lazy`);
+        assert.equal(r.warnings.length, 0);
+        assert.equal(fs.existsSync(r.statePath), false, "lazy idle must not write state");
+      }
+      {
+        const r = await classifyLazy("alias", { lazyGroup: "1", lazyGroupEnv: "PI_DC_BRIDGE_LAZY_GROUP", notify: "high" });
+        assert.equal(r.lazy, true, "PI_DC_BRIDGE_LAZY_GROUP alias must enable lazy");
+      }
+      for (const v of ["0", "false", "no", "off"]) {
+        const r = await classifyLazy(`falsy-${v}`, { lazyGroup: v, notify: "high" });
+        assert.equal(r.creations, 1, `falsy env ${v} must keep eager provisioning`);
+        assert.equal(r.warnings.length, 0);
+      }
+      for (const key of ["lazy_group", "lazyGroup"]) {
+        const r = await classifyLazy(`file-${key}`, {
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, [key]: true }),
+        });
+        assert.equal(r.lazy, true, `file ${key}: true must enable lazy`);
+      }
+      {
+        const r = await classifyLazy("env0-filetrue", {
+          lazyGroup: "0",
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: true }),
+        });
+        assert.equal(r.creations, 1, "env 0 must win over file lazy_group:true (eager)");
+      }
+      {
+        const r = await classifyLazy("env1-filefalse", {
+          lazyGroup: "1",
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: false }),
+        });
+        assert.equal(r.lazy, true, "env 1 must win over file lazy_group:false (lazy)");
+      }
+      {
+        const r = await classifyLazy("envinvalid-filetrue", {
+          lazyGroup: "maybe",
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: true }),
+        });
+        assert.equal(r.creations, 1, "invalid env must disable lazy and not fall through to file");
+        assert.ok(r.warnings.length >= 1, "invalid env lazy value must be logged");
+      }
+      {
+        const r = await classifyLazy("fileinvalid", {
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: "maybe" }),
+        });
+        assert.equal(r.creations, 1, "invalid file lazy_group must disable lazy (eager)");
+        assert.ok(r.warnings.length >= 1, "invalid file lazy value must be logged");
+      }
+      {
+        const r = await classifyLazy("fileblank", {
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: "   " }),
+        });
+        assert.equal(r.creations, 1, "blank file lazy_group must be treated as absent (eager)");
+        assert.equal(r.warnings.length, 0, "blank file lazy_group must not log invalid warning");
+      }
+      {
+        for (const key of ["lazy_group", "lazyGroup"]) {
+          const r = await classifyLazy(`filefalsy-${key}`, {
+            notify: "high",
+            configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, [key]: false }),
+          });
+          assert.equal(r.creations, 1, `file ${key}: false must keep eager provisioning`);
+          assert.equal(r.warnings.length, 0, `file ${key}: false is valid falsy, no warning`);
+        }
+        const rt = await classifyLazy("filestrtruthy", {
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: " YES " }),
+        });
+        assert.equal(rt.lazy, true, "file lazy_group: ' YES ' (string truthy) must enable lazy");
+        assert.equal(rt.warnings.length, 0);
+        const rf = await classifyLazy("filestrfalsy", {
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazyGroup: "off" }),
+        });
+        assert.equal(rf.creations, 1, "file lazyGroup: 'off' (string falsy) must keep eager provisioning");
+        assert.equal(rf.warnings.length, 0);
+      }
+      {
+        const r = await classifyLazy("fileblank-lazygrouptrue", {
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: " ", lazyGroup: true }),
+        });
+        assert.equal(r.lazy, true, "blank file lazy_group must fall through to lazyGroup:true");
+        assert.equal(r.warnings.length, 0, "blank first alias must not warn");
+        const rn = await classifyLazy("filenull-lazygrouptrue", {
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: null, lazyGroup: true }),
+        });
+        assert.equal(rn.lazy, true, "null file lazy_group must fall through to lazyGroup:true");
+        assert.equal(rn.warnings.length, 0, "null first alias must not warn");
+        const rn2 = await classifyLazy("filenullonly", {
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: null }),
+        });
+        assert.equal(rn2.creations, 1, "null-only file lazy_group is absent and must keep eager provisioning");
+        assert.equal(rn2.warnings.length, 0, "null file lazy_group is absent, no warning");
+        const rnum = await classifyLazy("filenumeric", {
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: 1 }),
+        });
+        assert.equal(rnum.creations, 1, "numeric file lazy_group is invalid and must disable lazy (eager)");
+        assert.ok(rnum.warnings.length >= 1, "numeric file lazy_group must be logged as invalid");
+        const rnum2 = await classifyLazy("filenumeric-lazygrouptrue", {
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: 1, lazyGroup: true }),
+        });
+        assert.equal(rnum2.creations, 1, "invalid first present file alias must win over lazyGroup:true (eager)");
+        assert.ok(rnum2.warnings.length >= 1);
+      }
+      {
+        const r = await classifyLazy("envblank-filetrue", {
+          lazyGroup: "   ",
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: true }),
+        });
+        assert.equal(r.lazy, true, "blank env lazy value must fall through to file lazy_group:true");
+        assert.equal(r.warnings.length, 0, "blank env lazy value must not warn");
+        const rt = await classifyLazy("envinvalidtoken", {
+          lazyGroup: `maybe-${TOKEN}`,
+          notify: "high",
+          configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: true }),
+        });
+        assert.equal(rt.creations, 1, "invalid env value containing token must disable lazy (eager)");
+        assert.ok(rt.warnings.length >= 1, "invalid token-bearing env value must be logged");
+        assert.ok(rt.warnings.every((l) => !l.includes(TOKEN)), "invalid-lazy warning must not echo the raw token-bearing value");
+      }
+      {
+        const r = await classifyLazy("default", { notify: "high" });
+        assert.equal(r.creations, 1, "default (no env/file) must keep eager provisioning");
+      }
+
+      // Lazy poll idling + first-notify provisioning/send/invite/persist/reuse.
+      const lazyStatePath = freshStatePath("lazy-first");
+      let lazyChatId;
+      {
+        setEnv(baseUrl, { chatId: null, statePath: lazyStatePath, lazyGroup: "1", notify: "high" });
+        resetServer("epoch-lazy-first", [
+          { seq: 1, msg_id: 3601, text: "lazy hello", sender: "alice@example.org" },
+        ]);
+        state.sessionJoinQr = "delta://join/lazy-code";
+        const fake = createFakePi({ sessionId: "lazy-first", sessionName: "Lazy Group" });
+        mod.default(fake.pi);
+        const before = stderrLines.length;
+        await fake.emit("session_start");
+        await sleep(130);
+        assert.equal(state.sessionCreations.length, 0, "lazy idle: no POST /sessions");
+        assert.equal(state.inboxRequests.length, 0, "lazy idle: no GET /inbox");
+        assert.equal(state.inboxQueries.length, 0, "lazy idle: no inbox queries");
+        assert.equal(state.registrations.length, 0, "lazy idle: no registration");
+        assert.ok(!stderrLines.slice(before).some((l) => l.includes("failed")), "lazy idle: no failure logs");
+        assert.equal(fs.existsSync(lazyStatePath), false, "lazy idle: no state file");
+
+        await lazyNotify(fake, "lazy reply");
+        await waitFor(() => state.sends.length === 1, "lazy first-notify send");
+        assert.equal(state.sessionCreations.length, 1);
+        assert.deepEqual(state.sessionCreations[0].payload, { name: "Lazy Group" });
+        assert.equal(state.sessionCreations[0].authorized, true);
+        lazyChatId = state.lastGroupChatId;
+        assert.ok(Number.isInteger(lazyChatId) && lazyChatId > 0);
+        assert.equal(state.sends[0].payload.chat_id, lazyChatId);
+        assert.equal(state.sends[0].payload.text, "lazy reply");
+        assert.ok(stderrLines.slice(before).some((l) => l.includes("delta://join/lazy-code") && l.includes("Lazy Group") && !l.includes(TOKEN)), "lazy invite surfaced on stderr without token");
+        assert.ok(fake.notifications.some((n) => n.message.includes("delta://join/lazy-code") && !n.message.includes(TOKEN)), "lazy invite surfaced via ui.notify without token");
+        const saved = readStateJson(lazyStatePath);
+        assert.equal(saved.version, 3);
+        assert.equal(saved.sessions["lazy-first"].group.chat_id, lazyChatId);
+        assert.equal(saved.sessions["lazy-first"].group.name, "Lazy Group");
+        assert.equal(saved.sessions["lazy-first"].targets.group.chat_id, lazyChatId);
+        assert.equal(fs.statSync(lazyStatePath).mode & 0o777, 0o600);
+        assert.ok(!fs.readFileSync(lazyStatePath, "utf8").includes(TOKEN));
+        assertNoLockOrTmpLeftovers(lazyStatePath, "lazy first state");
+
+        // Polls now use the provisioned group, register, and inject.
+        await waitFor(() => fake.injections.some((i) => i.text === "lazy hello"), "lazy poll injection after provisioning");
+        assert.ok(state.inboxQueries.some((q) => q.chat_id === String(lazyChatId)), "poll must use created chat_id");
+        assert.ok(state.registrations.some((r) => r.chat_id === lazyChatId), "registration must use created chat_id");
+        state.messages.push({ seq: 2, msg_id: 3602, text: "lazy second", sender: "alice@example.org" });
+        await waitFor(() => fake.injections.some((i) => i.text === "lazy second"), "lazy second injection");
+
+        await lazyNotify(fake, "lazy reply 2");
+        await waitFor(() => state.sends.length === 2, "lazy second send");
+        assert.equal(state.sessionCreations.length, 1, "second notify must reuse stored group");
+        assert.equal(state.sends[1].payload.chat_id, lazyChatId);
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Stored-group reuse with lazy enabled (second fake, same state/session id).
+      {
+        state.sessionCreations.length = 0;
+        state.sends.length = 0;
+        state.messages.push({ seq: 3, msg_id: 3603, text: "lazy third", sender: "alice@example.org" });
+        setEnv(baseUrl, { chatId: null, statePath: lazyStatePath, lazyGroup: "1", notify: "high" });
+        const fake = createFakePi({ sessionId: "lazy-first", sessionName: "Lazy Group" });
+        mod.default(fake.pi);
+        const before = stderrLines.length;
+        await fake.emit("session_start");
+        await waitFor(() => fake.injections.some((i) => i.text === "lazy third"), "lazy reuse injection");
+        await sleep(80);
+        assert.equal(state.sessionCreations.length, 0, "lazy reuse: no POST /sessions");
+        assert.ok(state.inboxQueries.some((q) => q.chat_id === String(lazyChatId)), "lazy reuse: poll uses stored chat id");
+        assert.ok(!stderrLines.slice(before).some((l) => l.includes("delta://join/lazy-code")), "lazy reuse: invite not re-surfaced");
+        await lazyNotify(fake, "lazy reply 3");
+        await waitFor(() => state.sends.length === 1, "lazy reuse send");
+        assert.equal(state.sends[0].payload.chat_id, lazyChatId);
+        await fake.emit("session_shutdown", {});
+      }
+
+      // External (Delta Chat-originated) run with lazy + stored group and
+      // notify=none: always answered, and reuses the stored group.
+      {
+        state.sessionCreations.length = 0;
+        state.sends.length = 0;
+        state.messages.push({ seq: 4, msg_id: 3604, text: "lazy external question", sender: "alice@example.org" });
+        setEnv(baseUrl, { chatId: null, statePath: lazyStatePath, lazyGroup: "1", notify: "none" });
+        const fake = createFakePi({ sessionId: "lazy-first", sessionName: "Lazy Group" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => fake.injections.some((i) => i.text === "lazy external question"), "lazy external injection");
+        await lazyNotify(fake, "lazy external reply");
+        await waitFor(() => state.sends.length === 1, "lazy external send despite notify=none");
+        assert.equal(state.sends[0].payload.chat_id, lazyChatId);
+        assert.equal(state.sessionCreations.length, 0, "external lazy run must reuse stored group");
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Notify gating: notify=none must not provision in lazy mode.
+      {
+        const sp = freshStatePath("lazy-none");
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "1", notify: "none" });
+        resetServer("epoch-lazy-none", []);
+        const fake = createFakePi({ sessionId: "lazy-none", sessionName: "Lazy None" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await sleep(80);
+        await lazyNotify(fake, "must not provision");
+        await sleep(80);
+        assert.equal(state.sessionCreations.length, 0, "notify=none must not provision lazy group");
+        assert.equal(state.sends.length, 0);
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Notify gating, low level: a short terminal run must not
+      // provision; a long terminal run (past longRunMs) must.
+      {
+        const sp = freshStatePath("lazy-low-short");
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "1", notify: "low", longRunMs: 60000 });
+        resetServer("epoch-lazy-low-short", []);
+        const fake = createFakePi({ sessionId: "lazy-low-short", sessionName: "Lazy Low Short" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await lazyNotify(fake, "short run must not provision");
+        await sleep(80);
+        assert.equal(state.sessionCreations.length, 0, "notify=low short run must not provision lazy group");
+        assert.equal(state.sends.length, 0);
+        await fake.emit("session_shutdown", {});
+      }
+      {
+        const sp = freshStatePath("lazy-low-long");
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "1", notify: "low", longRunMs: 50 });
+        resetServer("epoch-lazy-low-long", []);
+        const fake = createFakePi({ sessionId: "lazy-low-long", sessionName: "Lazy Low Long" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await fake.emit("agent_start");
+        await fake.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "long run reply" }] } });
+        await sleep(90);
+        await fake.emit("agent_settled", {});
+        await waitFor(() => state.sends.length === 1, "lazy low long-run send");
+        assert.equal(state.sessionCreations.length, 1, "notify=low long run must provision lazy group");
+        assert.equal(state.sends[0].payload.chat_id, state.lastGroupChatId);
+        assert.ok(fs.existsSync(sp), "lazy low long-run provisioning must persist group");
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Provisioning failure: skip send (that notification's text is
+      // discarded, like a failed /send), dedupe the log, redact any
+      // token echoed in the server error detail, retry provisioning
+      // on later notifications.
+      {
+        const sp = freshStatePath("lazy-fail");
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "1", notify: "high" });
+        resetServer("epoch-lazy-fail", []);
+        state.failSessionsWithToken = true;
+        const fake = createFakePi({ sessionId: "lazy-fail", sessionName: "Lazy Fail" });
+        mod.default(fake.pi);
+        const before = stderrLines.length;
+        const failLines = () => stderrLines.slice(before).filter((l) => l.includes("create session group failed"));
+        await fake.emit("session_start");
+        await sleep(80);
+        assert.equal(state.sessionCreations.length, 0, "lazy fail: idle before first notify");
+        await lazyNotify(fake, "dropped reply");
+        await waitFor(() => failLines().length >= 1, "lazy provisioning failure log");
+        await sleep(80);
+        assert.equal(state.sends.length, 0, "failed lazy provisioning must skip send");
+        assert.equal(fs.existsSync(sp), false, "failed lazy provisioning must not write state");
+        assert.equal(failLines().length, 1);
+        assert.ok(failLines().every((l) => !l.includes(TOKEN)), "provisioning failure log must redact token echoed by the server");
+        assert.ok(failLines().some((l) => l.includes("***")), "provisioning failure log must show the redaction marker for the echoed token");
+        const creationsBeforeRetry = state.sessionCreations.length;
+        await lazyNotify(fake, "dropped reply 2");
+        await waitFor(() => state.sessionCreations.length > creationsBeforeRetry, "lazy retry provisioning attempt");
+        await sleep(40);
+        assert.equal(state.sends.length, 0, "repeated failure still skips send");
+        assert.equal(failLines().length, 1, "identical provisioning failures must be deduped");
+        assert.ok(failLines().every((l) => !l.includes(TOKEN)), "deduped provisioning failure log must stay redacted");
+        assert.ok(state.sessionCreations.length >= 2, "later notify must retry provisioning");
+        state.failSessionsWithToken = false;
+        await lazyNotify(fake, "recovered reply");
+        await waitFor(() => state.sends.length === 1, "lazy recovery send");
+        assert.equal(state.sends[0].payload.chat_id, state.lastGroupChatId);
+        assert.ok(fs.existsSync(sp), "recovered lazy provisioning must persist group");
+        assert.equal(readStateJson(sp).sessions["lazy-fail"].group.chat_id, state.lastGroupChatId);
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Concurrent notifications: two overlapping agent_settled handlers
+      // while provisioning is in flight must share one POST /sessions
+      // (single flight) — no duplicate group, no orphan overwrite — and
+      // both replies go to that one group.
+      {
+        const sp = freshStatePath("lazy-concurrent");
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "1", notify: "high" });
+        resetServer("epoch-lazy-concurrent", []);
+        state.sessionDelayMs = 300;
+        const fake = createFakePi({ sessionId: "lazy-concurrent", sessionName: "Lazy Concurrent" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await fake.emit("agent_start");
+        await fake.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "concurrent reply 1" }] } });
+        const settled1 = fake.emit("agent_settled", {});
+        await waitFor(() => state.inFlightSessions >= 1, "first concurrent provisioning in flight");
+        await fake.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "concurrent reply 2" }] } });
+        const settled2 = fake.emit("agent_settled", {});
+        await sleep(60);
+        assert.equal(state.sessionCreations.length, 1, "concurrent ensureGroup must issue exactly one POST /sessions");
+        await Promise.all([settled1, settled2]);
+        state.sessionDelayMs = 0;
+        await waitFor(() => state.sends.length === 2, "both concurrent replies sent");
+        assert.equal(state.sessionCreations.length, 1, "concurrent provisioning must not create a second group");
+        assert.equal(state.unregistrations.length, 0, "shared provisioning must not unregister any group");
+        assert.ok(state.sends.every((s) => s.payload.chat_id === state.lastGroupChatId), "both replies must use the single provisioned group");
+        assert.deepEqual(state.sends.map((s) => s.payload.text).sort(), ["concurrent reply 1", "concurrent reply 2"]);
+        assert.equal(readStateJson(sp).sessions["lazy-concurrent"].group.chat_id, state.lastGroupChatId);
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Shutdown race in lazy notify provisioning: late group unregistered, no state/send.
+      {
+        const sp = freshStatePath("lazy-shutdown");
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "1", notify: "high" });
+        resetServer("epoch-lazy-shutdown", []);
+        state.sessionDelayMs = 300;
+        const fake = createFakePi({ sessionId: "lazy-shutdown", sessionName: "Lazy Slow" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await sleep(60);
+        assert.equal(state.sessionCreations.length, 0, "lazy shutdown race: idle before notify");
+        await fake.emit("agent_start");
+        await fake.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "too late" }] } });
+        const settled = fake.emit("agent_settled", {});
+        await waitFor(() => state.inFlightSessions >= 1, "lazy provisioning in flight");
+        await fake.emit("session_shutdown", {});
+        await settled;
+        await waitFor(() => state.unregistrations.length >= 1, "lazy orphan unregister");
+        state.sessionDelayMs = 0;
+        assert.deepEqual(state.unregistrations, [{ chat_id: state.lastGroupChatId }]);
+        assert.equal(state.sends.length, 0, "shutdown during lazy provisioning must not send");
+        assert.equal(state.registrations.length, 0);
+        assert.equal(state.inboxQueries.length, 0);
+        assert.equal(fs.existsSync(sp), false, "shutdown during lazy provisioning must write no state");
+      }
+
+      // Reload during in-flight lazy provisioning: old orphan unregistered,
+      // new session provisions its own group on its first notify.
+      {
+        const sp = freshStatePath("lazy-reload-race");
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "1", notify: "high" });
+        resetServer("epoch-lazy-reload-race", []);
+        state.sessionDelayMs = 400;
+        const fake = createFakePi({ sessionId: "lazy-race-old", sessionName: "Lazy Race" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await fake.emit("agent_start");
+        await fake.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "old reply" }] } });
+        const settledOld = fake.emit("agent_settled", {});
+        await waitFor(() => state.inFlightSessions >= 1, "old lazy provisioning in flight");
+        fake.setSessionContext({ sessionId: "lazy-race-new" });
+        await fake.emit("session_start");
+        await fake.emit("agent_start");
+        await fake.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "new reply" }] } });
+        await fake.emit("agent_settled", {});
+        await settledOld;
+        await waitFor(() => state.unregistrations.length >= 1, "lazy reload orphan unregister");
+        state.sessionDelayMs = 0;
+        assert.equal(state.sessionCreations.length, 2);
+        assert.equal(state.sends.length, 1);
+        assert.equal(state.sends[0].payload.text, "new reply");
+        assert.equal(state.sends[0].payload.chat_id, state.lastGroupChatId);
+        assert.notEqual(state.unregistrations[0].chat_id, state.lastGroupChatId);
+        const saved = readStateJson(sp);
+        assert.equal(saved.sessions["lazy-race-new"].group.chat_id, state.lastGroupChatId);
+        assert.ok(!("lazy-race-old" in saved.sessions), "old lazy session must not be persisted");
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Explicit target + lazy: no provisioning, send goes to explicit chat id.
+      {
+        const r = await exerciseTarget(mod, baseUrl, {
+          label: "lazy explicit target",
+          epoch: "epoch-lazy-explicit",
+          envOverrides: { chatId: CHAT_ID, lazyGroup: "1", notify: "high" },
+        });
+        assert.equal(r.sends[0].payload.chat_id, CHAT_ID);
+        assert.equal(state.sessionCreations.length, 0, "explicit target must never call POST /sessions");
+      }
+
+      // Address target + lazy: lazy only applies in group mode, so an
+      // address-targeted session polls/sends by address from the start
+      // and never provisions a group.
+      {
+        const r = await exerciseTarget(mod, baseUrl, {
+          label: "lazy address target",
+          epoch: "epoch-lazy-address",
+          envOverrides: { chatAddress: "alice@example.org", lazyGroup: "1", notify: "high" },
+        });
+        assert.equal(r.sends[0].payload.address, "alice@example.org");
+        assert.equal(state.sessionCreations.length, 0, "address target + lazy must never call POST /sessions");
+        assert.ok(r.queries.every((q) => q.address === "alice@example.org"), "address-target polls must use the address");
+      }
     }
 
     // ---------------------------------------------------------------------
