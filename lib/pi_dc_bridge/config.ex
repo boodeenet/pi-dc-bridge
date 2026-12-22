@@ -548,7 +548,10 @@ defmodule PiDcBridge.Config do
   end
 
   defp normalize_types(cfg) do
-    with {:ok, allowlist} <- parse_allowlist(cfg.allowlist),
+    # Normalize account_qr first so validate_addr/validate_account_qr/
+    # validate_credentials only ever see nil or a trimmed binary.
+    with {:ok, account_qr} <- parse_account_qr(cfg.account_qr),
+         {:ok, allowlist} <- parse_allowlist(cfg.allowlist),
          {:ok, pi_args} <- parse_pi_args(cfg.pi_args),
          {:ok, debounce} <- parse_int(cfg.progress_debounce_ms, "progress debounce"),
          {:ok, interval} <- parse_int(cfg.progress_min_interval_ms, "progress min interval"),
@@ -566,8 +569,7 @@ defmodule PiDcBridge.Config do
          {:ok, chats} <- parse_chats(cfg.chats, commands),
          {:ok, external_chat_ids} <- parse_external_chat_ids(cfg.external_chat_ids),
          {:ok, external_chat_addresses} <-
-           parse_external_chat_addresses(cfg.external_chat_addresses),
-         {:ok, account_qr} <- parse_account_qr(cfg.account_qr) do
+           parse_external_chat_addresses(cfg.external_chat_addresses) do
       cond do
         debounce <= 0 ->
           {:error, "invalid progress debounce: must be greater than 0"}
@@ -1073,12 +1075,19 @@ defmodule PiDcBridge.Config do
 
   defp validate_account_qr(%__MODULE__{account_qr: nil}), do: :ok
 
+  defp validate_account_qr(%__MODULE__{account_qr: qr}) when not is_binary(qr),
+    do: {:error, "invalid account_qr: expected a string"}
+
   defp validate_account_qr(%__MODULE__{account_qr: qr, password: password, backup: backup}) do
     password_present = is_binary(password) and String.trim(password) != ""
     backup_present = is_binary(backup) and String.trim(backup) != ""
-    up = String.upcase(qr)
+    trimmed = String.trim(qr)
+    up = String.upcase(trimmed)
 
     cond do
+      trimmed == "" ->
+        :ok
+
       password_present or backup_present ->
         {:error, "invalid account_qr: cannot be combined with password or backup"}
 
