@@ -15,6 +15,7 @@ defmodule PiDcBridge.Config do
   defstruct addr: nil,
             password: nil,
             backup: nil,
+            account_qr: nil,
             allowlist: [],
             data_dir: "data",
             dc_server: "deltachat-rpc-server",
@@ -69,6 +70,7 @@ defmodule PiDcBridge.Config do
         addr: get.("addr", "addr", "DC_ADDR", nil),
         password: get.("password", "password", "DC_PASSWORD", nil),
         backup: get.("backup", "backup", "DC_BACKUP", nil),
+        account_qr: get.("account_qr", "account-qr", "DC_ACCOUNT_QR", nil),
         allowlist:
           get.("allowlist", "allowlist", "DC_ALLOWLIST", nil)
           |> then(fn value ->
@@ -232,6 +234,7 @@ defmodule PiDcBridge.Config do
       :send_control_token,
       if(map[:send_control_token] in [nil, ""], do: nil, else: "***")
     )
+    |> Map.put(:account_qr, if(map[:account_qr] in [nil, ""], do: nil, else: "***"))
   end
 
   @spec log_level(t()) :: atom()
@@ -462,6 +465,7 @@ defmodule PiDcBridge.Config do
     |> put_alias("addr", Map.get(dc, "addr"))
     |> put_alias("password", Map.get(dc, "password"))
     |> put_alias("backup", Map.get(dc, "backup"))
+    |> put_alias("account_qr", Map.get(dc, "account_qr"))
     |> put_alias("allowlist", Map.get(file, "allow"))
     |> put_alias("default_cwd", Map.get(file, "projectCwd") || Map.get(file, "project_cwd"))
     |> put_alias("pi_bin", Map.get(file, "piBin"))
@@ -531,6 +535,7 @@ defmodule PiDcBridge.Config do
   defp normalize_and_validate(cfg) do
     with {:ok, cfg} <- normalize_types(cfg),
          :ok <- validate_addr(cfg),
+         :ok <- validate_account_qr(cfg),
          :ok <- validate_credentials(cfg),
          :ok <- validate_allowlist(cfg),
          :ok <- validate_paths(cfg),
@@ -561,7 +566,8 @@ defmodule PiDcBridge.Config do
          {:ok, chats} <- parse_chats(cfg.chats, commands),
          {:ok, external_chat_ids} <- parse_external_chat_ids(cfg.external_chat_ids),
          {:ok, external_chat_addresses} <-
-           parse_external_chat_addresses(cfg.external_chat_addresses) do
+           parse_external_chat_addresses(cfg.external_chat_addresses),
+         {:ok, account_qr} <- parse_account_qr(cfg.account_qr) do
       cond do
         debounce <= 0 ->
           {:error, "invalid progress debounce: must be greater than 0"}
@@ -594,7 +600,8 @@ defmodule PiDcBridge.Config do
           {:ok,
            %{
              cfg
-             | allowlist: allowlist,
+             | account_qr: account_qr,
+               allowlist: allowlist,
                pi_args: pi_args,
                progress_debounce_ms: debounce,
                progress_min_interval_ms: interval,
@@ -620,6 +627,17 @@ defmodule PiDcBridge.Config do
       end
     end
   end
+
+  defp parse_account_qr(nil), do: {:ok, nil}
+
+  defp parse_account_qr(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> {:ok, nil}
+      qr -> {:ok, qr}
+    end
+  end
+
+  defp parse_account_qr(_), do: {:error, "invalid account_qr: expected a string"}
 
   defp parse_allowlist(value) when is_list(value) do
     items =
@@ -1036,8 +1054,14 @@ defmodule PiDcBridge.Config do
 
   defp validate_chat_entries(_cfg), do: {:error, "invalid chats: expected an object"}
 
-  defp validate_addr(%__MODULE__{addr: addr}) when addr in [nil, ""],
-    do: {:error, "missing addr: set --addr or DC_ADDR"}
+  defp validate_addr(%__MODULE__{addr: addr, account_qr: account_qr})
+       when addr in [nil, ""] do
+    if is_binary(account_qr) and String.trim(account_qr) != "" do
+      :ok
+    else
+      {:error, "missing addr: set --addr/DC_ADDR or --account-qr/DC_ACCOUNT_QR"}
+    end
+  end
 
   defp validate_addr(%__MODULE__{addr: addr}) when is_binary(addr) do
     addr = String.trim(addr)
@@ -1047,12 +1071,37 @@ defmodule PiDcBridge.Config do
       else: {:error, "invalid addr: #{inspect(addr)} is not an email address"}
   end
 
-  defp validate_credentials(%__MODULE__{password: password, backup: backup}) do
+  defp validate_account_qr(%__MODULE__{account_qr: nil}), do: :ok
+
+  defp validate_account_qr(%__MODULE__{account_qr: qr, password: password, backup: backup}) do
     password_present = is_binary(password) and String.trim(password) != ""
     backup_present = is_binary(backup) and String.trim(backup) != ""
+    up = String.upcase(qr)
 
-    if not password_present and not backup_present do
-      {:error, "missing password or backup: set --password/DC_PASSWORD or --backup/DC_BACKUP"}
+    cond do
+      password_present or backup_present ->
+        {:error, "invalid account_qr: cannot be combined with password or backup"}
+
+      String.starts_with?(up, "DCACCOUNT:") or String.starts_with?(up, "DCLOGIN:") ->
+        :ok
+
+      true ->
+        {:error, "invalid account_qr: expected DCACCOUNT: or DCLOGIN: QR"}
+    end
+  end
+
+  defp validate_credentials(%__MODULE__{
+         password: password,
+         backup: backup,
+         account_qr: account_qr
+       }) do
+    password_present = is_binary(password) and String.trim(password) != ""
+    backup_present = is_binary(backup) and String.trim(backup) != ""
+    account_qr_present = is_binary(account_qr) and String.trim(account_qr) != ""
+
+    if not password_present and not backup_present and not account_qr_present do
+      {:error,
+       "missing password or backup: set --password/DC_PASSWORD, --backup/DC_BACKUP or --account-qr/DC_ACCOUNT_QR"}
     else
       :ok
     end
