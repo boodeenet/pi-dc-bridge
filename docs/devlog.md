@@ -9,6 +9,19 @@ deployment.
 
 ## Active milestone
 
+### RC fix batch (2026-12-22)
+
+Acceptance criteria:
+
+- Control API: all `POST` routes (`/inbox/register`, `/inbox/unregister`, `/sessions`, `/send`) require `content-type: application/json` (parameters allowed, `415` otherwise) and reject any `Origin` header (`403`), before token auth; `GET /health`/`GET /inbox` unchanged. Strict `content-length` parsing (`400` invalid, `413` too large). `scripts/control_send.sh` sends JSON content-type and is accepted.
+- Config: whitespace-only values are blank and fall through across CLI/env/file (including `send_control_token` -> `nil` and legacy `dc.account_qr` alias lifting); non-binary values (`false`, lists, ints) preserved; `commands`/`chats` clearing via `first_present_including_empty` unchanged. Unknown CLI flags rejected token-free (`unknown flag --<key>`).
+- DC setup: existing `account.id` failing `get_account_info` logs a token-free warning before creating a new account; failed provisioning of a newly created account best-effort `delete_account` cleanup (never a pre-existing account, never masks the original token-free `{:dc_setup_failed, _}` failure, never writes `account.id`); `select_account` is checked; empty contact QR logs unavailable but startup succeeds; supervisor restart intensity terminates repeated setup failures.
+- Must/should-fix: extension smoke test fails (not silently `:ok`) when `node` is missing unless `ALLOW_MISSING_NODE=1`; rc.d script sets `umask 077` before log setup; release rebuild docs/scripts use `--overwrite`; FreeBSD docs consistently name `scripts/install-freebsd.sh`.
+- Safe nits: dead `{:mode, 0o600}` removed from `provisioned_groups` file open; `control_send.sh` validates numeric `chat_id`, rejects CR/LF in token, and properly JSON-escapes the body; `/cd` trims its argument (usage on whitespace-only).
+- Tests/docs for each item; full `mix test`, format and warnings-as-errors compile pass.
+
+Out of scope: changing `RELEASE_DISTRIBUTION` default, URL-encoded token redaction, token via argv in `control_send.sh`, supervisor strategy redesign, chowning the log directory, changing no-token `authorize/2` semantics.
+
 ### Account provisioning from chatmail DCACCOUNT/DCLOGIN QR (2026-12-22)
 
 Acceptance criteria:
