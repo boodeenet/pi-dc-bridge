@@ -37,6 +37,7 @@ const state = {
   inFlightSessions: 0,
   nextGroupChatId: 555,
   lastGroupChatId: null,
+  prunedChatIds: new Set(),
   requests: [],
 };
 
@@ -72,8 +73,21 @@ const server = http.createServer((req, res) => {
           ? state.addressChatId
           : Number(chatIdParam);
       const messages = state.messages.filter((m) => m.seq > after);
+      const payload = { chat_id: chatId, epoch: state.epoch, messages };
+      // Deliberately also mark address-form responses pruned when a
+      // pruned id is configured: the real bridge only marks the
+      // chat_id form, but emitting it here proves the extension
+      // ignores `pruned` for address targets (T4) rather than the
+      // fake simply never sending it.
+      const resolvedPruned =
+        (chatIdParam !== null && state.prunedChatIds.has(Number(chatIdParam))) ||
+        (addressParam !== null && chatId !== null && state.prunedChatIds.has(Number(chatId))) ||
+        (addressParam !== null && state.prunedChatIds.size > 0);
+      if (resolvedPruned) {
+        payload.pruned = true;
+      }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ chat_id: chatId, epoch: state.epoch, messages }));
+      res.end(JSON.stringify(payload));
     };
     if (state.inboxDelayMs > 0) {
       state.inFlightInbox += 1;
@@ -505,6 +519,7 @@ function resetServer(epoch, messages = [], opts = {}) {
   state.sessionDelayMs = 0;
   state.inFlightSessions = 0;
   state.lastGroupChatId = null;
+  state.prunedChatIds = new Set();
   // Group chat ids keep incrementing across resets so distinct pi sessions
   // provably get distinct groups; pass { resetGroupChatId: true } only when
   // a scenario explicitly wants the counter back to its initial value.
@@ -553,11 +568,12 @@ async function exerciseReload(mod, baseUrl, { statePath, firstWait, setupSecond,
   };
 }
 
-async function exerciseTarget(mod, baseUrl, { label, envOverrides = {}, epoch, forceNullChatId = false, text, sessionContext }) {
+async function exerciseTarget(mod, baseUrl, { label, envOverrides = {}, epoch, forceNullChatId = false, text, sessionContext, prunedChatIds = [] }) {
   const question = text || `${label} question`;
   const reply = `${label} reply`;
   setEnv(baseUrl, envOverrides);
   resetServer(epoch, [{ seq: 1, msg_id: 401, text: question, sender: "alice@example.org" }]);
+  for (const id of prunedChatIds) state.prunedChatIds.add(id);
   state.forceNullChatId = forceNullChatId;
   const fake = createFakePi(sessionContext);
   mod.default(fake.pi);
@@ -1035,14 +1051,16 @@ async function main() {
       assert.equal(mode, 0o600, "state file mode must be 0600");
       const content = fs.readFileSync(r.statePath, "utf8");
       assert.ok(!content.includes(TOKEN), "state file must not contain the token");
-      assert.deepEqual(JSON.parse(content), {
-        version: 3,
-        sessions: {
-          "smoke-session-1": {
-            targets: { [key]: { epoch: "epoch-reload", after: 2 } },
-          },
-        },
+      const parsedReload = JSON.parse(content);
+      assert.equal(parsedReload.version, 3);
+      assert.deepEqual(parsedReload.sessions["smoke-session-1"].targets, {
+        [key]: { epoch: "epoch-reload", after: 2 },
       });
+      assert.ok(
+        Number.isInteger(parsedReload.sessions["smoke-session-1"].updated_at) &&
+          parsedReload.sessions["smoke-session-1"].updated_at > 0,
+        "saved session entry must carry a numeric updated_at stamp"
+      );
       assertNoLockOrTmpLeftovers(r.statePath, "reload state");
       assert.ok(
         !fs.readdirSync(path.dirname(r.statePath)).some((n) => n.startsWith(`${path.basename(r.statePath)}.tmp-`)),
@@ -2270,10 +2288,11 @@ async function main() {
         const saved = readStateJson(stateFile);
         assert.equal(saved.version, 3);
         assert.equal(saved.sessions["default-migrated-one"].group.chat_id, 701);
-        assert.equal(
-          saved.sessions["other-sess"].group.chat_id,
-          702,
-          "component sibling must import under its component key"
+        // Imported non-current sibling entries carry no updated_at and
+        // are pruned on the first pass (7-day state pruning).
+        assert.ok(
+          !("other-sess" in saved.sessions),
+          "no-timestamp imported non-current sibling entry must be pruned"
         );
         assert.equal(fs.existsSync(defaultPath), false, ".default.json sibling deleted after import");
         assert.equal(fs.existsSync(`${defaultPath}.migrated`), false, "no .migrated sibling");
@@ -2304,7 +2323,7 @@ async function main() {
         assert.equal(fs.existsSync(otherPath), false, "component sibling must not reappear/reimport");
         await second.emit("session_shutdown", {});
         const saved2 = readStateJson(stateFile);
-        assert.equal(saved2.sessions["other-sess"].group.chat_id, 702);
+        assert.ok(!("other-sess" in saved2.sessions), "pruned sibling entry stays pruned");
         assert.equal(saved2.sessions["default-migrated-one"].group.chat_id, 701);
       } finally {
         if (prevHome === undefined) delete process.env.HOME;
@@ -2782,8 +2801,8 @@ async function main() {
         fs.writeFileSync(ctx.stateFile, JSON.stringify({
           version: 3,
           sessions: {
-            "prec-three": { targets: { group: g804 }, group: g804 },
-            "other-dup": { targets: { group: g806 }, group: g806 },
+            "prec-three": { targets: { group: g804 }, group: g804, updated_at: Date.now() },
+            "other-dup": { targets: { group: g806 }, group: g806, updated_at: Date.now() },
           },
         }));
         writeV2File(path.join(ctx.agentDir, "deltachat-bridge-state.prec-three.json"), groupOf(805, "Dup Current", "epoch-prec3", 9));
@@ -3172,6 +3191,218 @@ async function main() {
         await sleep(60);
         assert.equal(state.unregistrations.length, 1, "inert shutdown must not add another unregister");
         assert.equal(fs.existsSync(sp), false, "no state written while inert");
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario T: pruned-group signal + state updated_at pruning.
+    // Group mode (lazy): a pruned stored group is cleared on poll, the
+    // extension idles with no further requests to the dead id and no
+    // error spam, and the next notification silently provisions a
+    // fresh group and sends to it (no user prompt beyond stderr invite
+    // surfacing semantics, which the fake does not surface here).
+    // Eager mode: next tick provisions fresh. Explicit chat-id and
+    // address targets ignore pruned. State entries: recent kept,
+    // old/missing/invalid non-current pruned, current exempt+stamped,
+    // invalid updated_at does not block the file, lock timeout leaves
+    // the file untouched.
+    // ---------------------------------------------------------------------
+    {
+      const DAY_MS = 7 * 24 * 60 * 60 * 1000;
+      const nowMs = Date.now();
+      const groupOf = (chatId, epoch, after) => ({ chat_id: chatId, name: "T Group", epoch, after });
+
+      // T1: lazy pruned group -> clear, idle, silent re-provision on notify.
+      {
+        const sp = freshStatePath("pruned-lazy");
+        const deadGroup = groupOf(900, "epoch-pruned-lazy", 1);
+        fs.writeFileSync(sp, JSON.stringify({
+          version: 3,
+          sessions: {
+            "pruned-lazy": {
+              targets: { group: deadGroup },
+              group: deadGroup,
+              updated_at: nowMs - 1000,
+            },
+          },
+        }));
+        setEnv(baseUrl, { chatId: null, statePath: sp, notify: "high" });
+        resetServer("epoch-pruned-lazy", [
+          { seq: 2, msg_id: 4001, text: "must not inject from pruned", sender: "alice@example.org" },
+        ]);
+        state.prunedChatIds.add(900);
+        const fake = createFakePi({ sessionId: "pruned-lazy", sessionName: "Pruned Lazy" });
+        mod.default(fake.pi);
+        const before = stderrLines.length;
+        await fake.emit("session_start");
+        await waitFor(() => {
+          try {
+            const s = readStateJson(sp);
+            return s.sessions["pruned-lazy"] && !s.sessions["pruned-lazy"].group && !("group" in (s.sessions["pruned-lazy"].targets || {}));
+          } catch { return false; }
+        }, "pruned lazy group cleared from state");
+        assert.equal(state.sessionCreations.length, 0, "pruned lazy: no provisioning while clearing");
+        assert.equal(fake.injections.length, 0, "pruned lazy: pruned response messages must not inject");
+        assert.ok(state.inboxQueries.some((q) => q.chat_id === "900"), "pruned lazy: polled dead id once");
+        const reqCount = state.requests.length;
+        const inboxCount = state.inboxQueries.length;
+        await sleep(180);
+        assert.equal(state.requests.length, reqCount, "pruned lazy: idle must make zero bridge requests");
+        assert.equal(state.inboxQueries.length, inboxCount, "pruned lazy: no further polls of dead id while idle");
+        assert.equal(state.sessionCreations.length, 0, "pruned lazy: still no provisioning while idle");
+        assert.ok(!stderrLines.slice(before).some((l) => l.includes("inbox poll failed")), "pruned lazy: no poll error spam");
+        assert.ok(!stderrLines.slice(before).some((l) => l.includes(TOKEN)), "pruned lazy: no token in stderr");
+
+        // Next shouldNotify-passing notification silently provisions fresh.
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "pruned lazy reply" }] },
+        });
+        await fake.emit("agent_settled", {});
+        await waitFor(() => state.sends.length === 1, "pruned lazy fresh-group send");
+        assert.equal(state.sessionCreations.length, 1, "pruned lazy: exactly one fresh provisioning");
+        const newChatId = state.sends[0].payload.chat_id;
+        assert.ok(Number.isInteger(newChatId) && newChatId > 0 && newChatId !== 900, "pruned lazy: sent to fresh chat id");
+        assert.equal(state.sends[0].payload.text, "pruned lazy reply");
+        const saved = readStateJson(sp);
+        assert.equal(saved.sessions["pruned-lazy"].group.chat_id, newChatId);
+        assert.equal(saved.sessions["pruned-lazy"].targets.group.chat_id, newChatId);
+        assert.ok(Number.isInteger(saved.sessions["pruned-lazy"].updated_at), "pruned lazy: updated_at stamped");
+        await fake.emit("session_shutdown", {});
+        assertNoLockOrTmpLeftovers(sp, "pruned lazy state");
+      }
+
+      // T2: eager pruned group -> next tick provisions fresh automatically.
+      {
+        const sp = freshStatePath("pruned-eager");
+        const deadGroup = groupOf(901, "epoch-pruned-eager", 1);
+        fs.writeFileSync(sp, JSON.stringify({
+          version: 3,
+          sessions: {
+            "pruned-eager": { targets: { group: deadGroup }, group: deadGroup, updated_at: Date.now() - 1000 },
+          },
+        }));
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
+        resetServer("epoch-pruned-eager", [
+          { seq: 1, msg_id: 4101, text: "eager fresh hello", sender: "alice@example.org" },
+        ]);
+        state.prunedChatIds.add(901);
+        const fake = createFakePi({ sessionId: "pruned-eager", sessionName: "Pruned Eager" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => state.sessionCreations.length === 1, "pruned eager fresh provisioning");
+        await waitFor(() => fake.injections.some((i) => i.text === "eager fresh hello"), "pruned eager injection");
+        const saved = readStateJson(sp);
+        assert.ok(saved.sessions["pruned-eager"].group.chat_id !== 901, "pruned eager: fresh group stored");
+        assert.equal(saved.sessions["pruned-eager"].group.chat_id, state.lastGroupChatId);
+        await fake.emit("session_shutdown", {});
+        assertNoLockOrTmpLeftovers(sp, "pruned eager state");
+      }
+
+      // T3: explicit chat_id target ignores pruned (poll/register/send unchanged).
+      {
+        const r = await exerciseTarget(mod, baseUrl, {
+          label: "pruned explicit",
+          epoch: "epoch-pruned-explicit",
+          envOverrides: { chatId: CHAT_ID },
+          prunedChatIds: [CHAT_ID],
+        });
+        assert.equal(r.fake.injections.length, 1, "pruned explicit: message still injected");
+        assert.deepEqual(r.registrations, [{ chat_id: CHAT_ID }]);
+        assert.equal(r.sends.length, 1);
+        assert.equal(r.sends[0].payload.chat_id, CHAT_ID);
+        assert.equal(state.sessionCreations.length, 0, "pruned explicit: no group provisioning");
+      }
+
+      // T4: address target ignores pruned (unchanged poll/register/send).
+      {
+        const r = await exerciseTarget(mod, baseUrl, {
+          label: "pruned address",
+          epoch: "epoch-pruned-address",
+          forceNullChatId: true,
+          envOverrides: { chatId: null, chatAddress: "alice@example.org" },
+          prunedChatIds: [CHAT_ID],
+        });
+        assert.equal(r.fake.injections.length, 1, "pruned address: message still injected");
+        assert.deepEqual(r.registrations, [{ address: "alice@example.org" }]);
+        assert.equal(r.sends[0].payload.address, "alice@example.org");
+        assert.equal(state.sessionCreations.length, 0, "pruned address: no group provisioning");
+      }
+
+      // T5: updated_at pruning at session_start under lock.
+      {
+        const sp = freshStatePath("ua-prune");
+        const key = `chat_id:${CHAT_ID}`;
+        const recentTs = nowMs - 1000;
+        const stringRecentTs = nowMs - 2000;
+        const oldTs = nowMs - DAY_MS - 1000;
+        const entry = (after, extra = {}) => ({
+          targets: { [key]: { epoch: "epoch-ua", after } },
+          ...extra,
+        });
+        fs.writeFileSync(sp, JSON.stringify({
+          version: 3,
+          sessions: {
+            "ua-current": entry(5, { updated_at: oldTs }),
+            "ua-recent": entry(3, { updated_at: recentTs }),
+            "ua-string-recent": entry(4, { updated_at: String(stringRecentTs) }),
+            "ua-old": entry(1, { updated_at: oldTs }),
+            "ua-missing": entry(1),
+            "ua-invalid": entry(1, { updated_at: "nope" }),
+            "ua-subagent-no-ts": entry(1),
+          },
+        }));
+        setEnv(baseUrl, { statePath: sp });
+        resetServer("epoch-ua", [
+          { seq: 6, msg_id: 4201, text: "ua current hello", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "ua-current" });
+        mod.default(fake.pi);
+        const startedAt = Date.now();
+        await fake.emit("session_start");
+        await waitFor(() => fake.injections.some((i) => i.text === "ua current hello"), "ua current injection");
+        assert.equal(state.inboxQueries[0].after, "5", "ua: invalid updated_at on other entries must not block file; current cursor resumes");
+        await fake.emit("session_shutdown", {});
+        const saved = readStateJson(sp);
+        assert.deepEqual(
+          Object.keys(saved.sessions).sort(),
+          ["ua-current", "ua-recent", "ua-string-recent"],
+          "ua: recent kept; old/missing/invalid/subagent non-current pruned"
+        );
+        assert.equal(saved.sessions["ua-recent"].updated_at, recentTs, "ua: recent non-current timestamp preserved on save");
+        assert.equal(saved.sessions["ua-string-recent"].updated_at, stringRecentTs, "ua: string timestamp parsed and serialized as number");
+        const cur = saved.sessions["ua-current"].updated_at;
+        assert.ok(Number.isInteger(cur) && cur >= startedAt - 1000 && cur <= Date.now() + 1000, "ua: current exempt from 7-day pruning and restamped");
+        assert.equal(fs.statSync(sp).mode & 0o777, 0o600, "ua: mode 0600");
+        assert.ok(!fs.readFileSync(sp, "utf8").includes(TOKEN), "ua: no token in state");
+        assertNoLockOrTmpLeftovers(sp, "ua state");
+      }
+
+      // T6: lock timeout leaves file untouched (no pruning/write).
+      {
+        const sp = freshStatePath("ua-lock");
+        const content = JSON.stringify({
+          version: 3,
+          sessions: {
+            "ua-lock-current": { targets: {} },
+            "ua-lock-old": { targets: { group: groupOf(902, "epoch-ua-lock", 1) }, updated_at: nowMs - DAY_MS - 1000 },
+          },
+        });
+        fs.writeFileSync(sp, content, { mode: 0o600 });
+        const lockPath = writeLockDir(sp, { pid: process.pid, nonce: "ualocknonce" });
+        setEnv(baseUrl, { chatId: null, statePath: sp });
+        resetServer("epoch-ua-lock", []);
+        const fake = createFakePi({ sessionId: "ua-lock-current", sessionName: "UA Lock" });
+        mod.default(fake.pi);
+        // emit() awaits the handler, which already waits out the
+        // 5s state-lock timeout before returning; no extra sleep needed.
+        await fake.emit("session_start");
+        assert.equal(fs.readFileSync(sp, "utf8"), content, "ua lock: timeout must leave file byte-identical (no pruning/write)");
+        assert.equal(state.requests.length, 0, "ua lock: lazy idle makes no requests");
+        await fake.emit("session_shutdown", {});
+        assert.equal(fs.readFileSync(sp, "utf8"), content, "ua lock: shutdown must not write under foreign lock");
+        assert.ok(fs.statSync(lockPath).isDirectory(), "ua lock: foreign lock untouched");
+        deleteStateFile(sp);
       }
     }
 

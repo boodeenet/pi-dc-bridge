@@ -18,7 +18,12 @@ defmodule PiDcBridge.Application do
             metrics_children(cfg) ++
             [
               {PiDcBridge.DCClient, config: cfg, name: PiDcBridge.DCClient},
-              {PiDcBridge.Router, config: cfg, dc: PiDcBridge.DCClient, name: PiDcBridge.Router}
+              {PiDcBridge.Router, config: cfg, dc: PiDcBridge.DCClient, name: PiDcBridge.Router},
+              {PiDcBridge.ProvisionedGroups,
+               config: cfg,
+               dc: PiDcBridge.DCClient,
+               inbox: PiDcBridge.Inbox,
+               name: PiDcBridge.ProvisionedGroups}
             ] ++
             send_control_children(cfg)
 
@@ -40,7 +45,10 @@ defmodule PiDcBridge.Application do
     if cfg.send_control_port > 0 do
       [
         {PiDcBridge.SendControl,
-         config: cfg, dc: PiDcBridge.DCClient, name: PiDcBridge.SendControl}
+         config: cfg,
+         dc: PiDcBridge.DCClient,
+         provisioned_groups: PiDcBridge.ProvisionedGroups,
+         name: PiDcBridge.SendControl}
       ]
     else
       []

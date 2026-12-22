@@ -652,6 +652,100 @@ defmodule PiDcBridge.ConfigTest do
            }
   end
 
+  test "group_ttl_ms defaults to 604800000 (7 days)", %{tmp: tmp} do
+    assert {:ok, cfg} = Config.load([], TestHelpers.base_env(tmp))
+    assert cfg.group_ttl_ms == 604_800_000
+  end
+
+  test "group_ttl_ms precedence CLI > env > file > default, and 0 accepted", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+    config_path = Path.join(tmp, "group-ttl.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "group_ttl_ms" => 111_111
+             })
+
+    env =
+      base
+      |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD", "GROUP_TTL_MS"])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    # file only
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.group_ttl_ms == 111_111
+
+    # env beats file
+    env2 = Map.put(env, "GROUP_TTL_MS", "222222")
+    assert {:ok, cfg} = Config.load([], env2)
+    assert cfg.group_ttl_ms == 222_222
+
+    # CLI beats env
+    assert {:ok, cfg} = Config.load(["--group-ttl-ms", "333333"], env2)
+    assert cfg.group_ttl_ms == 333_333
+
+    # 0 disables pruning and is accepted from every source
+    assert {:ok, cfg} = Config.load([], Map.put(base, "GROUP_TTL_MS", "0"))
+    assert cfg.group_ttl_ms == 0
+    assert {:ok, cfg} = Config.load(["--group-ttl-ms", "0"], env2)
+    assert cfg.group_ttl_ms == 0
+  end
+
+  test "invalid group_ttl_ms rejected from env, file and flag; 0 not rejected", %{tmp: tmp} do
+    base = TestHelpers.base_env(tmp)
+
+    for bad <- ["abc", "-1", "1.5"] do
+      assert {:error, msg} = Config.load([], Map.put(base, "GROUP_TTL_MS", bad))
+      assert msg =~ "invalid group ttl", "env #{bad}: #{msg}"
+
+      assert {:error, msg} = Config.load(["--group-ttl-ms", bad], base)
+      assert msg =~ "invalid group ttl", "flag #{bad}: #{msg}"
+    end
+
+    assert {:error, msg} = Config.load([], Map.put(base, "GROUP_TTL_MS", "-1"))
+    assert msg =~ "must not be negative"
+
+    config_path = Path.join(tmp, "bad-group-ttl.json")
+    work = TestHelpers.work_dir(tmp)
+
+    env =
+      base
+      |> Map.drop(["DC_ADDR", "DC_PASSWORD", "DC_ALLOWLIST", "DEFAULT_CWD", "GROUP_TTL_MS"])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    for bad <- ["abc", -1] do
+      assert :ok =
+               Config.write_file(config_path, %{
+                 "addr" => "bridge@example.org",
+                 "password" => "x",
+                 "allowlist" => "alice@example.org",
+                 "default_cwd" => work,
+                 "group_ttl_ms" => bad
+               })
+
+      assert {:error, msg} = Config.load([], env)
+      assert msg =~ "invalid group ttl", "file #{inspect(bad)}: #{msg}"
+    end
+
+    # 0 in file is accepted
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "group_ttl_ms" => 0
+             })
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.group_ttl_ms == 0
+  end
+
   test "metrics_port and metrics_bind defaults", %{tmp: tmp} do
     assert {:ok, cfg} = Config.load([], TestHelpers.base_env(tmp))
     assert cfg.metrics_port == 0
