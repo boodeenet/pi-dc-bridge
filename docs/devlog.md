@@ -70,6 +70,8 @@ Out of scope:
 
 ### 2026-12-21
 
+- Extension state consolidation: single default `~/.pi/agent/deltachat-bridge-state.json` schema v3 keyed by collision-resistant pi session id (same schema for explicit state paths), directory lock with owner nonce/dead-pid recovery and timeout-safe read-only/no-write behavior, atomic `wx` temp+fsync write mode `0600`, legacy shared v1/v2 conversion and sibling `deltachat-bridge-state.<component>.json`/`.default.json` import with deterministic precedence and cleanup, malformed/unsupported main files preserved, session/proto key safety, reload generation guards; smoke tests and README/control API docs updated.
+
 - Linux install script: added idempotent `scripts/install-linux.sh` (root/systemd/path pre-flight, idempotent user/group/home, non-destructive release copy with stop-before-copy and failure restart recovery, root-owned `0750` config/env dir with service-owned config and root-only cookie env, guarded config/cookie validation, templated systemd unit, `--no-start` semantics), rewrote `docs/linux.md` script-first with manual reference, README mention, static/behavioral installer tests.
 
 - Linux systemd deployment: bundled `pi_dc_bridge.service` overlay (neutral user/paths, env-file cookie/overrides, foreground release start, tolerant RPC stop, `UMask=0077`, runtime dir, restart/timeout settings), `docs/linux.md` general systemd install/update/log/health/PATH/epmd guidance, README links, generalized executable PATH hint, and unit/docs regression tests.
