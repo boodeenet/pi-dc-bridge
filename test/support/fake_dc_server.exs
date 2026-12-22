@@ -7,7 +7,7 @@
 # poll). Test control:
 #
 #   FAKE_DC_LOG           append each request as one JSON line
-#   FAKE_DC_PRELOAD       JSON file with messages/contacts/chats/chat_contacts
+#   FAKE_DC_PRELOAD       JSON file with messages/contacts/chats/chat_contacts/config
 #   FAKE_DC_INCOMING_DIR  directory polled for new event files
 #   FAKE_DC_FAIL_METHODS  comma-separated methods that return an RPC error
 #   FAKE_DC_DELAY_METHODS comma-separated methods delayed before handling
@@ -34,6 +34,7 @@ defmodule FakeDcServer do
       contacts: map_by_id(preload["contacts"] || []),
       chats: map_by_id(preload["chats"] || []),
       chat_contacts: Map.new(preload["chat_contacts"] || %{}, fn {k, v} -> {to_int(k), v} end),
+      config: preload["config"] || %{},
       events: :queue.new(),
       poll_id: nil,
       log: System.get_env("FAKE_DC_LOG"),
@@ -350,6 +351,17 @@ defmodule FakeDcServer do
     state
   end
 
+  defp handle_method("get_chat_securejoin_qr_code", [_account_id, nil], id, state) do
+    reply(id, :result, state.config["contact_qr"] || "delta://join/account")
+    state
+  end
+
+  # JSON null decodes to :null in the fake, so match it as the nil chat id too.
+  defp handle_method("get_chat_securejoin_qr_code", [_account_id, :null], id, state) do
+    reply(id, :result, state.config["contact_qr"] || "delta://join/account")
+    state
+  end
+
   defp handle_method("get_chat_securejoin_qr_code", [_account_id, chat_id], id, state) do
     reply(id, :result, "delta://join/#{chat_id}")
     state
@@ -492,6 +504,16 @@ defmodule FakeDcServer do
 
   defp handle_method("markseen_msgs", [_account_id, _ids], id, state) do
     reply(id, :result, nil)
+    state
+  end
+
+  defp handle_method("add_transport_from_qr", [_account_id, _qr], id, state) do
+    reply(id, :result, nil)
+    state
+  end
+
+  defp handle_method("get_config", [_account_id, key], id, state) do
+    reply(id, :result, Map.get(state.config, key))
     state
   end
 
