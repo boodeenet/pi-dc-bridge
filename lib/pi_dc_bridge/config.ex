@@ -45,6 +45,8 @@ defmodule PiDcBridge.Config do
 
   @type t :: %__MODULE__{}
 
+  @known_flags ~w(config addr password backup account-qr allowlist allow data-dir dc-server pi pi-args cwd progress-debounce-ms progress-min-interval-ms max-reply-chars max-attachment-bytes steer-mode send-control-port send-control-bind send-control-token metrics-port metrics-bind log-level log-max-no-bytes log-max-bytes log-max-no-files log-max-files ack group-ttl-ms commands chats external-chat-ids external-chat-addresses)
+
   @steer_modes ~w(steer follow_up queue)
   @log_levels ~w(debug info notice warning error critical)
 
@@ -431,22 +433,28 @@ defmodule PiDcBridge.Config do
   end
 
   defp parse_flags(["--" <> flag | rest], acc) do
-    case String.split(flag, "=", parts: 2) do
-      [key, value] ->
-        parse_flags(rest, Map.put(acc, key, value))
+    key = flag |> String.split("=", parts: 2) |> hd()
 
-      [_key] ->
-        case rest do
-          [value | tail] ->
-            if String.starts_with?(value, "--") do
+    if key not in @known_flags do
+      {:error, "unknown flag --#{key}"}
+    else
+      case String.split(flag, "=", parts: 2) do
+        [^key, value] ->
+          parse_flags(rest, Map.put(acc, key, value))
+
+        [_key] ->
+          case rest do
+            [value | tail] ->
+              if String.starts_with?(value, "--") do
+                {:error, "missing value for flag --#{flag}"}
+              else
+                parse_flags(tail, Map.put(acc, flag, value))
+              end
+
+            [] ->
               {:error, "missing value for flag --#{flag}"}
-            else
-              parse_flags(tail, Map.put(acc, flag, value))
-            end
-
-          [] ->
-            {:error, "missing value for flag --#{flag}"}
-        end
+          end
+      end
     end
   end
 

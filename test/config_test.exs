@@ -151,6 +151,95 @@ defmodule PiDcBridge.ConfigTest do
     assert msg =~ "missing value for flag --account-qr"
   end
 
+  test "unknown flags are rejected without echoing the value", %{tmp: tmp} do
+    env = TestHelpers.base_env(tmp)
+    assert {:error, msg} = Config.load(["--bogus", "sentinel-value"], env)
+    assert msg =~ "unknown flag --bogus"
+    refute msg =~ "sentinel-value"
+
+    assert {:error, msg} = Config.load(["--bogus=sentinel-value"], env)
+    assert msg =~ "unknown flag --bogus"
+    refute msg =~ "sentinel-value"
+
+    assert {:error, msg} = Config.load(["--no-bogus", "x"], env)
+    assert msg =~ "unknown flag --no-bogus"
+  end
+
+  test "all documented flags still parse", %{tmp: tmp} do
+    env = TestHelpers.base_env(tmp)
+    backup = Path.join(tmp, "flags.backup")
+    File.write!(backup, "backup")
+    work = TestHelpers.work_dir(tmp)
+    config_path = Path.join(tmp, "flags.json")
+    assert :ok = Config.write_file(config_path, %{"addr" => "bridge@example.org"})
+
+    # Each flag individually (with a valid value) must be accepted; account_qr
+    # and backup are exercised against an env without password/addr conflicts
+    # by using fresh loads below where needed.
+    flag_values = [
+      {"--config", config_path},
+      {"--addr", "flag@example.org"},
+      {"--password", "flagpass"},
+      {"--backup", backup},
+      {"--allowlist", "alice@example.org"},
+      {"--allow", "alice@example.org"},
+      {"--data-dir", Path.join(tmp, "flag-data")},
+      {"--dc-server", TestHelpers.fake_dc_path()},
+      {"--pi", TestHelpers.fake_pi_path()},
+      {"--pi-args", "--mode rpc"},
+      {"--cwd", work},
+      {"--progress-debounce-ms", "150"},
+      {"--progress-min-interval-ms", "50"},
+      {"--max-reply-chars", "4000"},
+      {"--max-attachment-bytes", "1024"},
+      {"--steer-mode", "steer"},
+      {"--send-control-port", "0"},
+      {"--send-control-bind", "127.0.0.1"},
+      {"--send-control-token", "flagtok"},
+      {"--metrics-port", "0"},
+      {"--metrics-bind", "127.0.0.1"},
+      {"--log-level", "warning"},
+      {"--log-max-no-bytes", "1048576"},
+      {"--log-max-bytes", "1048576"},
+      {"--log-max-no-files", "3"},
+      {"--log-max-files", "3"},
+      {"--group-ttl-ms", "1000"},
+      {"--commands", "/help"},
+      {"--chats", "{}"},
+      {"--external-chat-ids", "42"},
+      {"--external-chat-addresses", "alice@example.org"}
+    ]
+
+    for {flag, value} <- flag_values do
+      # Space-separated values starting with "--" (only --pi-args here) are
+      # treated as a missing value by the pre-existing parser; the = form
+      # is the supported spelling for those.
+      unless String.starts_with?(value, "--") do
+        assert {:ok, _cfg} = Config.load([flag, value], env),
+               "expected #{flag} to parse, got error"
+      end
+
+      assert {:ok, _cfg} = Config.load(["#{flag}=#{value}"], env),
+             "expected #{flag}=... to parse"
+    end
+
+    # Boolean-style and account_qr flags.
+    assert {:ok, cfg} = Config.load(["--ack"], env)
+    assert cfg.ack_enabled == true
+    assert {:ok, cfg} = Config.load(["--no-ack"], env)
+    assert cfg.ack_enabled == false
+
+    qr_env =
+      env
+      |> Map.delete("DC_ADDR")
+      |> Map.delete("DC_PASSWORD")
+
+    assert {:ok, cfg} =
+             Config.load(["--account-qr", "DCACCOUNT:flag"], qr_env)
+
+    assert cfg.account_qr == "DCACCOUNT:flag"
+  end
+
   test "secrets are redacted in inspect output", %{tmp: tmp} do
     env =
       TestHelpers.base_env(tmp)
