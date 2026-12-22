@@ -382,7 +382,7 @@ export DELTACHAT_BRIDGE_TOKEN=change-me        # optional
 export DELTACHAT_BRIDGE_NOTIFY=low             # high, low (default), none
 export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
 # export DELTACHAT_BRIDGE_GROUP_NAME=my-project  # optional group name override for auto-provisioning
-# export DELTACHAT_BRIDGE_STATE=~/.pi/agent/my-state.json  # persisted cursor+group (default is per pi session id)
+# export DELTACHAT_BRIDGE_STATE=~/.pi/agent/my-state.json  # persisted cursor+group (default ~/.pi/agent/deltachat-bridge-state.json, schema v3)
 ```
 
 ```json
@@ -444,27 +444,70 @@ Keep the local config private and untracked; the token is never logged or
 committed. The extension polls `/inbox` on the configured interval, advances
 `after` only after a successful injection, and resets its cursor when the
 inbox `epoch` changes after a bridge restart. The per-target (or auto-group) epoch/`after` cursor — plus the provisioned
-group `chat_id`/`name` in group mode — is persisted to an atomic mode-`0600`
-state file (default `~/.pi/agent/deltachat-bridge-state.<pi-session-id>.json`,
-where the id comes from `sessionManager.getSessionId()` sanitized for use in
-a filename, falling back to `default`; override with
+group `chat_id`/`name` in group mode — is persisted to one atomic mode-`0600`
+state file (default `~/.pi/agent/deltachat-bridge-state.json`; override with
 `DELTACHAT_BRIDGE_STATE` / `PI_DC_BRIDGE_STATE`, never containing the token).
-State schema v2 keys explicit targets by `address:<addr>` / `chat_id:<id>`
-and stores the auto-provisioned group under `group` (and a `group` target
-entry) with its cursor. The default per-pi-session state files are safe for
-concurrent sessions (a new pi session id gets a new state file and therefore
-a new group; reload/resume with the same id reuses the stored group and
-cursor), while an explicit shared `DELTACHAT_BRIDGE_STATE` path is only safe
-for sequential use (each process writes its whole in-memory map) — give
-concurrent processes distinct paths. An existing legacy
-`deltachat-bridge-state.json` (v1, keys optionally suffixed `|<session>`)
-or the previous `deltachat-bridge-state.default.json` is migrated once
-into the new per-pi-session default file, stripping suffixes, and the
-adopted source is renamed to `<path>.migrated` so a later new pi session
-does not reimport it and instead gets its own group.
-A reload with the same epoch resumes instead of
+The schema is v3:
+`{"version":3,"sessions":{"<session-key>":{"targets":{"address:<addr>":{epoch,after},"chat_id:<id>":{epoch,after},"group":{epoch,after,chat_id,name}},"group":{chat_id,name,epoch,after}}}}`,
+keyed by the pi session id (`sessionManager.getSessionId()`): the raw trimmed
+id is used unchanged when it is already safe (`[A-Za-z0-9._-]`, no leading
+dots, at most 64 chars, so UUIDs are untouched); otherwise the key is the
+sanitized form (`[^A-Za-z0-9._-]` -> `_`, leading dots stripped, prefix
+clamped to 51 chars) plus `-` and the first 12 hex chars of the SHA-256 of
+the raw id, so ids that sanitize alike (e.g. `a/b` vs `a_b`) never collide;
+empty becomes `default`. Sessions are stored in a map (serialized with
+null-prototype objects), so a key such as `__proto__` round-trips safely. A
+session entry's `group` is present only in group mode. Reload/resume with
+the same pi session id reuses its stored group and cursor, while a new pi
+session id gets a new group stored under its own `sessions` key. Every
+read-modify-write is guarded by an atomic directory lock `<state>.lock`
+(created with `mkdir`, mode `0700`) containing an `owner` file (created
+`wx` mode `0600`, containing `nonce pid timestamp`): waiters retry every
+25ms up to a bounded 5s. A lock is stale only when its owner pid is dead
+(`ESRCH`; `EPERM` counts as alive) or its owner file is missing/unreadable
+for more than a 2s grace period; a live pid's lock is never stolen merely
+because it is old. A stale lock is taken by atomically renaming it to a
+unique stale path (only one waiter wins) and removing it. The lock is
+released only when the owner nonce still matches (owner file removed, then
+the directory); a foreign lock is left untouched. On lock timeout no
+unlocked write happens: saves are skipped with a path-only log, and loads
+fall back to a read-only snapshot (no migration, write, or deletion). So
+concurrent pi sessions merging the same file each update only their own
+session entry instead of clobbering each other. Writes are atomic: a temp
+file in the same directory created `wx` with a random suffix (never
+following a pre-planted symlink), written, `fchmod`ed and `fsync`ed to
+mode `0600`, then renamed over the state file; stale `<state>.tmp-*` files
+are cleaned up while holding the lock, failures log the path only and
+clean up the temp file, and the final file is mode `0600` with no token.
+Normal completion leaves no lock directory or temp files behind; a crash
+may leave a stale lock directory or temp file, which a later locked access
+recovers/cleans up under the rules above. An explicit
+`DELTACHAT_BRIDGE_STATE` path uses the same v3 schema and the same
+lock-guarded merge, so concurrent processes may safely share one explicit
+file; sibling migration is gated on the state path being exactly the
+default path (even when set explicitly to that same path), so an explicit
+custom path only converts its own legacy main file and never scans,
+imports, or deletes siblings. Legacy migration on the default path uses
+this precedence for the current session: (1) an existing v3 entry,
+(2) an explicit current-session sibling `deltachat-bridge-state.<key>.json`
+(matching either the current v3 key or the original sanitized component
+key), (3) the legacy shared v1/v2 base file in place (keys optionally
+suffixed `|<session>`, suffixes stripped), then (4)
+`deltachat-bridge-state.default.json` only if the current key is still
+absent. Other sibling components import under their (original sanitized)
+component key only when that key is absent (existing v3 wins). Siblings
+are processed in that deterministic precedence order, independent of
+filename sort. Every successfully parsed sibling is unlinked after a
+successful v3 write — including skipped/duplicate ones — so handled
+siblings are never rescanned or reimported; malformed or unsupported
+sibling files are left untouched. A malformed or unsupported main state
+file (invalid JSON, not an object, version > 3 or otherwise unsupported,
+or an unsupported shape/invalid entries) is never overwritten: loads
+return empty read-only state and saves log the path only, leaving the file
+untouched; only missing, valid v1/v2, and valid v3 main files are
+writable/converted. A reload with the same epoch resumes instead of
 reinjecting seen messages, while an epoch change still refetches from `0`;
-missing or malformed state is ignored safely. Incoming text is injected with
+missing state starts from `after=0`. Incoming text is injected with
 `pi.sendUserMessage(text, { deliverAs: "steer" })`, so it starts a turn when
 idle and steers a busy run. It tracks the latest assistant text from
 `message_end` and, on `agent_settled`, posts that text to `/send` for the
@@ -484,8 +527,12 @@ secrets. Repeated identical poll failures are suppressed until polling
 recovers, so a long outage does not spam the terminal.
 
 Isolated smoke test (fake control API and fake pi, no real Delta Chat/model;
-includes extension-reload cursor persistence, group auto-provision/reuse,
-group-name precedence, per-pi-session state files, and legacy state migration):
+includes extension-reload cursor persistence (including a reload during
+in-flight provisioning), group auto-provision/reuse, group-name precedence,
+the single v3 state file with multi-session merge, `__proto__` and
+colliding-key handling, malformed-main preservation, explicit-custom-path
+legacy conversion, legacy sibling migration precedence/cleanup, and the
+directory lock protocol):
 
 ```sh
 node scripts/extension_smoke.mjs

@@ -9,6 +9,19 @@ deployment.
 
 ## Active milestone
 
+### Consolidate extension state into one locked file (2026-12-21)
+
+Acceptance criteria:
+
+- Replace per-pi-session default state files with one `~/.pi/agent/deltachat-bridge-state.json` (and the same schema for explicit `DELTACHAT_BRIDGE_STATE`), schema v3 `{version:3,sessions:{<sanitized-session-id>:{targets,group}}}`; reload/resume with the same pi session id still reuses its group/cursor and a new pi session id still gets a new group.
+- Guard read-modify-write with a lock file (stale-lock recovery, bounded wait, path-only failure logs) so concurrent pi sessions merge only their own session entry instead of clobbering; atomic temp+rename mode `0600`, no token, lock/tmp cleaned up.
+- Migrate legacy state: old shared v1/v2 `deltachat-bridge-state.json` converts in place to v3 for the current session; existing `deltachat-bridge-state.<component>.json` sibling files (including `.default.json`) import into the sessions map and are removed after a successful v3 write; malformed/unsupported files are ignored safely.
+- Extension smoke tests cover v3 roundtrip, multi-session merge/no clobber, legacy shared and per-session/`.default.json` migration with cleanup, lock cleanup, mode `0600`/no token; README and control API docs updated.
+
+Out of scope:
+
+- Age-based deletion of inactive session entries inside the single state file.
+
 ### Idempotent Linux install script (2026-12-21)
 
 Acceptance criteria:
@@ -56,6 +69,8 @@ Out of scope:
 ## Done
 
 ### 2026-12-21
+
+- Extension state consolidation: single default `~/.pi/agent/deltachat-bridge-state.json` schema v3 keyed by collision-resistant pi session id (same schema for explicit state paths), directory lock with owner nonce/dead-pid recovery and timeout-safe read-only/no-write behavior, atomic `wx` temp+fsync write mode `0600`, legacy shared v1/v2 conversion and sibling `deltachat-bridge-state.<component>.json`/`.default.json` import with deterministic precedence and cleanup, malformed/unsupported main files preserved, session/proto key safety, reload generation guards; smoke tests and README/control API docs updated.
 
 - Linux install script: added idempotent `scripts/install-linux.sh` (root/systemd/path pre-flight, idempotent user/group/home, non-destructive release copy with stop-before-copy and failure restart recovery, root-owned `0750` config/env dir with service-owned config and root-only cookie env, guarded config/cookie validation, templated systemd unit, `--no-start` semantics), rewrote `docs/linux.md` script-first with manual reference, README mention, static/behavioral installer tests.
 

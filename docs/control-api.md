@@ -345,7 +345,7 @@ Environment variables:
 | `DELTACHAT_BRIDGE_NOTIFY` | no | Terminal notification level: `high`, `low` (default), `none` |
 | `DELTACHAT_BRIDGE_LONG_RUN_MS` | no | Long terminal run threshold for `low`, default `60000` |
 | `DELTACHAT_BRIDGE_CONFIG` | no | Local JSON config path |
-| `DELTACHAT_BRIDGE_STATE` | no | Local state file path for the persisted inbox cursor and provisioned group (alias `PI_DC_BRIDGE_STATE`); default `~/.pi/agent/deltachat-bridge-state.<pi-session-id>.json` (see Behavior) |
+| `DELTACHAT_BRIDGE_STATE` | no | Local state file path for the persisted inbox cursor and provisioned group (alias `PI_DC_BRIDGE_STATE`); default `~/.pi/agent/deltachat-bridge-state.json` (schema v3, see Behavior) |
 | `DELTACHAT_BRIDGE_GROUP_NAME` | no | Group-name override used only in group mode (no explicit target): trimmed, blank ignored, clamped to 64 chars (alias `PI_DC_BRIDGE_GROUP_NAME`) |
 | `PI_DC_BRIDGE_GROUP_NAME` | no | Alias of `DELTACHAT_BRIDGE_GROUP_NAME` |
 
@@ -390,8 +390,10 @@ is fixed or the invalid target is removed.
 ### Behavior
 
 - On `session_start` (handler receives `(event, ctx)`) the extension captures
-  the pi session id (`sessionManager.getSessionId()`, sanitized for filename
-  use, fallback `default`), session name, and cwd from `ctx`, then starts
+  the pi session id (`sessionManager.getSessionId()`, fallback `default`;
+  the state `sessions` key is derived from it as described below), session
+  name, and cwd from
+  `ctx`, then starts
   polling `GET /inbox` for the mapped target (`?address=...` when
   address-configured, otherwise `?chat_id=...` — the explicit chat id, or in
   group mode the provisioned group chat id) and stops on `session_shutdown`.
@@ -430,36 +432,80 @@ is fixed or the invalid target is removed.
   cannot leave a lingering registration.
 - Polling is idempotent: already-injected sequences are not injected again.
 - The extension persists the per-target inbox `epoch`/`after` cursor (and, in
-  group mode, the group chat id/name with that cursor) to a local state file
+  group mode, the group chat id/name with that cursor) to one local state file
   (`DELTACHAT_BRIDGE_STATE` / `PI_DC_BRIDGE_STATE`, default
-  `~/.pi/agent/deltachat-bridge-state.<pi-session-id>.json` where the id is
-  `sessionManager.getSessionId()` sanitized (`[^A-Za-z0-9._-]` -> `_`, empty
-  -> `default`, bounded length)). Schema v2:
-  `{"version":2,"targets":{"address:<addr>":{epoch,after},"chat_id:<id>":{epoch,after},"group":{epoch,after,chat_id,name}},"group":{chat_id,name,epoch,after}}`
-  (the top-level `group` is present only in group mode). The default
-  per-pi-session state files are safe for concurrent sessions: reload/resume
-  with the same pi session id reuses the stored group and cursor, a new pi
-  session id gets a new state file and a new group. An explicit state path is
-  used verbatim; however, processes sharing one explicit file can clobber
-  each other (each writes its whole in-memory map), so a shared explicit path
-  is only safe for sequential use — give concurrent processes distinct paths.
-  Writes are atomic (temp file + rename in the same directory) with mode
-  `0600` and never contain the token. On reload the first poll resumes the
-  saved cursor when the bridge epoch is unchanged, so already-seen messages
-  are not refetched or reinjected; a missing, malformed, or incompatible
-  state file is ignored safely and polling starts from `after=0`. Legacy v1
-  state loads by stripping any `|<session>` key suffixes. Migration is
-  one-time: when the resolved per-pi-session default file is missing and no
-  explicit `DELTACHAT_BRIDGE_STATE` is set, the extension adopts
-  `~/.pi/agent/deltachat-bridge-state.json` or the previous
-  `deltachat-bridge-state.default.json` (when it has targets/group) into the
-  resolved file and renames the adopted source to `<path>.migrated`
-  (best effort), so a later new pi session does not reimport it and instead
-  gets its own group.
-- The extension never sends a `session` field on any request
-  (inbox/register/unregister/send/`POST /sessions`); the bridge does not tag
-  outbound text. Explicit targets poll/register/send with the configured
-  address or chat id exactly as before.
+  `~/.pi/agent/deltachat-bridge-state.json`). Schema v3:
+  `{"version":3,"sessions":{"<session-key>":{"targets":{"address:<addr>":{epoch,after},"chat_id:<id>":{epoch,after},"group":{epoch,after,chat_id,name}},"group":{chat_id,name,epoch,after}}}}`
+  (a session entry's `group` is present only in group mode), where the key is
+  derived from `sessionManager.getSessionId()`: the raw trimmed id unchanged
+  when already safe (`[A-Za-z0-9._-]`, no leading dots, at most 64 chars, so
+  UUIDs are untouched); otherwise the sanitized form (`[^A-Za-z0-9._-]` -> `_`,
+  leading dots stripped, prefix clamped to 51 chars) plus `-` and the first
+  12 hex chars of the SHA-256 of the raw id, so ids that sanitize alike
+  (e.g. `a/b` vs `a_b`) never collide; empty becomes `default`. Sessions are
+  held in a map and serialized with null-prototype objects, so a key such as
+  `__proto__` round-trips safely. Reload/resume with the same pi session id
+  reuses its stored group and cursor; a new pi session id gets a new group
+  under its own `sessions` key. An explicit `DELTACHAT_BRIDGE_STATE` path
+  uses the same v3 schema and the same lock-guarded merge, so concurrent
+  processes may safely share one file; sibling migration is gated on the
+  state path being exactly the default path (even when set explicitly to
+  that same path), so an explicit custom path only converts its own legacy
+  main file and never scans, imports, or deletes siblings.
+  Every read-modify-write is guarded by an atomic directory lock
+  `<state>.lock` (created with `mkdir`, mode `0700`) containing an `owner`
+  file (created `wx` mode `0600`, containing `nonce pid timestamp`): waiters
+  retry every 25ms up to a bounded 5s. A lock is stale only when its owner
+  pid is dead (`ESRCH`; `EPERM` counts as alive) or its owner file is
+  missing/unreadable for more than a 2s grace period; a live pid's lock is
+  never stolen merely because it is old. A stale lock is taken by atomically
+  renaming it to a unique stale path (only one waiter wins) and removing it.
+  The lock is released only when the owner nonce still matches (owner file
+  removed, then the directory); a foreign lock is left untouched. On lock
+  timeout no unlocked write happens: saves are skipped with a path-only log,
+  and loads fall back to a read-only snapshot (no migration, write, or
+  deletion). Writes are atomic: a temp file in the same directory created
+  `wx` with a random suffix (never following a pre-planted symlink), written,
+  `fchmod`ed and `fsync`ed to mode `0600`, then renamed over the state file;
+  stale `<state>.tmp-*` files are cleaned up while holding the lock,
+  failures log the path only and clean up the temp file, and the final file
+  is mode `0600` and never contains the token. Normal completion leaves no
+  lock directory or temp files behind; a crash may leave a stale lock
+  directory or temp file, which a later locked access recovers/cleans up
+  under the rules above. Concurrent sessions merge only their own session
+  entry instead of clobbering each other. On reload the first poll resumes
+  the saved cursor when the bridge epoch is unchanged, so already-seen
+  messages are not refetched or reinjected; missing state starts from
+  `after=0`, and a malformed or unsupported main state file (invalid JSON,
+  not an object, version > 3 or otherwise unsupported, or an unsupported
+  shape/invalid entries) loads as empty read-only state and is never
+  overwritten on save (path-only logs, file left untouched) — only missing,
+  valid v1/v2, and valid v3 main files are writable/converted. Legacy state
+  migrates automatically on load (default path only), with this precedence
+  for the current session: (1) an existing v3 entry, (2) an explicit
+  current-session sibling `deltachat-bridge-state.<key>.json` (matching
+  either the current v3 key or the original sanitized component key),
+  (3) the legacy shared v1/v2 `deltachat-bridge-state.json` (including
+  unversioned files, with any `|<session>` key suffixes stripped) converted
+  in place to v3 for the current session, then (4)
+  `deltachat-bridge-state.default.json` only if the current key is still
+  absent. Other sibling components import under their (original sanitized)
+  component key only when that key is absent (existing v3 wins). Siblings
+  are processed in that deterministic precedence order, independent of
+  filename sort. Every successfully parsed sibling is unlinked after a
+  successful v3 write — including skipped/duplicate ones — so handled
+  siblings are never rescanned or reimported; `*.migrated` files are not
+  scanned, and malformed/unsupported siblings are ignored and left
+  untouched. A `token` field in a legacy entry is ignored and never
+  rewritten or logged. A generation token (incremented on every
+  start/stop) is captured at poll start and re-checked after every await
+  before injection, registration, provisioning, persistence, or other
+  state mutation, so an in-flight poll from a previous session cannot
+  mutate a reloaded/new session's state; `stopPolling` persists only for
+  its matching current generation. The extension never sends a `session`
+  field on any request (inbox/register/unregister/send/`POST /sessions`);
+  the bridge does not tag outbound text. Explicit targets poll/register/send with the
+  configured address or chat id exactly as before.
 - When the response `epoch` changes, the extension resets `after` to `0` and
   refetches from the new epoch (including when the epoch changed while the
   extension was reloaded).
@@ -500,18 +546,31 @@ epoch (no reinjection) and after an epoch change (refetch from 0), state-file
 mode `0600` with no token, safe fallback on malformed state, outage recovery
 with one log line per outage, group auto-provisioning (auth, resolved group
 name, poll/register/send by returned chat id), group reuse on reload with
-the same pi session id, a new group for a new pi session id/state file,
+the same pi session id, a new group for a new pi session id,
 explicit targets never calling `POST /sessions`, invalid explicit targets
 disabling polling without group provisioning, creation-time `join_qr`
 surfacing (stderr/`ctx.ui.notify`, no token, not re-surfaced on reuse),
 group-name precedence
 (env/file override > session name > cwd basename > `pi`), provisioning
 failure retry and shutdown-during-provisioning (orphaned group
-unregistered, no state file), sanitized per-pi-session default state files
-with distinct groups per pi session id, one-time legacy/`.default.json`
-state migration (renamed `.migrated`, no reimport by a new pi session), and
-that the token never
-appears in stderr. `mix test` also runs it when `node` is on `PATH`.
+unregistered, no state file), a reload/new session during in-flight
+provisioning (old poll cannot mutate the new session), the single default
+v3 state file with raw-safe-or-hashed session keys (`__proto__`, and
+`a/b` vs `a_b` distinct) and distinct groups per pi session id,
+multi-session merge/no-clobber on default and explicit paths, malformed or
+unsupported main files preserved and never overwritten, explicit custom
+paths converting only their own legacy v1/v2 main file, legacy shared
+v1/v2 conversion in place and `deltachat-bridge-state.<component>.json`
+sibling migration by the documented precedence (existing v3 > current
+sibling > legacy shared > `.default.json` fallback), with every handled
+sibling (including skipped duplicates) deleted after a successful v3
+write, malformed/unsupported siblings ignored and left untouched, and no
+reimport, the directory-lock protocol (fresh empty-owner grace, live-pid
+locks never stolen on age, dead-pid stale recovery, bounded timeout with
+no save/clobber even when provisioning succeeds, foreign-nonce release
+ownership, atomic-temp cleanup/mode, no lock/temp leftovers normally), and
+that the token never appears in stderr. `mix test` also runs it when `node`
+is on `PATH`.
 
 ### Manual live check (tmux)
 
