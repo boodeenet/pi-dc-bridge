@@ -1394,6 +1394,89 @@ defmodule PiDcBridge.ConfigTest do
     assert Config.redact(cfg).account_qr == "***"
   end
 
+  test "account_qr non-string from config file returns validation error instead of crashing",
+       %{tmp: tmp} do
+    config_path = Path.join(tmp, "account-qr-non-string.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "account_qr" => 123
+             })
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop([
+        "DC_ADDR",
+        "DC_PASSWORD",
+        "DC_ALLOWLIST",
+        "DEFAULT_CWD",
+        "DC_ACCOUNT_QR"
+      ])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:error, msg} = Config.load([], env)
+    assert msg =~ "invalid account_qr: expected a string"
+    refute msg =~ "123"
+  end
+
+  test "whitespace-only account_qr is treated as absent", %{tmp: tmp} do
+    config_path = Path.join(tmp, "account-qr-whitespace.json")
+    work = TestHelpers.work_dir(tmp)
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop([
+        "DC_ADDR",
+        "DC_PASSWORD",
+        "DC_BACKUP",
+        "DC_ALLOWLIST",
+        "DEFAULT_CWD",
+        "DC_ACCOUNT_QR"
+      ])
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    # addr set but no password/backup: whitespace QR counts as absent.
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "account_qr" => "   "
+             })
+
+    assert {:error, msg} = Config.load([], env)
+    assert msg =~ "missing password or backup"
+
+    # no addr: whitespace QR does not make addr optional.
+    assert :ok =
+             Config.write_file(config_path, %{
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "account_qr" => "   "
+             })
+
+    assert {:error, msg} = Config.load([], env)
+    assert msg =~ "missing addr"
+
+    # with password present it loads with account_qr normalized to nil.
+    assert :ok =
+             Config.write_file(config_path, %{
+               "addr" => "bridge@example.org",
+               "password" => "x",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work,
+               "account_qr" => "   "
+             })
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.account_qr == nil
+  end
+
   test "legacy dc.account_qr alias is lifted when flat key absent", %{tmp: tmp} do
     config_path = Path.join(tmp, "legacy-account-qr.json")
     work = TestHelpers.work_dir(tmp)
