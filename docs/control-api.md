@@ -348,7 +348,7 @@ Environment variables:
 | `DELTACHAT_BRIDGE_STATE` | no | Local state file path for the persisted inbox cursor and provisioned group (alias `PI_DC_BRIDGE_STATE`); default `~/.pi/agent/deltachat-bridge-state.json` (schema v3, see Behavior) |
 | `DELTACHAT_BRIDGE_GROUP_NAME` | no | Group-name override used only in group mode (no explicit target): trimmed, blank ignored, clamped to 64 chars (alias `PI_DC_BRIDGE_GROUP_NAME`) |
 | `PI_DC_BRIDGE_GROUP_NAME` | no | Alias of `DELTACHAT_BRIDGE_GROUP_NAME` |
-| `DELTACHAT_BRIDGE_LAZY_GROUP` | no | Opt-in lazy group provisioning in group mode: truthy `1`/`true`/`yes`/`on` (trimmed, case-insensitive) enables it, falsy `0`/`false`/`no`/`off` disables it; env wins over file `lazy_group`/`lazyGroup`; blank/`null` values are treated as absent, invalid non-blank values are logged and treated as disabled; default off keeps eager provisioning (alias `PI_DC_BRIDGE_LAZY_GROUP`) |
+| `DELTACHAT_BRIDGE_LAZY_GROUP` | no | Lazy group provisioning in group mode, on by default: truthy `1`/`true`/`yes`/`on` (trimmed, case-insensitive) enables it, explicit falsy `0`/`false`/`no`/`off` (env, or file boolean/string) opts back into eager provisioning at session start; env wins over file `lazy_group`/`lazyGroup`; blank/`null` values are treated as absent (leaving the lazy default), invalid non-blank values are logged and treated as disabled (-> eager) (alias `PI_DC_BRIDGE_LAZY_GROUP`) |
 
 Local JSON file (mode `0600`, untracked, never commit it):
 
@@ -358,7 +358,7 @@ Local JSON file (mode `0600`, untracked, never commit it):
   "token": "change-me",
   "address": "alice@example.org",
   "group_name": "my-project",
-  "lazy_group": false,
+  "lazy_group": true,
   "poll_ms": 2000,
   "notify": "low",
   "long_run_ms": 60000
@@ -397,19 +397,33 @@ echoing the raw value or token) and treated as disabled without falling
 through to the other source; within the file the first present alias
 wins. Blank and `null` values are treated as absent and fall through (a
 blank env value to the file, a blank/`null` first file alias to the next
-alias). Default is off (eager provisioning).
+alias). Default is on (lazy provisioning); an explicit falsy value
+(`0`/`false`/`no`/`off` env, or a file boolean `false` or string
+`"0"`/`"false"`/`"no"`/`"off"`) opts back into eager provisioning at
+session start, while an invalid value is still logged
+and treated as disabled (-> eager).
 
 ### Behavior
 
 - On `session_start` (handler receives `(event, ctx)`) the extension captures
   the pi session id (`sessionManager.getSessionId()`, fallback `default`;
   the state `sessions` key is derived from it as described below), session
-  name, and cwd from
-  `ctx`, then starts
+  name, cwd, and `ctx.mode` from `ctx`, then starts
   polling `GET /inbox` for the mapped target (`?address=...` when
   address-configured, otherwise `?chat_id=...` — the explicit chat id, or in
   group mode the provisioned group chat id) and stops on `session_shutdown`.
-  In group mode a missing stored group is provisioned first via
+  Activation is TUI-only: a non-empty string `ctx.mode` (trimmed/
+  lowercased) other than `tui` (`json`, `print`, `rpc`) makes the
+  extension inert for that session — no `GET /inbox`, no
+  register/unregister, no `POST /sessions`, no `/send`, no state
+  load/migration/write, and one token-free stderr line explaining it is
+  inactive — while a missing, blank/whitespace, or non-string
+  `ctx.mode` counts as missing and keeps the previous active behavior.
+  In-flight requests from a prior active generation that resolve after
+  an active→inert transition still clean up (a late-arriving group or
+  registration is unregistered) but write no state.
+  In group mode with lazy provisioning disabled (explicit falsy or
+  invalid), a missing stored group is provisioned first via
   `POST /sessions` with `{name: <resolved group name>}` and auth headers; the
   returned `chat_id`/`name` are persisted immediately, and provisioning is
   retried on later poll ticks after a (once-logged, token-redacted) failure
@@ -428,9 +442,10 @@ alias). Default is off (eager provisioning).
   `"chat_id": null` (address not seen yet) is accepted and simply yields no
   messages. The not-configured log line is printed only when no usable
   bridge URL is configured, never merely because the target is absent.
-- Lazy group provisioning (opt-in, group mode only): with
-  `DELTACHAT_BRIDGE_LAZY_GROUP`/`PI_DC_BRIDGE_LAZY_GROUP` or file
-  `lazy_group`/`lazyGroup` enabled and no stored group, the poll loop idles
+- Lazy group provisioning (default in group mode, group mode only;
+  explicit falsy opts back into eager): with no explicit setting (the
+  default), or with `DELTACHAT_BRIDGE_LAZY_GROUP`/`PI_DC_BRIDGE_LAZY_GROUP`
+  or file `lazy_group`/`lazyGroup` enabled, and no stored group, the poll loop idles
   silently — no `POST /sessions`, `GET /inbox`, or `POST /inbox/register`
   request and no state write from the poll loop itself — until a group
   exists (legacy state-file migration at `session_start` is unchanged and
@@ -586,7 +601,13 @@ explicit targets never calling `POST /sessions`, invalid explicit targets
 disabling polling without group provisioning, creation-time `join_qr`
 surfacing (stderr/`ctx.ui.notify`, no token, not re-surfaced on reuse),
 group-name precedence
-(env/file override > session name > cwd basename > `pi`), provisioning
+(env/file override > session name > cwd basename > `pi`), TUI-only
+activation (non-empty non-`tui` string modes inert: zero bridge
+requests, no state file/migration/write, one token-free stderr line;
+`tui`, missing, blank, and non-string modes active; active→inert races
+during injection/provisioning/registration), the lazy default with
+explicit eager opt-out via env and file,
+provisioning
 failure retry and shutdown-during-provisioning (orphaned group
 unregistered, no state file), a reload/new session during in-flight
 provisioning (old poll cannot mutate the new session), the single default
@@ -618,7 +639,11 @@ is on `PATH`.
    set `DELTACHAT_BRIDGE_CHAT_ADDRESS` (or `DELTACHAT_BRIDGE_CHAT_ID`) for a
    fixed target, or omit both: the extension then provisions its own group
    via `POST /sessions` (optionally set `DELTACHAT_BRIDGE_GROUP_NAME`), or
-   use `~/.pi/agent/deltachat-bridge.json`.
+   use `~/.pi/agent/deltachat-bridge.json`. The interactive tmux session
+   below is a TUI session, which is the mode the extension activates in;
+   in group mode the group is created on the first notification by
+   default (lazy provisioning) — set `DELTACHAT_BRIDGE_LAZY_GROUP=0` to
+   provision it eagerly at session start instead.
 3. Start an interactive pi session in tmux:
 
    ```sh

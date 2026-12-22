@@ -368,6 +368,17 @@ Then run `/reload` in the interactive pi session. The personal
 `~/.pi/agent/settings.json` only references the install source; do not copy
 the extension into `~/.pi/agent/extensions/`.
 
+The extension activates only in interactive TUI sessions: it captures
+`ctx.mode` at `session_start` (trimmed/lowercased), and a non-empty
+string mode other than `tui` (`json`, `print`, `rpc`) makes it inert for
+that session — no `GET /inbox`, no register/unregister, no
+`POST /sessions`, no `/send`, no state load/migration/write, just one
+token-free stderr line explaining it is inactive. A missing,
+blank/whitespace, or non-string `ctx.mode` counts as missing and keeps
+the previous active behavior.
+Subagent sessions spawned as `pi --mode json -p --no-session` therefore
+create no Delta Chat groups and send no notifications.
+
 Configure the extension with env vars or an untracked local JSON file
 (`~/.pi/agent/deltachat-bridge.json`, override path with
 `DELTACHAT_BRIDGE_CONFIG`):
@@ -382,7 +393,7 @@ export DELTACHAT_BRIDGE_TOKEN=change-me        # optional
 export DELTACHAT_BRIDGE_NOTIFY=low             # high, low (default), none
 export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
 # export DELTACHAT_BRIDGE_GROUP_NAME=my-project  # optional group name override for auto-provisioning
-# export DELTACHAT_BRIDGE_LAZY_GROUP=1   # opt-in: provision the group on first notification instead of session start
+# export DELTACHAT_BRIDGE_LAZY_GROUP=0   # opt-out: provision the group eagerly at session start instead of on first notification (default: lazy)
 # export DELTACHAT_BRIDGE_STATE=~/.pi/agent/my-state.json  # persisted cursor+group (default ~/.pi/agent/deltachat-bridge-state.json, schema v3)
 ```
 
@@ -392,7 +403,7 @@ export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
   "token": "change-me",
   "address": "alice@example.org",
   "group_name": "my-project",
-  "lazy_group": false,
+  "lazy_group": true,
   "poll_ms": 2000,
   "notify": "low",
   "long_run_ms": 60000
@@ -429,7 +440,7 @@ If provisioning fails after the group was created (add-contact, invite
 unavailable, welcome, or registration failure), the bridge best-effort
 deletes the created group (`delete_chat`, plus inbox unregister if it had
 been registered) before returning the `500`, so no orphaned group remains.
-Lazy group provisioning is opt-in via `DELTACHAT_BRIDGE_LAZY_GROUP`/
+Lazy group provisioning is the default in group mode and is configured via `DELTACHAT_BRIDGE_LAZY_GROUP`/
 `PI_DC_BRIDGE_LAZY_GROUP` or the file keys `lazy_group`/`lazyGroup` (truthy
 values `1`/`true`/`yes`/`on`, case-insensitive and trimmed; env wins over
 file, and any other non-blank invalid value — including a non-string/
@@ -438,8 +449,11 @@ start, never echoing the raw value or token) and treated as disabled
 without falling through to the other source; within the file the first
 present alias wins. Blank and `null` values are treated as absent and
 fall through (a blank env value to the file, a blank/`null` first file
-alias to the next alias); the default off keeps eager provisioning at
-session start. With lazy enabled and no stored group, the poll loop idles
+alias to the next alias); with no setting the default is lazy, and an
+explicit falsy value (`0`/`false`/`no`/`off` env, or a file boolean
+`false` or string `"0"`/`"false"`/`"no"`/`"off"`) opts back into eager
+provisioning at session start. With lazy enabled (the
+default) and no stored group, the poll loop idles
 without any `POST /sessions`, `/inbox`, or `/inbox/register` request and
 writes no state itself (legacy state-file migration at `session_start` is
 unchanged and may still convert/import a legacy file); the first outbound
@@ -554,8 +568,11 @@ recovers, so a long outage does not spam the terminal.
 
 Isolated smoke test (fake control API and fake pi, no real Delta Chat/model;
 includes extension-reload cursor persistence (including a reload during
-in-flight provisioning), group auto-provision/reuse, lazy group provisioning
-(idle poll, first-notify provision, failure retry, shutdown race, reuse),
+in-flight provisioning), group auto-provision/reuse, TUI-only activation
+(`json`/`print`/`rpc` inert with zero requests and no state,
+`tui`/missing/blank/non-string mode active, active→inert races),
+lazy-by-default group provisioning with explicit eager
+opt-out (idle poll, first-notify provision, failure retry, shutdown race, reuse),
 group-name precedence,
 the single v3 state file with multi-session merge, `__proto__` and
 colliding-key handling, malformed-main preservation, explicit-custom-path
