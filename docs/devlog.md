@@ -9,6 +9,22 @@ deployment.
 
 ## Active milestone
 
+### Lazy group provisioning in the pi extension (2026-12-22)
+
+Acceptance criteria:
+
+- Opt-in config in group mode only: `DELTACHAT_BRIDGE_LAZY_GROUP`/`PI_DC_BRIDGE_LAZY_GROUP` env or file `lazy_group`/`lazyGroup` (boolean or strings `1`/`true`/`yes`/`on` truthy, `0`/`false`/`no`/`off` falsy, trimmed/case-insensitive); env wins over file, first present file alias wins within the file, default off keeps eager provisioning at session start. Blank and JSON `null` values are treated as absent and fall through (blank env to the file/next env alias, blank/`null` first file alias to the next alias), with no warning. Any other invalid non-blank value from the winning source (including non-string/non-boolean file values such as numbers) is logged (`invalid lazy group setting`, once per `loadConfig`/session start, never echoing the raw value or the bridge token) and disables lazy provisioning without falling through to the other source.
+- Lazy idle: with lazy enabled and no stored group, the poll loop makes no `POST /sessions`, `GET /inbox`, or `POST /inbox/register` request and writes no state itself (legacy state-file migration at `session_start` keeps its existing behavior), until a group exists. Explicit address/chat-id targets are unaffected and never call `POST /sessions`.
+- First notification: the first outbound notification passing the existing `notify`/`shouldNotify` gating (`high` always; `low` only for long terminal runs; `none` never for terminal runs; Delta Chat-originated/external runs always) provisions the group via the existing `ensureGroup`/`POST /sessions` path, persists it, surfaces `join_qr` as in eager mode, and then sends to the returned chat id. Stored-group reuse on reload is unchanged and does not re-surface the invite.
+- Provisioning failure: a failed lazy provisioning logs once per distinct token-redacted error (including a token echoed in the server error detail, shown as `***`), discards that notification's send without throwing and writes no state (the same discard semantics as a failed `/send`); provisioning itself is retried on later notifications, whose own text is then sent.
+- Concurrency/races: concurrent `ensureGroup` callers in the same generation (overlapping `agent_settled` handlers, or a poll racing a settle) share a single in-flight `POST /sessions` request, so no duplicate/orphan group is created or overwritten. The existing generation/shutdown guards are preserved: a shutdown/reload during in-flight provisioning unregisters the late-arriving group and writes no state for the stopped session.
+- Tests/docs: extension smoke tests (Scenario I3) cover the config parsing/precedence matrix (env/file truthy/falsy/invalid/blank/`null`/numeric values, alias fallthrough, token-bearing invalid values), lazy idle, `low` short/long and `none` gating, external-run and address-target combinations, first-notify provision/persist/invite/send, token-redacted deduped failure and recovery, concurrent single-flight provisioning, shutdown/reload races, and stored-group reuse; README and `docs/control-api.md` updated.
+
+Out of scope:
+
+- Retrying a discarded notification's text after a provisioning or `/send` failure (later notifications send their own text instead).
+- Provisioning a group for a session that never notifies, deleting Delta Chat groups, and any bridge-side (Elixir) changes.
+
 ### Consolidate extension state into one locked file (2026-12-21)
 
 Acceptance criteria:
@@ -67,6 +83,10 @@ Out of scope:
 - External sessions: progress edits/streaming and attachments.
 
 ## Done
+
+### 2026-12-22
+
+- Lazy group provisioning (opt-in, group mode): `DELTACHAT_BRIDGE_LAZY_GROUP`/`PI_DC_BRIDGE_LAZY_GROUP` env or file `lazy_group`/`lazyGroup` (truthy `1`/`true`/`yes`/`on`, env wins over file, blank/`null` treated as absent with fallthrough, invalid logged+disabled, default off=eager); with no stored group the poll loop idles with no `/sessions`/`/inbox`/`/inbox/register` requests, and the first `shouldNotify`-passing notification provisions/persists/surfaces the invite then sends (failure deduped/redacted, discards that send, provisioning retried on later notifications); concurrent provisioning is single-flight per generation; generation/shutdown guards unregister late groups with no state; stored-group reuse unchanged; smoke tests (Scenario I3) and README/control API docs updated (tradeoff: a never-notifying session has no group to receive messages).
 
 ### 2026-12-21
 

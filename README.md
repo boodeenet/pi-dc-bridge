@@ -382,6 +382,7 @@ export DELTACHAT_BRIDGE_TOKEN=change-me        # optional
 export DELTACHAT_BRIDGE_NOTIFY=low             # high, low (default), none
 export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
 # export DELTACHAT_BRIDGE_GROUP_NAME=my-project  # optional group name override for auto-provisioning
+# export DELTACHAT_BRIDGE_LAZY_GROUP=1   # opt-in: provision the group on first notification instead of session start
 # export DELTACHAT_BRIDGE_STATE=~/.pi/agent/my-state.json  # persisted cursor+group (default ~/.pi/agent/deltachat-bridge-state.json, schema v3)
 ```
 
@@ -391,6 +392,7 @@ export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # low-level terminal threshold
   "token": "change-me",
   "address": "alice@example.org",
   "group_name": "my-project",
+  "lazy_group": false,
   "poll_ms": 2000,
   "notify": "low",
   "long_run_ms": 60000
@@ -427,7 +429,31 @@ If provisioning fails after the group was created (add-contact, invite
 unavailable, welcome, or registration failure), the bridge best-effort
 deletes the created group (`delete_chat`, plus inbox unregister if it had
 been registered) before returning the `500`, so no orphaned group remains.
-When
+Lazy group provisioning is opt-in via `DELTACHAT_BRIDGE_LAZY_GROUP`/
+`PI_DC_BRIDGE_LAZY_GROUP` or the file keys `lazy_group`/`lazyGroup` (truthy
+values `1`/`true`/`yes`/`on`, case-insensitive and trimmed; env wins over
+file, and any other non-blank invalid value — including a non-string/
+non-boolean file value such as a number — is logged (on each session
+start, never echoing the raw value or token) and treated as disabled
+without falling through to the other source; within the file the first
+present alias wins. Blank and `null` values are treated as absent and
+fall through (a blank env value to the file, a blank/`null` first file
+alias to the next alias); the default off keeps eager provisioning at
+session start. With lazy enabled and no stored group, the poll loop idles
+without any `POST /sessions`, `/inbox`, or `/inbox/register` request and
+writes no state itself (legacy state-file migration at `session_start` is
+unchanged and may still convert/import a legacy file); the first outbound
+notification that passes the `notify`/`shouldNotify` gating provisions the
+group, persists it, surfaces `join_qr` as before, and then sends. A
+provisioning failure logs once per distinct redacted error and discards
+that notification's send (no throw, like a failed `/send`); provisioning
+itself is retried on later notifications, whose own text is then sent.
+Concurrent notifications share a single in-flight provisioning request.
+Stored groups/cursors are reused on reload as usual, and a shutdown/reload
+during in-flight provisioning unregisters the late-arriving group and
+writes no state for the stopped session.
+Tradeoff: a session that never notifies has no group and therefore cannot
+receive Delta Chat messages. When
 address-targeted, the extension polls `/inbox?address=...` and replies with
 `POST /send {"address": ..., "text": ...}`; otherwise it uses the `chat_id`
 forms. After the first successful poll the extension calls
@@ -528,7 +554,9 @@ recovers, so a long outage does not spam the terminal.
 
 Isolated smoke test (fake control API and fake pi, no real Delta Chat/model;
 includes extension-reload cursor persistence (including a reload during
-in-flight provisioning), group auto-provision/reuse, group-name precedence,
+in-flight provisioning), group auto-provision/reuse, lazy group provisioning
+(idle poll, first-notify provision, failure retry, shutdown race, reuse),
+group-name precedence,
 the single v3 state file with multi-session merge, `__proto__` and
 colliding-key handling, malformed-main preservation, explicit-custom-path
 legacy conversion, legacy sibling migration precedence/cleanup, and the

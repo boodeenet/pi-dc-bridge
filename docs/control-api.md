@@ -348,6 +348,7 @@ Environment variables:
 | `DELTACHAT_BRIDGE_STATE` | no | Local state file path for the persisted inbox cursor and provisioned group (alias `PI_DC_BRIDGE_STATE`); default `~/.pi/agent/deltachat-bridge-state.json` (schema v3, see Behavior) |
 | `DELTACHAT_BRIDGE_GROUP_NAME` | no | Group-name override used only in group mode (no explicit target): trimmed, blank ignored, clamped to 64 chars (alias `PI_DC_BRIDGE_GROUP_NAME`) |
 | `PI_DC_BRIDGE_GROUP_NAME` | no | Alias of `DELTACHAT_BRIDGE_GROUP_NAME` |
+| `DELTACHAT_BRIDGE_LAZY_GROUP` | no | Opt-in lazy group provisioning in group mode: truthy `1`/`true`/`yes`/`on` (trimmed, case-insensitive) enables it, falsy `0`/`false`/`no`/`off` disables it; env wins over file `lazy_group`/`lazyGroup`; blank/`null` values are treated as absent, invalid non-blank values are logged and treated as disabled; default off keeps eager provisioning (alias `PI_DC_BRIDGE_LAZY_GROUP`) |
 
 Local JSON file (mode `0600`, untracked, never commit it):
 
@@ -357,6 +358,7 @@ Local JSON file (mode `0600`, untracked, never commit it):
   "token": "change-me",
   "address": "alice@example.org",
   "group_name": "my-project",
+  "lazy_group": false,
   "poll_ms": 2000,
   "notify": "low",
   "long_run_ms": 60000
@@ -385,7 +387,17 @@ is fixed or the invalid target is removed.
 `PI_DC_BRIDGE_URL`, `PI_DC_BRIDGE_TOKEN`, `PI_DC_BRIDGE_CHAT_ADDRESS`,
 `PI_DC_BRIDGE_CHAT_ID`, `PI_DC_BRIDGE_POLL_MS`, `PI_DC_BRIDGE_NOTIFY`,
 `PI_DC_BRIDGE_LONG_RUN_MS`, `PI_DC_BRIDGE_CONFIG`,
-`PI_DC_BRIDGE_STATE`, and `PI_DC_BRIDGE_GROUP_NAME` are accepted as aliases.
+`PI_DC_BRIDGE_STATE`, `PI_DC_BRIDGE_GROUP_NAME`, and
+`PI_DC_BRIDGE_LAZY_GROUP` are accepted as aliases. The local file may also
+set `lazy_group`/`lazyGroup` (boolean, or a truthy/falsy string as above);
+env wins over file, an invalid non-blank value from the winning source
+(including a non-string/non-boolean file value such as a number) is
+logged (`invalid lazy group setting`, on each session start and never
+echoing the raw value or token) and treated as disabled without falling
+through to the other source; within the file the first present alias
+wins. Blank and `null` values are treated as absent and fall through (a
+blank env value to the file, a blank/`null` first file alias to the next
+alias). Default is off (eager provisioning).
 
 ### Behavior
 
@@ -416,6 +428,26 @@ is fixed or the invalid target is removed.
   `"chat_id": null` (address not seen yet) is accepted and simply yields no
   messages. The not-configured log line is printed only when no usable
   bridge URL is configured, never merely because the target is absent.
+- Lazy group provisioning (opt-in, group mode only): with
+  `DELTACHAT_BRIDGE_LAZY_GROUP`/`PI_DC_BRIDGE_LAZY_GROUP` or file
+  `lazy_group`/`lazyGroup` enabled and no stored group, the poll loop idles
+  silently — no `POST /sessions`, `GET /inbox`, or `POST /inbox/register`
+  request and no state write from the poll loop itself — until a group
+  exists (legacy state-file migration at `session_start` is unchanged and
+  may still convert/import a legacy file). The first outbound
+  notification that passes the `notify`/`shouldNotify` gating provisions the
+  group via `POST /sessions`, persists it, surfaces `join_qr` as above, and
+  then sends with the returned chat id; concurrent notifications share a
+  single in-flight provisioning request. Provisioning failures are logged
+  once per distinct token-redacted error (a token echoed in the server
+  error detail is redacted) and discard that notification's send without
+  throwing, like a failed `/send`; provisioning itself is retried on
+  later notifications, whose own text is then sent. Stored groups/cursors are
+  reused on reload exactly as in eager mode. The generation/shutdown guards
+  above also cover this path: a shutdown/reload during an in-flight lazy
+  `POST /sessions` unregisters the late-arriving group and writes no state
+  for the stopped session. Tradeoff: a session that never notifies has no
+  group and therefore cannot receive Delta Chat messages.
 - After a successful poll the extension calls `POST /inbox/register` for the
   mapped target when no successful registration happened in the last 60
   seconds, and re-registers immediately after an epoch change. On
@@ -545,7 +577,10 @@ epoch reset, cursor persistence across an extension reload with the same
 epoch (no reinjection) and after an epoch change (refetch from 0), state-file
 mode `0600` with no token, safe fallback on malformed state, outage recovery
 with one log line per outage, group auto-provisioning (auth, resolved group
-name, poll/register/send by returned chat id), group reuse on reload with
+name, poll/register/send by returned chat id), lazy group provisioning
+(config parsing/precedence, idle poll with no group requests, first-notify
+provision/persist/send, failure dedupe/retry, shutdown/reload races,
+stored-group reuse), group reuse on reload with
 the same pi session id, a new group for a new pi session id,
 explicit targets never calling `POST /sessions`, invalid explicit targets
 disabling polling without group provisioning, creation-time `join_qr`

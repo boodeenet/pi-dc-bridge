@@ -38,6 +38,10 @@ type BridgeConfig = {
   // target is configured the extension provisions/reuses a group via
   // POST /sessions using this name if set.
   groupName?: string;
+  // Opt-in lazy group provisioning in group mode: when true and no stored
+  // group exists, polling idles and the first notification passing
+  // shouldNotify provisions the group before sending.
+  lazyGroup: boolean;
   pollMs: number;
   notify: NotifyLevel;
   longRunMs: number;
@@ -49,6 +53,10 @@ const GROUP_NAME_ENV_NAMES = [
   "PI_DC_BRIDGE_GROUP_NAME",
 ];
 const GROUP_NAME_FILE_KEYS = ["group_name", "groupName"];
+const LAZY_GROUP_ENV_NAMES = ["DELTACHAT_BRIDGE_LAZY_GROUP", "PI_DC_BRIDGE_LAZY_GROUP"];
+const LAZY_GROUP_FILE_KEYS = ["lazy_group", "lazyGroup"];
+const LAZY_TRUTHY = new Set(["1", "true", "yes", "on"]);
+const LAZY_FALSY = new Set(["0", "false", "no", "off"]);
 
 // Original (pre-v3) sanitization, kept only to resolve legacy per-session
 // sibling file names (`deltachat-bridge-state.<component>.json`), which
@@ -870,6 +878,16 @@ function parsePositiveInt(value: unknown): number | undefined {
   return undefined;
 }
 
+function parseLazyGroup(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") return value;
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "") return undefined;
+  if (LAZY_TRUTHY.has(normalized)) return true;
+  if (LAZY_FALSY.has(normalized)) return false;
+  return undefined;
+}
+
 function parseNotifyLevel(value: unknown): NotifyLevel | undefined {
   if (typeof value !== "string") return undefined;
   const level = value.trim().toLowerCase();
@@ -995,6 +1013,39 @@ function loadConfig(): BridgeConfig | null {
     }
   }
 
+  // Opt-in lazy group provisioning: env wins over file (an invalid env
+  // value disables it and is logged, never falling through to the file).
+  // Blank (and null) values are treated as absent: firstEnv skips blank
+  // env values, and a blank/null file key falls through to the next file
+  // alias. The first present file alias wins; if it is invalid (including
+  // non-string/non-boolean values such as numbers), it is logged and
+  // disables lazy provisioning without falling through. The warning is
+  // emitted on every loadConfig (each session_start) and never echoes the
+  // raw value or the token. Default false keeps eager behavior.
+  let lazyGroup = false;
+  const lazyEnv = firstEnv(LAZY_GROUP_ENV_NAMES);
+  if (lazyEnv !== undefined) {
+    const parsed = parseLazyGroup(lazyEnv);
+    if (parsed === undefined) {
+      process.stderr.write(
+        "[deltachat-bridge] invalid lazy group setting; disabling lazy provisioning\n"
+      );
+    }
+    lazyGroup = parsed === true;
+  } else {
+    for (const key of LAZY_GROUP_FILE_KEYS) {
+      if (!isPresentExplicitValue(file[key])) continue;
+      const parsed = parseLazyGroup(file[key]);
+      if (parsed === undefined) {
+        process.stderr.write(
+          "[deltachat-bridge] invalid lazy group setting; disabling lazy provisioning\n"
+        );
+      }
+      lazyGroup = parsed === true;
+      break;
+    }
+  }
+
   return {
     url,
     token: token || undefined,
@@ -1002,6 +1053,7 @@ function loadConfig(): BridgeConfig | null {
     address,
     invalidExplicitTarget: invalidExplicitTarget || undefined,
     groupName,
+    lazyGroup,
     pollMs,
     notify,
     longRunMs,
@@ -1077,7 +1129,28 @@ async function fetchJson(
   try {
     const response = await fetch(url, { ...init, signal: controller.signal });
     if (!response.ok) {
-      throw new Error(`${label} HTTP ${response.status}`);
+      // Include a bounded server error detail when available so failures
+      // are diagnosable; every caller logs via logFailure/failureDetail,
+      // which redacts the bridge token before anything reaches stderr.
+      let detail = "";
+      try {
+        const text = await response.text();
+        if (text) {
+          try {
+            const parsed = JSON.parse(text);
+            if (parsed && typeof parsed.error === "string") detail = parsed.error;
+          } catch {
+            // Not JSON: fall through to the raw (bounded) text below.
+          }
+          if (!detail) detail = text;
+          detail = detail.replace(/\s+/g, " ").trim().slice(0, 200);
+        }
+      } catch {
+        // Body unavailable (aborted, etc.): status-only error below.
+      }
+      throw new Error(
+        `${label} HTTP ${response.status}${detail ? `: ${detail}` : ""}`
+      );
     }
     return await response.json();
   } finally {
@@ -1116,6 +1189,13 @@ export default function (pi: ExtensionAPI) {
   let groupNameStored: string | undefined;
   let savedGroup: SavedGroup | undefined;
   let lastProvisionError: string | null = null;
+  // Single-flight guard for group provisioning, keyed by generation:
+  // concurrent ensureGroup callers in the same generation (overlapping
+  // agent_settled handlers, or a poll racing a settle) share one
+  // in-flight POST /sessions instead of each creating a group and
+  // overwriting groupChatId, which would leak an orphan group.
+  let groupProvisionPromise: Promise<boolean> | null = null;
+  let groupProvisionGeneration: number | null = null;
   // Latest session_start ctx, kept only so group creation (which happens
   // asynchronously on the first poll tick) can call ctx.ui.notify defensively.
   let sessionContext: any = undefined;
@@ -1190,6 +1270,9 @@ export default function (pi: ExtensionAPI) {
   const effectiveChatId = (cfg: BridgeConfig): number | undefined =>
     cfg.address !== undefined ? undefined : cfg.chatId ?? groupChatId;
 
+  const hasStoredGroup = (): boolean =>
+    groupChatId !== undefined || (savedGroup !== undefined && savedGroup.chat_id > 0);
+
   const resolveGroupName = (cfg: BridgeConfig): string => {
     const configured = clampGroupName(cfg.groupName);
     if (configured) return configured;
@@ -1231,18 +1314,30 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  const ensureGroup = async (
+  const ensureGroup = (
     cfg: BridgeConfig,
     gen: number
   ): Promise<boolean> => {
-    if (!isCurrentGeneration(gen)) return false;
-    if (!isGroupMode(cfg)) return true;
-    if (groupChatId !== undefined) return true;
+    if (!isCurrentGeneration(gen)) return Promise.resolve(false);
+    if (!isGroupMode(cfg)) return Promise.resolve(true);
+    if (groupChatId !== undefined) return Promise.resolve(true);
     if (savedGroup && savedGroup.chat_id > 0) {
       groupChatId = savedGroup.chat_id;
       groupNameStored = savedGroup.name;
-      return true;
+      return Promise.resolve(true);
     }
+    // Single flight (see groupProvisionPromise): a concurrent caller in
+    // the same generation shares the in-flight request and its result
+    // rather than issuing a second POST /sessions. A caller from a new
+    // generation (reload) deliberately starts its own request; the stale
+    // in-flight one unregisters its late group via the guards below.
+    if (
+      groupProvisionPromise !== null &&
+      groupProvisionGeneration === gen
+    ) {
+      return groupProvisionPromise;
+    }
+    const promise = (async (): Promise<boolean> => {
     const name = resolveGroupName(cfg);
     const headers = authHeaders(cfg);
     headers["content-type"] = "application/json";
@@ -1283,6 +1378,17 @@ export default function (pi: ExtensionAPI) {
       }
       return false;
     }
+    })();
+    groupProvisionPromise = promise;
+    groupProvisionGeneration = gen;
+    const clearProvision = (): void => {
+      if (groupProvisionPromise === promise) {
+        groupProvisionPromise = null;
+        groupProvisionGeneration = null;
+      }
+    };
+    promise.then(clearProvision, clearProvision);
+    return promise;
   };
 
   const fetchInbox = async (cfg: BridgeConfig, afterSeq: number): Promise<any> => {
@@ -1391,6 +1497,10 @@ export default function (pi: ExtensionAPI) {
     const isCurrent = (): boolean => isCurrentGeneration(gen) && !stopped;
 
     try {
+      // Lazy group provisioning: with no stored group, idle silently (no
+      // POST /sessions, /inbox, or /inbox/register) until the first
+      // notification provisions a group in the agent_settled path.
+      if (isGroupMode(cfg) && cfg.lazyGroup && !hasStoredGroup()) return;
       if (!(await ensureGroup(cfg, gen))) return;
       if (!isCurrent()) return;
       let response: any = null;
@@ -1683,6 +1793,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("agent_settled", async () => {
+    const gen = pollGeneration;
     const text = latestAssistantText.trim();
     const startedAt = runStartedAt;
     const external = runExternal;
@@ -1696,6 +1807,12 @@ export default function (pi: ExtensionAPI) {
     const cfg = config ?? loadConfig();
     if (!cfg || cfg.invalidExplicitTarget) return;
     if (!shouldNotify(cfg, external, startedAt)) return;
+
+    if (cfg.lazyGroup && isGroupMode(cfg)) {
+      if (!isCurrentGeneration(gen)) return;
+      if (!(await ensureGroup(cfg, gen))) return;
+      if (!isCurrentGeneration(gen) || stopped) return;
+    }
 
     try {
       await postReply(cfg, text);
