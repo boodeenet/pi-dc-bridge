@@ -292,6 +292,10 @@ defmodule PiDcBridge.DCClient do
             {id, state}
 
           {_error, state} ->
+            Logger.warning(
+              "deltachat existing account check failed account_id=#{id}; creating new account"
+            )
+
             create_account(state, account_file)
         end
 
@@ -301,9 +305,27 @@ defmodule PiDcBridge.DCClient do
   end
 
   defp create_account(state, account_file) do
-    config = state.config
-
     {account_id, state} = raw_call!(state, "add_account", [])
+
+    # Everything after add_account is wrapped so a failure deletes only
+    # this newly created account (never a pre-existing account.id one,
+    # which never reaches create_account) and never writes account.id.
+    # Cleanup failures are logged token-free and never mask the original
+    # exception, which is re-raised unchanged; handle_continue(:setup)
+    # turns it into {:stop, {:dc_setup_failed, message}} and relies on
+    # supervisor restart intensity to terminate the app after repeated
+    # failures instead of looping forever.
+    try do
+      provision_and_start(state, account_id, account_file)
+    rescue
+      error ->
+        cleanup_account(state, account_id)
+        reraise error, __STACKTRACE__
+    end
+  end
+
+  defp provision_and_start(state, account_id, account_file) do
+    config = state.config
 
     state =
       if present?(config.password) do
@@ -411,8 +433,26 @@ defmodule PiDcBridge.DCClient do
     "deltachat #{method} failed"
   end
 
+  # Best-effort deletion of a newly created account whose provisioning
+  # failed. Never raises and never logs account secrets/tokens.
+  defp cleanup_account(state, account_id) do
+    case raw_call(state, "delete_account", [account_id]) do
+      {{:ok, _result}, _state} -> :ok
+      {{:error, _reason}, _state} -> log_cleanup_failure()
+    end
+  rescue
+    _ -> log_cleanup_failure()
+  catch
+    _, _ -> log_cleanup_failure()
+  end
+
+  defp log_cleanup_failure do
+    Logger.warning("deltachat setup cleanup delete_account failed")
+    :ok
+  end
+
   defp select_and_start(state, account_id) do
-    {_result, state} = raw_call(state, "select_account", [account_id])
+    {_result, state} = raw_call!(state, "select_account", [account_id])
     {_result, state} = raw_call!(state, "start_io", [account_id])
     state
   end

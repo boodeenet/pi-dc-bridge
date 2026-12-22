@@ -69,6 +69,12 @@ provisions one from a chatmail `DCACCOUNT:`/`DCLOGIN:` QR when `account_qr` is
 set, persists the account id under `data_dir`, logs the configured address
 (token-free), best-effort logs the account contact SecureJoin QR for
 QR-provisioned accounts, and logs `deltachat rpc server ready account_id=...`.
+If a stored `account.id` fails its account check, a token-free warning is
+logged and a new account is created. If provisioning of a newly created
+account fails, the bridge best-effort deletes that new account (never a
+pre-existing one), logs a token-free `dc_setup_failed` error, and does
+not persist `account.id`; repeated setup failures exhaust the supervisor
+restart intensity and terminate the application instead of looping.
 
 Check that it is up:
 

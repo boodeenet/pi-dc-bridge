@@ -432,7 +432,8 @@ defmodule PiDcBridge.DCClientTest do
     assert Process.alive?(dc)
   end
 
-  test "account_qr setup failure is token-free and does not persist account.id", %{tmp: tmp} do
+  test "account_qr setup failure is token-free, cleans up, and does not persist account.id",
+       %{tmp: tmp, log: log} do
     TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "add_transport_from_qr"})
 
     cfg =
@@ -456,6 +457,236 @@ defmodule PiDcBridge.DCClientTest do
     refute message =~ "qr-secret-token"
     refute captured =~ "qr-secret-token"
     refute File.exists?(Path.join(cfg.data_dir, "account.id"))
+
+    TestHelpers.wait_for_log(log, fn entries ->
+      Enum.any?(entries, &(&1["method"] == "delete_account"))
+    end)
+
+    entries = TestHelpers.log_entries(log)
+    delete = Enum.find(entries, &(&1["method"] == "delete_account"))
+    assert delete["params"] == [1]
+    transport_idx = Enum.find_index(entries, &(&1["method"] == "add_transport_from_qr"))
+    delete_idx = Enum.find_index(entries, &(&1["method"] == "delete_account"))
+    assert delete_idx > transport_idx
+  end
+
+  test "delete_account cleanup failure preserves the original setup error token-free",
+       %{tmp: tmp} do
+    TestHelpers.put_env(%{
+      "FAKE_DC_FAIL_METHODS" => "add_transport_from_qr,delete_account"
+    })
+
+    cfg =
+      TestHelpers.make_config(tmp, %{
+        "DC_ADDR" => nil,
+        "DC_PASSWORD" => nil,
+        "DC_ACCOUNT_QR" => "DCACCOUNT:https://example.org/#qr-secret-token"
+      })
+
+    Process.flag(:trap_exit, true)
+
+    captured =
+      capture_log([level: :info], fn ->
+        {:ok, pid} = TestHelpers.start_dc(cfg)
+        send(self(), {:qr_dc_pid, pid})
+        assert_receive {:EXIT, ^pid, {:dc_setup_failed, cleanup_message}}, 3_000
+        send(self(), {:cleanup_message, cleanup_message})
+      end)
+
+    assert_received {:qr_dc_pid, _pid}
+    assert_received {:cleanup_message, message}
+    assert message =~ "add_transport_from_qr"
+    refute message =~ "qr-secret-token"
+    refute message =~ "delete_account"
+    refute captured =~ "qr-secret-token"
+    assert captured =~ "deltachat setup cleanup delete_account failed"
+    refute File.exists?(Path.join(cfg.data_dir, "account.id"))
+  end
+
+  test "get_config failure after add_transport_from_qr fails setup token-free and deletes the new account",
+       %{tmp: tmp, log: log} do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_config"})
+
+    cfg =
+      TestHelpers.make_config(tmp, %{
+        "DC_ADDR" => nil,
+        "DC_PASSWORD" => nil,
+        "DC_ACCOUNT_QR" => "DCACCOUNT:https://example.org/#qr-secret-token"
+      })
+
+    Process.flag(:trap_exit, true)
+
+    captured =
+      capture_log([level: :info], fn ->
+        {:ok, pid} = TestHelpers.start_dc(cfg)
+        send(self(), {:qr_dc_pid, pid})
+      end)
+
+    assert_received {:qr_dc_pid, pid}
+    assert_receive {:EXIT, ^pid, {:dc_setup_failed, message}}, 3_000
+    assert message =~ "get_config"
+    refute message =~ "qr-secret-token"
+    refute captured =~ "qr-secret-token"
+    refute File.exists?(Path.join(cfg.data_dir, "account.id"))
+
+    entries = TestHelpers.log_entries(log)
+    methods = Enum.map(entries, & &1["method"])
+    assert "add_transport_from_qr" in methods
+    assert "delete_account" in methods
+
+    assert Enum.find_index(methods, &(&1 == "delete_account")) >
+             Enum.find_index(methods, &(&1 == "add_transport_from_qr"))
+  end
+
+  test "empty contact securejoin QR logs unavailable but startup succeeds", %{
+    tmp: tmp,
+    log: log
+  } do
+    preload = Path.join(tmp, "empty-contact-qr-preload.json")
+
+    File.write!(
+      preload,
+      PiDcBridge.Json.encode!(%{
+        "config" => %{"configured_addr" => "qr-bridge@example.org", "contact_qr" => ""}
+      })
+    )
+
+    TestHelpers.put_env(%{"FAKE_DC_PRELOAD" => preload})
+
+    cfg =
+      TestHelpers.make_config(tmp, %{
+        "DC_ADDR" => nil,
+        "DC_PASSWORD" => nil,
+        "DC_ACCOUNT_QR" => "DCACCOUNT:https://example.org/#qr-secret-token"
+      })
+
+    captured =
+      capture_log([level: :info], fn ->
+        {:ok, dc} = TestHelpers.start_dc(cfg)
+        on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
+        send(self(), {:qr_dc, dc})
+        assert DCClient.account_id(dc) == 1
+      end)
+
+    assert_received {:qr_dc, dc}
+    assert Process.alive?(dc)
+    assert File.read!(Path.join(cfg.data_dir, "account.id")) |> String.trim() == "1"
+
+    assert TestHelpers.wait_for_log(log, fn entries ->
+             Enum.any?(entries, &(&1["method"] == "get_next_event"))
+           end)
+
+    assert captured =~ "deltachat account contact securejoin qr unavailable"
+    refute captured =~ "qr-secret-token"
+    refute Enum.any?(TestHelpers.log_entries(log), &(&1["method"] == "delete_account"))
+  end
+
+  test "password and backup both set provision in order without QR RPCs", %{tmp: tmp, log: log} do
+    backup = Path.join(tmp, "both.backup")
+    File.write!(backup, "not a real backup")
+
+    cfg =
+      TestHelpers.make_config(tmp, %{
+        "DC_BACKUP" => backup
+      })
+
+    captured =
+      capture_log([level: :info], fn ->
+        {:ok, dc} = TestHelpers.start_dc(cfg)
+        on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
+        send(self(), {:both_dc, dc})
+        assert DCClient.account_id(dc) == 1
+      end)
+
+    assert_received {:both_dc, dc}
+    assert Process.alive?(dc)
+    assert File.read!(Path.join(cfg.data_dir, "account.id")) |> String.trim() == "1"
+
+    TestHelpers.wait_for_log(log, fn entries ->
+      Enum.any?(entries, &(&1["method"] == "start_io"))
+    end)
+
+    methods =
+      TestHelpers.log_entries(log)
+      |> Enum.map(& &1["method"])
+      |> Enum.filter(
+        &(&1 in [
+            "add_account",
+            "add_or_update_transport",
+            "import_backup",
+            "select_account",
+            "start_io",
+            "add_transport_from_qr",
+            "get_config"
+          ])
+      )
+
+    assert methods == [
+             "add_account",
+             "add_or_update_transport",
+             "import_backup",
+             "select_account",
+             "start_io"
+           ]
+
+    refute captured =~ "supersecret"
+  end
+
+  test "existing account.id failing get_account_info warns and persists the new account",
+       %{tmp: tmp, log: log} do
+    preload = Path.join(tmp, "existing-fail-preload.json")
+    File.write!(preload, PiDcBridge.Json.encode!(%{"next_account" => 9}))
+
+    TestHelpers.put_env(%{
+      "FAKE_DC_FAIL_METHODS" => "get_account_info",
+      "FAKE_DC_PRELOAD" => preload
+    })
+
+    cfg = TestHelpers.make_config(tmp)
+    File.mkdir_p!(cfg.data_dir)
+    File.write!(Path.join(cfg.data_dir, "account.id"), "5\n")
+
+    captured =
+      capture_log([level: :info], fn ->
+        {:ok, dc} = TestHelpers.start_dc(cfg)
+        on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
+        send(self(), {:existing_dc, dc})
+        assert DCClient.account_id(dc) == 9
+      end)
+
+    assert_received {:existing_dc, dc}
+    assert Process.alive?(dc)
+    assert captured =~ "deltachat existing account check failed account_id=5"
+    assert File.read!(Path.join(cfg.data_dir, "account.id")) |> String.trim() == "9"
+
+    entries = TestHelpers.log_entries(log)
+    assert Enum.count(entries, &(&1["method"] == "add_account")) == 1
+    assert Enum.count(entries, &(&1["method"] == "delete_account")) == 0
+    refute captured =~ "supersecret"
+  end
+
+  test "select_account failure fails setup token-free and deletes the newly created account",
+       %{tmp: tmp, log: log} do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "select_account"})
+    cfg = TestHelpers.make_config(tmp)
+    Process.flag(:trap_exit, true)
+
+    captured =
+      capture_log([level: :info], fn ->
+        {:ok, pid} = TestHelpers.start_dc(cfg)
+        send(self(), {:select_dc_pid, pid})
+      end)
+
+    assert_received {:select_dc_pid, pid}
+    assert_receive {:EXIT, ^pid, {:dc_setup_failed, message}}, 3_000
+    assert message =~ "select_account"
+    refute message =~ "supersecret"
+    refute captured =~ "supersecret"
+    refute File.exists?(Path.join(cfg.data_dir, "account.id"))
+
+    TestHelpers.wait_for_log(log, fn entries ->
+      Enum.any?(entries, &(&1["method"] == "delete_account"))
+    end)
   end
 
   defp qr_preload(tmp) do

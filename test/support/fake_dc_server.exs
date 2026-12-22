@@ -217,6 +217,11 @@ defmodule FakeDcServer do
     state
   end
 
+  defp handle_method("delete_account", [account_id], id, state) do
+    reply(id, :result, true)
+    %{state | accounts: Map.delete(state.accounts, account_id)}
+  end
+
   defp handle_method("get_account_info", [account_id], id, state) do
     cond do
       Map.has_key?(state.accounts, account_id) or account_id > 0 ->
