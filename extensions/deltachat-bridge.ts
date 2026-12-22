@@ -17,6 +17,7 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -49,7 +50,10 @@ const GROUP_NAME_ENV_NAMES = [
 ];
 const GROUP_NAME_FILE_KEYS = ["group_name", "groupName"];
 
-function sanitizeSessionIdComponent(value: unknown): string {
+// Original (pre-v3) sanitization, kept only to resolve legacy per-session
+// sibling file names (`deltachat-bridge-state.<component>.json`), which
+// were created with these component keys.
+function legacySanitizeSessionIdComponent(value: unknown): string {
   if (typeof value !== "string") return "default";
   const sanitized = value
     .trim()
@@ -57,6 +61,28 @@ function sanitizeSessionIdComponent(value: unknown): string {
     .replace(/^\.+/, "")
     .slice(0, 64);
   return sanitized !== "" ? sanitized : "default";
+}
+
+// Current v3 session key: the raw (trimmed) id unchanged when it is
+// already safe and within bounds (so UUIDs and other safe ids are
+// untouched); otherwise the sanitized form plus a deterministic
+// `-${hash}` suffix so distinct raw ids that sanitize to the same
+// component (e.g. `a/b` vs `a_b`) never collide. Empty -> `default`.
+function sessionStateKey(value: unknown): string {
+  if (typeof value !== "string") return "default";
+  const trimmed = value.trim();
+  const sanitized = trimmed
+    .replace(/[^A-Za-z0-9._-]/g, "_")
+    .replace(/^\.+/, "")
+    .slice(0, 64);
+  if (sanitized === "") return "default";
+  if (trimmed === sanitized) return sanitized;
+  const hash = crypto
+    .createHash("sha256")
+    .update(value)
+    .digest("hex")
+    .slice(0, 12);
+  return `${sanitized.slice(0, 51)}-${hash}`;
 }
 
 function clampGroupName(value: unknown): string | undefined {
@@ -118,13 +144,21 @@ type SavedCursor = {
 
 type SavedGroup = { chat_id: number; name?: string; epoch: string; after: number };
 
-type LoadedState = { targets: Map<string, SavedCursor>; group?: SavedGroup };
+type LoadedState = {
+  targets: Map<string, SavedCursor>;
+  group?: SavedGroup;
+  // Internal: set when any entry had an unsupported/invalid shape.
+  hadInvalidEntries?: boolean;
+};
 
-type SessionEntry = { targets: Record<string, SavedCursor>; group?: SavedGroup };
+type SessionEntry = { targets: Map<string, SavedCursor>; group?: SavedGroup };
 
-type StateStore = { version: 3; sessions: Record<string, SessionEntry> };
+// Sessions are held in a Map (never a plain object) so keys such as
+// `__proto__` are ordinary entries and cannot pollute prototypes.
+type StateStore = { version: 3; sessions: Map<string, SessionEntry> };
 
 let stateTmpCounter = 0;
+let stateLockCounter = 0;
 
 function resolveStatePath(): string {
   return explicitStateEnv() || defaultStatePath();
@@ -180,7 +214,12 @@ function parseSessionEntry(
   if (group) result.group = group;
 
   const targets = file.targets;
-  if (!targets || typeof targets !== "object" || Array.isArray(targets)) return result;
+  if (!targets || typeof targets !== "object" || Array.isArray(targets)) {
+    // A present-but-non-object `targets` is an unsupported shape; a
+    // missing one is simply an empty (but well-formed) entry.
+    if (targets !== undefined) result.hadInvalidEntries = true;
+    return result;
+  }
 
   let sawInvalid = false;
   for (const [rawKey, entry] of Object.entries(targets as Record<string, unknown>)) {
@@ -237,10 +276,13 @@ function parseSessionEntry(
       result.group = { chat_id: g.chat_id, name: g.name, epoch: g.epoch, after: g.after };
     }
   }
-  if (sawInvalid && statePath) {
-    process.stderr.write(
-      `[deltachat-bridge] ignoring invalid entries in state file: ${statePath}\n`
-    );
+  if (sawInvalid) {
+    result.hadInvalidEntries = true;
+    if (statePath) {
+      process.stderr.write(
+        `[deltachat-bridge] ignoring invalid entries in state file: ${statePath}\n`
+      );
+    }
   }
   return result;
 }
@@ -260,62 +302,101 @@ function loadedStateHasData(loaded: LoadedState): boolean {
 
 function loadedStateToEntry(loaded: LoadedState): SessionEntry {
   return {
-    targets: Object.fromEntries(loaded.targets.entries()),
-    ...(loaded.group ? { group: loaded.group } : {}),
+    targets: new Map(loaded.targets.entries()),
+    ...(loaded.group ? { group: { ...loaded.group } } : {}),
   };
 }
 
 function entryToLoadedState(entry: SessionEntry | undefined): LoadedState {
   if (!entry) return { targets: new Map<string, SavedCursor>() };
-  return parseSessionEntry(entry) ?? { targets: new Map<string, SavedCursor>() };
+  return {
+    targets: new Map(entry.targets.entries()),
+    ...(entry.group ? { group: { ...entry.group } } : {}),
+  };
 }
 
-function readStateJsonFile(statePath: string): Record<string, unknown> | null {
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+type StateFileRead =
+  | { status: "missing" }
+  | { status: "malformed" }
+  | { status: "ok"; file: Record<string, unknown> };
+
+function readStateJsonFileDetailed(statePath: string): StateFileRead {
+  let rawText: string;
   try {
-    if (!fs.existsSync(statePath)) return null;
-    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return null;
+    if (!fs.existsSync(statePath)) return { status: "missing" };
+    rawText = fs.readFileSync(statePath, "utf8");
   } catch {
-    // Malformed/unreadable state is ignored safely; never log file content.
-    return null;
+    // Unreadable is treated like malformed: never log file content.
+    return { status: "malformed" };
+  }
+  try {
+    const parsed = JSON.parse(rawText) as unknown;
+    if (isPlainRecord(parsed)) return { status: "ok", file: parsed };
+    return { status: "malformed" };
+  } catch {
+    return { status: "malformed" };
   }
 }
 
-// Reads the on-disk file into a v3 store. A legacy v1/v2 (or unversioned)
-// file is converted into `store` under `legacySessionKey`; malformed or
-// unsupported files yield an empty store. The parsed legacy entry (when
-// the file was legacy) is also returned so callers can tell a conversion
-// happened.
-function readStateStore(
-  statePath: string,
-  legacySessionKey: string
-): { store: StateStore; legacy?: LoadedState } {
-  const store: StateStore = { version: 3, sessions: {} };
-  const file = readStateJsonFile(statePath);
-  if (file === null) return { store };
+function emptyStateStore(): StateStore {
+  return { version: 3, sessions: new Map<string, SessionEntry>() };
+}
+
+// Classification of the main state file:
+// - `missing` / `v3` / `legacy` (v1/v2/unversioned, well-formed): writable
+//   and convertible.
+// - `blocked` (invalid JSON, not an object, version > 3 or otherwise
+//   unsupported, unsupported shape, or invalid entries): read-only.
+//   Callers must never overwrite a blocked file; load returns empty.
+type MainStateInspect =
+  | { kind: "missing"; store: StateStore }
+  | { kind: "blocked"; store: StateStore }
+  | { kind: "v3"; store: StateStore }
+  | { kind: "legacy"; store: StateStore; legacy: LoadedState };
+
+function inspectMainState(statePath: string): MainStateInspect {
+  const read = readStateJsonFileDetailed(statePath);
+  if (read.status === "missing") return { kind: "missing", store: emptyStateStore() };
+  if (read.status === "malformed") return { kind: "blocked", store: emptyStateStore() };
+  const file = read.file;
   if (file.version === 3) {
-    const sessions = file.sessions;
-    if (sessions && typeof sessions === "object" && !Array.isArray(sessions)) {
-      for (const [key, rawEntry] of Object.entries(
-        sessions as Record<string, unknown>
-      )) {
-        const parsed = parseSessionEntry(rawEntry, statePath);
-        if (parsed) store.sessions[key] = loadedStateToEntry(parsed);
+    if (!isPlainRecord(file.sessions)) {
+      return { kind: "blocked", store: emptyStateStore() };
+    }
+    const store = emptyStateStore();
+    for (const [key, rawEntry] of Object.entries(file.sessions)) {
+      const parsed = parseSessionEntry(rawEntry, statePath);
+      if (!parsed || parsed.hadInvalidEntries) {
+        return { kind: "blocked", store: emptyStateStore() };
       }
+      store.sessions.set(key, loadedStateToEntry(parsed));
     }
-    return { store };
+    return { kind: "v3", store };
   }
-  const legacy = parseLegacyState(file, statePath);
-  if (legacy) {
-    if (loadedStateHasData(legacy)) {
-      store.sessions[legacySessionKey] = loadedStateToEntry(legacy);
+  if (file.version === undefined || file.version === 1 || file.version === 2) {
+    const legacy = parseLegacyState(file, statePath);
+    if (!legacy || legacy.hadInvalidEntries) {
+      return { kind: "blocked", store: emptyStateStore() };
     }
-    return { store, legacy };
+    return { kind: "legacy", store: emptyStateStore(), legacy };
   }
-  return { store };
+  return { kind: "blocked", store: emptyStateStore() };
+}
+
+// A sibling is "successfully parsed/handled" only when it is a
+// well-formed legacy v1/v2 (or unversioned) file with no invalid
+// entries. Malformed/unsupported siblings return undefined and are
+// left untouched.
+function parseSiblingState(file: Record<string, unknown>): LoadedState | undefined {
+  if (file.version !== undefined && file.version !== 1 && file.version !== 2)
+    return undefined;
+  const parsed = parseLegacyState(file);
+  if (!parsed || parsed.hadInvalidEntries) return undefined;
+  return parsed;
 }
 
 function sleepSync(ms: number): void {
@@ -330,34 +411,62 @@ function sleepSync(ms: number): void {
   }
 }
 
-type StateLock = { fd: number; lockPath: string };
+// Atomic directory lock: `${statePath}.lock` is a directory created with
+// mkdir (atomic), containing an `owner` file (`nonce pid timestamp`).
+// A lock whose owner is missing/unreadable is treated as alive for a
+// short grace period (the owner may be mid-creation); a live pid is
+// never stolen merely because the lock is old.
+const STATE_LOCK_TIMEOUT_MS = 5000;
+const STATE_LOCK_OWNER_GRACE_MS = 2000;
+
+type StateLock = { lockPath: string; nonce: string };
+
+type LockOwner = { nonce: string; pid: number; timestamp: number };
+
+function readLockOwner(lockPath: string): LockOwner | undefined {
+  try {
+    const raw = fs.readFileSync(path.join(lockPath, "owner"), "utf8").trim();
+    const parts = raw.split(/\s+/);
+    if (parts.length < 2 || parts[0] === "") return undefined;
+    const pid = Number(parts[1]);
+    if (!Number.isInteger(pid) || pid <= 0) return undefined;
+    const timestamp = parts.length >= 3 ? Number(parts[2]) : NaN;
+    return { nonce: parts[0], pid, timestamp };
+  } catch {
+    return undefined;
+  }
+}
 
 function lockIsStale(lockPath: string): boolean {
+  let lockStat: fs.Stats;
   try {
-    const stat = fs.statSync(lockPath);
-    if (Date.now() - stat.mtimeMs > 30000) return true;
+    lockStat = fs.statSync(lockPath);
   } catch {
+    // Lock vanished between mkdir failing and stat: let the caller retry.
     return true;
   }
-  let pid: number | undefined;
+  const owner = readLockOwner(lockPath);
+  if (owner) {
+    try {
+      process.kill(owner.pid, 0);
+      return false; // pid alive (any age): never steal on age alone
+    } catch (error) {
+      const code = (error as { code?: unknown }).code;
+      // ESRCH: no such process -> stale. EPERM: process exists but is
+      // owned by someone else -> alive. Anything else: treat as alive.
+      return code === "ESRCH";
+    }
+  }
+  // Missing/unreadable owner: alive for the grace period (owner file
+  // may not have been written yet), stale only after it. Age is taken
+  // from the lock dir (or owner file when present but unparsable).
+  let referenceMs = lockStat.mtimeMs;
   try {
-    const raw = fs.readFileSync(lockPath, "utf8").trim();
-    const n = Number(raw);
-    if (Number.isInteger(n) && n > 0) pid = n;
+    referenceMs = fs.statSync(path.join(lockPath, "owner")).mtimeMs;
   } catch {
-    pid = undefined;
+    // No owner file yet: lock dir mtime is the reference.
   }
-  if (pid === undefined) return true;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    const code = (error as { code?: unknown }).code;
-    // ESRCH: no such process -> stale. EPERM: process exists but is
-    // owned by someone else -> alive. Anything else: treat as alive to
-    // avoid unlinking a lock we cannot prove is stale.
-    return code === "ESRCH";
-  }
+  return Date.now() - referenceMs > STATE_LOCK_OWNER_GRACE_MS;
 }
 
 function acquireStateLock(statePath: string): StateLock | null {
@@ -365,81 +474,182 @@ function acquireStateLock(statePath: string): StateLock | null {
   try {
     fs.mkdirSync(path.dirname(statePath), { recursive: true });
   } catch {
-    process.stderr.write(`[deltachat-bridge] failed to save state file: ${statePath}\n`);
     return null;
   }
-  const deadline = Date.now() + 5000;
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const ownerContent = `${nonce} ${process.pid} ${Date.now()}\n`;
+  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS;
   for (;;) {
+    if (Date.now() >= deadline) return null;
+    let mkdirFailed = false;
+    let mkdirErrorCode: unknown;
     try {
-      const fd = fs.openSync(lockPath, "wx", 0o600);
-      try {
-        fs.writeSync(fd, String(process.pid));
-      } catch {
-        // Pid is advisory (staleness also checks mtime); keep the lock.
-      }
-      return { fd, lockPath };
+      fs.mkdirSync(lockPath, { mode: 0o700 });
     } catch (error) {
-      const code = (error as { code?: unknown }).code;
-      if (code !== "EEXIST") {
-        process.stderr.write(`[deltachat-bridge] failed to save state file: ${statePath}\n`);
+      mkdirFailed = true;
+      mkdirErrorCode = (error as { code?: unknown }).code;
+    }
+    if (!mkdirFailed) {
+      // We created the lock directory atomically; claim it with the
+      // owner file. If that fails, back out our own directory and
+      // let the caller treat this as a failed (timed-out) acquire.
+      const ownerPath = path.join(lockPath, "owner");
+      let fd: number | null = null;
+      try {
+        fd = fs.openSync(ownerPath, "wx", 0o600);
+        fs.writeSync(fd, ownerContent);
+        try {
+          fs.fsyncSync(fd);
+        } catch {
+          // Best effort durability for the owner file.
+        }
+        fs.closeSync(fd);
+        fd = null;
+        return { lockPath, nonce };
+      } catch {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          fs.unlinkSync(ownerPath);
+        } catch {
+          // ignore
+        }
+        try {
+          fs.rmdirSync(lockPath);
+        } catch {
+          // ignore (a foreign lock may appear here)
+        }
         return null;
       }
     }
+    if (mkdirErrorCode !== "EEXIST") {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return null;
+      sleepSync(Math.min(25, remaining));
+      continue;
+    }
+    // Lock directory exists: recover it only if provably stale, using
+    // an atomic rename so exactly one waiter wins the stale lock.
     if (lockIsStale(lockPath)) {
+      const stalePath = `${lockPath}.stale-${process.pid}-${++stateLockCounter}-${crypto.randomBytes(6).toString("hex")}`;
       try {
-        fs.unlinkSync(lockPath);
+        fs.renameSync(lockPath, stalePath);
       } catch {
-        // Another process may have removed/recreated it; retry the open.
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return null;
+        sleepSync(Math.min(25, remaining));
+        continue;
+      }
+      try {
+        fs.rmSync(stalePath, { recursive: true, force: true });
+      } catch {
+        // Best effort: another waiter may clean up; retry the mkdir.
       }
       continue;
     }
     const remaining = deadline - Date.now();
-    if (remaining <= 0) {
-      process.stderr.write(`[deltachat-bridge] failed to save state file: ${statePath}\n`);
-      return null;
-    }
-    sleepSync(Math.min(50, remaining));
+    if (remaining <= 0) return null;
+    sleepSync(Math.min(25, remaining));
   }
 }
 
 function releaseStateLock(lock: StateLock | null): void {
   if (!lock) return;
+  // Release only our own lock: if the owner file is missing/unreadable
+  // or carries a foreign nonce, leave the lock directory untouched.
+  const owner = readLockOwner(lock.lockPath);
+  if (!owner || owner.nonce !== lock.nonce) return;
   try {
-    fs.closeSync(lock.fd);
+    fs.unlinkSync(path.join(lock.lockPath, "owner"));
   } catch {
     // ignore cleanup errors
   }
   try {
-    fs.unlinkSync(lock.lockPath);
+    fs.rmdirSync(lock.lockPath);
   } catch {
     // ignore cleanup errors
   }
 }
 
+// Serialize with null-prototype objects so session keys such as
+// `__proto__` round-trip as ordinary JSON properties.
+function serializeStateStore(store: StateStore): string {
+  const sessions: Record<string, unknown> = Object.create(null);
+  for (const [sessionKey, entry] of store.sessions.entries()) {
+    const targets: Record<string, unknown> = Object.create(null);
+    for (const [targetKey2, cursor] of entry.targets.entries()) {
+      targets[targetKey2] = cursor;
+    }
+    const record: Record<string, unknown> = Object.create(null);
+    record["targets"] = targets;
+    if (entry.group) record["group"] = entry.group;
+    sessions[sessionKey] = record;
+  }
+  return JSON.stringify({ version: 3, sessions });
+}
+
+// Remove leftover `${base}.tmp-*` files. Called only while holding the
+// state lock, so no live writer's temp file can be removed. Unlinking
+// a symlink removes the link itself, never its target.
+function cleanupStaleTemps(statePath: string): void {
+  const dir = path.dirname(statePath);
+  const prefix = `${path.basename(statePath)}.tmp-`;
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue;
+    try {
+      fs.unlinkSync(path.join(dir, name));
+    } catch {
+      // ignore (e.g. a directory with a temp-like name)
+    }
+  }
+}
+
 function writeStateV3(statePath: string, store: StateStore): boolean {
   let tmpPath: string | null = null;
+  let fd: number | null = null;
   try {
     const dir = path.dirname(statePath);
     fs.mkdirSync(dir, { recursive: true });
-    tmpPath = `${statePath}.tmp-${process.pid}-${++stateTmpCounter}`;
-    const payload = JSON.stringify({ version: 3, sessions: store.sessions });
-    fs.writeFileSync(tmpPath, payload, { mode: 0o600 });
-    try {
-      fs.chmodSync(tmpPath, 0o600);
-    } catch {
-      // Best effort; rename below still only exposes the tmp file's mode.
-    }
+    cleanupStaleTemps(statePath);
+    const unique = `${process.pid}-${++stateTmpCounter}-${crypto.randomBytes(8).toString("hex")}`;
+    tmpPath = `${statePath}.tmp-${unique}`;
+    // `wx` + random suffix: never follow a pre-planted symlink at the
+    // temp path, and the file is created 0600 from the start.
+    fd = fs.openSync(tmpPath, "wx", 0o600);
+    fs.writeSync(fd, serializeStateStore(store));
+    fs.fchmodSync(fd, 0o600);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
     fs.renameSync(tmpPath, statePath);
     tmpPath = null;
     try {
       fs.chmodSync(statePath, 0o600);
     } catch {
-      // Best effort.
+      // Best effort; the renamed temp file is already 0600.
     }
     return true;
   } catch {
     // Log the path only: exception text could contain file content.
     process.stderr.write(`[deltachat-bridge] failed to save state file: ${statePath}\n`);
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
     if (tmpPath) {
       try {
         fs.unlinkSync(tmpPath);
@@ -451,60 +661,138 @@ function writeStateV3(statePath: string, store: StateStore): boolean {
   }
 }
 
+function logStateFailure(statePath: string): void {
+  process.stderr.write(`[deltachat-bridge] failed to save state file: ${statePath}\n`);
+}
+
 function loadSessionState(statePath: string, sessionId: string): LoadedState {
   const empty: LoadedState = { targets: new Map<string, SavedCursor>() };
+  const sessionKey = sessionStateKey(sessionId);
   const lock = acquireStateLock(statePath);
+  if (!lock) {
+    // Lock timeout: never write unlocked. Fall back to a read-only
+    // snapshot of the main file (no migration, write, or deletion).
+    logStateFailure(statePath);
+    try {
+      const insp = inspectMainState(statePath);
+      if (insp.kind === "v3") return entryToLoadedState(insp.store.sessions.get(sessionKey));
+      if (insp.kind === "legacy") {
+        return {
+          targets: new Map(insp.legacy.targets.entries()),
+          ...(insp.legacy.group ? { group: { ...insp.legacy.group } } : {}),
+        };
+      }
+      return empty;
+    } catch {
+      return empty;
+    }
+  }
   try {
-    const sessionKey = sanitizeSessionIdComponent(sessionId);
-    const { store, legacy } = readStateStore(statePath, sessionKey);
-    let dirty = false;
-    if (legacy && loadedStateHasData(legacy)) dirty = true;
+    const insp = inspectMainState(statePath);
+    if (insp.kind === "blocked") {
+      process.stderr.write(
+        `[deltachat-bridge] ignoring malformed or unsupported state file: ${statePath}\n`
+      );
+      return empty;
+    }
+    cleanupStaleTemps(statePath);
+    const store = insp.store;
+    let needWrite = false;
+    const handledSiblingPaths: string[] = [];
 
-    // One-time import of legacy per-session sibling files, only for the
-    // default state path (never for an explicit DELTACHAT_BRIDGE_STATE).
-    const importedSiblingPaths: string[] = [];
-    if (!explicitStateEnv() && statePath === defaultStatePath()) {
+    // Sibling migration is gated on the default path equality alone,
+    // even when that path was set explicitly via the environment. An
+    // explicit custom path only converts its own legacy main file.
+    const isDefaultPath = statePath === defaultStatePath();
+    if (!isDefaultPath) {
+      if (insp.kind === "legacy" && loadedStateHasData(insp.legacy)) {
+        store.sessions.set(sessionKey, loadedStateToEntry(insp.legacy));
+        needWrite = true;
+      }
+    } else {
+      // Collect legacy per-session siblings deterministically,
+      // independent of directory listing order.
       const dir = path.dirname(statePath);
+      const siblingByComponent = new Map<string, string>();
       let names: string[] = [];
       try {
         names = fs.readdirSync(dir);
       } catch {
         names = [];
       }
-      names.sort();
       for (const name of names) {
+        if (name === path.basename(statePath)) continue;
         const match = /^deltachat-bridge-state\.(.+)\.json$/.exec(name);
         if (!match) continue;
-        if (name === path.basename(statePath)) continue;
-        if (name.endsWith(".migrated")) continue;
-        const component = match[1];
-        const siblingPath = path.join(dir, name);
-        if (siblingPath === statePath) continue;
-        const raw = readStateJsonFile(siblingPath);
-        if (raw === null) continue;
-        const parsed = parseLegacyState(raw);
-        if (!parsed || !loadedStateHasData(parsed)) continue;
-        const importKey =
-          component === DEFAULT_SESSION ? sessionKey : component;
-        if (Object.prototype.hasOwnProperty.call(store.sessions, importKey)) continue;
-        store.sessions[importKey] = loadedStateToEntry(parsed);
-        dirty = true;
-        importedSiblingPaths.push(siblingPath);
+        siblingByComponent.set(match[1], path.join(dir, name));
       }
+
+      const handleSibling = (component: string, importKey: string): void => {
+        const siblingPath = siblingByComponent.get(component);
+        if (siblingPath === undefined) return;
+        const read = readStateJsonFileDetailed(siblingPath);
+        if (read.status !== "ok") return;
+        const parsed = parseSiblingState(read.file);
+        // Malformed/unsupported siblings are left untouched.
+        if (!parsed) return;
+        // Successfully parsed siblings are handled even when skipped
+        // as duplicates; they are unlinked after a successful v3 write.
+        handledSiblingPaths.push(siblingPath);
+        if (loadedStateHasData(parsed) && !store.sessions.has(importKey)) {
+          store.sessions.set(importKey, loadedStateToEntry(parsed));
+          needWrite = true;
+        }
+      };
+
+      // Migration precedence for the current session:
+      // (1) existing v3 entry (already in `store`),
+      // (2) current-session sibling (new key, then old component key),
+      // (3) legacy shared base file,
+      // (4) `.default.json` fallback only if still absent.
+      const currentOldKey = legacySanitizeSessionIdComponent(sessionId);
+      handleSibling(sessionKey, sessionKey);
+      if (currentOldKey !== sessionKey) handleSibling(currentOldKey, sessionKey);
+
+      if (insp.kind === "legacy" && loadedStateHasData(insp.legacy)) {
+        // Converting (or discarding, when a higher-precedence entry
+        // already won) the legacy base requires a v3 write.
+        needWrite = true;
+        if (!store.sessions.has(sessionKey)) {
+          store.sessions.set(sessionKey, loadedStateToEntry(insp.legacy));
+        }
+      }
+
+      // Other sibling components import only if their key is absent.
+      const otherComponents = [...siblingByComponent.keys()]
+        .filter(
+          (component) =>
+            component !== sessionKey &&
+            component !== currentOldKey &&
+            component !== DEFAULT_SESSION
+        )
+        .sort();
+      for (const component of otherComponents) handleSibling(component, component);
+
+      // `.default.json` last, and only as the current-session fallback.
+      if (sessionKey !== DEFAULT_SESSION && currentOldKey !== DEFAULT_SESSION) {
+        handleSibling(DEFAULT_SESSION, sessionKey);
+      }
+
+      if (handledSiblingPaths.length > 0) needWrite = true;
     }
 
-    if (dirty) {
+    if (needWrite) {
       if (writeStateV3(statePath, store)) {
-        for (const siblingPath of importedSiblingPaths) {
+        for (const siblingPath of handledSiblingPaths) {
           try {
             fs.unlinkSync(siblingPath);
           } catch {
-            // Best effort: a later session may reimport, but never crash.
+            // Best effort: never crash on cleanup.
           }
         }
       }
     }
-    return entryToLoadedState(store.sessions[sessionKey]);
+    return entryToLoadedState(store.sessions.get(sessionKey));
   } catch {
     return empty;
   } finally {
@@ -519,16 +807,30 @@ function saveSessionState(
   group?: SavedGroup
 ): void {
   const lock = acquireStateLock(statePath);
+  if (!lock) {
+    // Lock timeout: do not write unlocked.
+    logStateFailure(statePath);
+    return;
+  }
   try {
-    const sessionKey = sanitizeSessionIdComponent(sessionId);
-    const { store } = readStateStore(statePath, sessionKey);
-    store.sessions[sessionKey] = {
-      targets: Object.fromEntries(targetsMap.entries()),
-      ...(group ? { group } : {}),
-    };
+    const sessionKey = sessionStateKey(sessionId);
+    const insp = inspectMainState(statePath);
+    if (insp.kind === "blocked") {
+      // Malformed/unsupported main file: leave it untouched.
+      logStateFailure(statePath);
+      return;
+    }
+    const store = insp.store;
+    if (insp.kind === "legacy" && loadedStateHasData(insp.legacy)) {
+      store.sessions.set(sessionKey, loadedStateToEntry(insp.legacy));
+    }
+    store.sessions.set(sessionKey, {
+      targets: new Map(targetsMap.entries()),
+      ...(group ? { group: { ...group } } : {}),
+    });
     writeStateV3(statePath, store);
   } catch {
-    process.stderr.write(`[deltachat-bridge] failed to save state file: ${statePath}\n`);
+    logStateFailure(statePath);
   } finally {
     releaseStateLock(lock);
   }
@@ -797,6 +1099,14 @@ export default function (pi: ExtensionAPI) {
   let lastRegisterAt: number | null = null;
   let lastRegisterError: string | null = null;
   let stopped = false;
+  // Generation token for reload/shutdown races: incremented on every
+  // startPolling/stopPolling. A poll captures its generation and must
+  // re-check it after every await before injecting, registering,
+  // persisting, or otherwise mutating session state, so an in-flight
+  // poll from a previous session cannot mutate the new session's state.
+  let pollGeneration = 0;
+  let activeGeneration: number | null = null;
+  let lastStartedGeneration = 0;
   let savedByTarget = new Map<string, SavedCursor>();
   let statePath = resolveStatePath();
   let piSessionId = DEFAULT_SESSION;
@@ -809,6 +1119,9 @@ export default function (pi: ExtensionAPI) {
   // Latest session_start ctx, kept only so group creation (which happens
   // asynchronously on the first poll tick) can call ctx.ui.notify defensively.
   let sessionContext: any = undefined;
+
+  const isCurrentGeneration = (gen: number): boolean =>
+    gen === pollGeneration && activeGeneration === gen;
 
   const loadStateForConfig = (cfg: BridgeConfig): LoadedState => {
     void cfg;
@@ -918,7 +1231,11 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  const ensureGroup = async (cfg: BridgeConfig): Promise<boolean> => {
+  const ensureGroup = async (
+    cfg: BridgeConfig,
+    gen: number
+  ): Promise<boolean> => {
+    if (!isCurrentGeneration(gen)) return false;
     if (!isGroupMode(cfg)) return true;
     if (groupChatId !== undefined) return true;
     if (savedGroup && savedGroup.chat_id > 0) {
@@ -936,7 +1253,7 @@ export default function (pi: ExtensionAPI) {
         "create session group"
       );
       const chatId = parsePositiveInt(response?.chat_id);
-      if (stopped) {
+      if (!isCurrentGeneration(gen) || stopped) {
         // Shutdown raced provisioning: the bridge already registered the
         // new group inbox-side, so unregister the returned chat_id before
         // returning (no state file is written for the orphaned group).
@@ -956,9 +1273,9 @@ export default function (pi: ExtensionAPI) {
       lastProvisionError = null;
       surfaceGroupInvite(cfg, groupNameStored, chatId, response?.join_qr);
       persistGroupNow();
-      return !stopped;
+      return isCurrentGeneration(gen) && !stopped;
     } catch (error) {
-      if (stopped) return false;
+      if (!isCurrentGeneration(gen) || stopped) return false;
       const detail = failureDetail(error, cfg.token);
       if (detail !== lastProvisionError) {
         lastProvisionError = detail;
@@ -977,8 +1294,11 @@ export default function (pi: ExtensionAPI) {
     return await fetchJson(url, { method: "GET", headers }, "inbox");
   };
 
-  const registerExternal = async (cfg: BridgeConfig): Promise<void> => {
-    if (stopped) return;
+  const registerExternal = async (
+    cfg: BridgeConfig,
+    gen: number
+  ): Promise<void> => {
+    if (!isCurrentGeneration(gen) || stopped) return;
     const now = Date.now();
     if (lastRegisterAt !== null && now - lastRegisterAt < REGISTER_REFRESH_MS) return;
 
@@ -996,17 +1316,20 @@ export default function (pi: ExtensionAPI) {
         { method: "POST", headers, body: JSON.stringify(body) },
         "register"
       );
-      if (stopped) {
-        // Shutdown raced this registration: the server may now hold a
-        // registration whose response landed after session_shutdown
-        // already unregistered. Undo it (idempotent) before returning so
-        // shutdown cannot leave a lingering 5-minute registration.
-        await unregisterExternal(cfg);
+      if (!isCurrentGeneration(gen) || stopped) {
+        // Shutdown/reload raced this registration: the server may now
+        // hold a registration whose response landed after the old
+        // session stopped (and already unregistered). Undo the
+        // captured target (idempotent) before returning so this
+        // cannot leave a lingering 5-minute registration, and never
+        // mutate the new session's registration state.
+        await unregisterExternal(cfg, cfg.address ? undefined : chatId);
         return;
       }
       lastRegisterAt = Date.now();
       lastRegisterError = null;
     } catch (error) {
+      if (!isCurrentGeneration(gen) || stopped) return;
       const detail = failureDetail(error, cfg.token);
       if (detail !== lastRegisterError) {
         lastRegisterError = detail;
@@ -1061,17 +1384,20 @@ export default function (pi: ExtensionAPI) {
 
   const pollOnce = async (): Promise<void> => {
     const cfg = config;
+    const gen = pollGeneration;
     if (!cfg || cfg.invalidExplicitTarget || polling || stopped) return;
+    if (!isCurrentGeneration(gen)) return;
     polling = true;
+    const isCurrent = (): boolean => isCurrentGeneration(gen) && !stopped;
 
     try {
-      if (!(await ensureGroup(cfg))) return;
-      if (stopped) return;
+      if (!(await ensureGroup(cfg, gen))) return;
+      if (!isCurrent()) return;
       let response: any = null;
 
       for (let attempt = 0; attempt < 2; attempt++) {
         response = await fetchInbox(cfg, after);
-        if (stopped) return;
+        if (!isCurrent()) return;
         const epoch = response && typeof response.epoch === "string" ? response.epoch : "";
         if (!epoch) {
           throw new Error("inbox response missing epoch");
@@ -1085,7 +1411,7 @@ export default function (pi: ExtensionAPI) {
             // so this response only contains unseen messages.
             lastEpoch = epoch;
             after = saved.after;
-            await registerExternal(cfg);
+            await registerExternal(cfg, gen);
             break;
           }
           if (saved) {
@@ -1096,12 +1422,12 @@ export default function (pi: ExtensionAPI) {
             persistCursor();
             response = null;
             lastRegisterAt = null;
-            await registerExternal(cfg);
+            await registerExternal(cfg, gen);
             continue;
           }
           lastEpoch = epoch;
           after = 0;
-          await registerExternal(cfg);
+          await registerExternal(cfg, gen);
           break;
         }
 
@@ -1112,15 +1438,15 @@ export default function (pi: ExtensionAPI) {
           persistCursor();
           response = null;
           lastRegisterAt = null;
-          await registerExternal(cfg);
+          await registerExternal(cfg, gen);
           continue;
         }
 
-        await registerExternal(cfg);
+        await registerExternal(cfg, gen);
         break;
       }
 
-      if (!response || stopped) return;
+      if (!response || !isCurrent()) return;
 
       lastPollError = null;
 
@@ -1128,17 +1454,18 @@ export default function (pi: ExtensionAPI) {
       messages.sort((a: any, b: any) => (a?.seq ?? 0) - (b?.seq ?? 0));
 
       for (const message of messages) {
-        if (stopped) return;
+        if (!isCurrent()) return;
         const seq = typeof message?.seq === "number" ? message.seq : null;
         if (seq === null || seq <= after) continue;
 
         const text = typeof message.text === "string" ? message.text : "";
 
         if (text.trim() !== "") {
-          if (stopped) return;
+          if (!isCurrent()) return;
           try {
             await Promise.resolve(pi.sendUserMessage(text, { deliverAs: "steer" }));
           } catch (error) {
+            if (!isCurrent()) return;
             // Keep `after` unchanged so the same message is retried next poll.
             const detail = failureDetail(error, cfg.token);
             if (detail !== lastInjectError) {
@@ -1148,30 +1475,51 @@ export default function (pi: ExtensionAPI) {
             return;
           }
 
-          // Advance the cursor immediately after a successful injection,
-          // before any stopped guard, so a shutdown during injection does
-          // not cause the same message to be reinjected after a restart.
-          advanceCursor(seq);
-          lastInjectError = null;
-          runExternal = true;
-          if (stopped) return;
+          if (isCurrent()) {
+            // Advance the cursor immediately after a successful
+            // injection so a shutdown cannot cause reinjection.
+            advanceCursor(seq);
+            lastInjectError = null;
+            runExternal = true;
+          } else if (gen === lastStartedGeneration && activeGeneration === null) {
+            // Only shutdown intervened (no new session started): the
+            // session globals still belong to this poll's session, so
+            // advancing/persisting its own cursor here is safe and
+            // prevents reinjection after a restart. If a new session
+            // has started, an in-flight old poll must not mutate the
+            // new session's state at all.
+            advanceCursor(seq);
+            return;
+          } else {
+            return;
+          }
+          if (!isCurrent()) return;
         } else {
-          if (stopped) return;
+          if (!isCurrent()) return;
           advanceCursor(seq);
         }
       }
     } catch (error) {
+      if (!isCurrent()) return;
       const detail = failureDetail(error, cfg.token);
       if (detail !== lastPollError) {
         lastPollError = detail;
         logFailure("inbox poll failed", error, cfg.token);
       }
     } finally {
-      polling = false;
+      // A stale poll must not clear the polling flag owned by a poll
+      // from the new generation (startPolling already reset it).
+      if (gen === pollGeneration) polling = false;
     }
   };
 
   const startPolling = (): void => {
+    // Invalidate any in-flight poll from a previous session and allow
+    // the new session's first poll to run immediately.
+    const gen = ++pollGeneration;
+    activeGeneration = gen;
+    lastStartedGeneration = gen;
+    polling = false;
     stopped = false;
     if (timer) {
       clearInterval(timer);
@@ -1185,6 +1533,7 @@ export default function (pi: ExtensionAPI) {
     lastProvisionError = null;
 
     if (config?.invalidExplicitTarget) {
+      activeGeneration = null;
       process.stderr.write(
         "[deltachat-bridge] invalid explicit bridge target configured; polling disabled (fix DELTACHAT_BRIDGE_CHAT_ID/address or remove it to use group provisioning)\n"
       );
@@ -1219,6 +1568,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (!config) {
+      activeGeneration = null;
       process.stderr.write(
         "[deltachat-bridge] not configured: set DELTACHAT_BRIDGE_URL or create ~/.pi/agent/deltachat-bridge.json\n"
       );
@@ -1238,13 +1588,21 @@ export default function (pi: ExtensionAPI) {
   };
 
   const stopPolling = (): void => {
-    // Flush the current cursor before stopping (best effort; saveSessionState
-    // already logs path-only on failure and never throws).
-    try {
-      persistCursor();
-    } catch {
-      // persistCursor/saveSessionState are best-effort by design.
+    // Flush the current cursor before stopping, but only for the
+    // matching current generation (best effort; saveSessionState
+    // already logs path-only on failure and never throws). A repeated
+    // stop, or a stop after a new session started, persists nothing
+    // for the stale generation.
+    if (activeGeneration !== null && activeGeneration === pollGeneration) {
+      try {
+        persistCursor();
+      } catch {
+        // persistCursor/saveSessionState are best-effort by design.
+      }
     }
+    pollGeneration++;
+    activeGeneration = null;
+    polling = false;
     stopped = true;
     if (timer) {
       clearInterval(timer);
