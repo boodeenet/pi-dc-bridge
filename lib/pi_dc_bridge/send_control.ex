@@ -151,9 +151,9 @@ defmodule PiDcBridge.SendControl do
       case String.split(request_line, " ", parts: 3) do
         [method, path, _version] ->
           headers = parse_headers(header_lines)
-          content_length = parse_content_length(headers)
 
-          with {:ok, body} <- read_body(sock, body_part, content_length) do
+          with {:ok, content_length} <- parse_content_length(headers),
+               {:ok, body} <- read_body(sock, body_part, content_length) do
             {:ok, method, path, headers, body}
           end
 
@@ -197,8 +197,9 @@ defmodule PiDcBridge.SendControl do
 
   defp parse_content_length(headers) do
     case Integer.parse(headers["content-length"] || "0") do
-      {n, _} when n >= 0 and n <= @max_request_bytes -> n
-      _ -> 0
+      {n, ""} when n >= 0 and n <= @max_request_bytes -> {:ok, n}
+      {n, ""} when n > @max_request_bytes -> {:error, 413, "request too large"}
+      _ -> {:error, 400, "invalid content-length"}
     end
   end
 
@@ -233,6 +234,7 @@ defmodule PiDcBridge.SendControl do
   defp reason_phrase(403), do: "Forbidden"
   defp reason_phrase(404), do: "Not Found"
   defp reason_phrase(413), do: "Payload Too Large"
+  defp reason_phrase(415), do: "Unsupported Media Type"
   defp reason_phrase(500), do: "Internal Server Error"
   defp reason_phrase(_), do: "Error"
 
@@ -251,7 +253,7 @@ defmodule PiDcBridge.SendControl do
   end
 
   defp dispatch("POST", "/inbox/register", headers, body, _dc, config, inbox, pg) do
-    with :ok <- authorize(headers, config),
+    with :ok <- authorize_mutation(headers, config),
          {:ok, payload} <- decode_payload(body),
          {:ok, target} <- parse_register_target(payload),
          :ok <- register_external(inbox, target) do
@@ -267,7 +269,7 @@ defmodule PiDcBridge.SendControl do
   end
 
   defp dispatch("POST", "/inbox/unregister", headers, body, _dc, config, inbox, pg) do
-    with :ok <- authorize(headers, config),
+    with :ok <- authorize_mutation(headers, config),
          {:ok, payload} <- decode_payload(body),
          {:ok, target} <- parse_register_target(payload),
          :ok <- unregister_external(inbox, target) do
@@ -283,7 +285,7 @@ defmodule PiDcBridge.SendControl do
   end
 
   defp dispatch("POST", "/sessions", headers, body, dc, config, inbox, pg) do
-    with :ok <- authorize(headers, config),
+    with :ok <- authorize_mutation(headers, config),
          {:ok, payload} <- decode_payload(body),
          {:ok, name} <- parse_group_name(payload),
          {:ok, chat_id, join_qr} <- create_group_session(dc, config, inbox, pg, name) do
@@ -296,7 +298,7 @@ defmodule PiDcBridge.SendControl do
   end
 
   defp dispatch("POST", "/send", headers, body, dc, config, _inbox, pg) do
-    with :ok <- authorize(headers, config),
+    with :ok <- authorize_mutation(headers, config),
          {:ok, payload} <- decode_payload(body),
          {:ok, text, file_info} <- validate_send(payload, config),
          text = truncate_send_text(text, config),
@@ -793,6 +795,44 @@ defmodule PiDcBridge.SendControl do
       end
     catch
       _kind, _reason -> {:error, :unavailable}
+    end
+  end
+
+  # CSRF hardening for mutations: browsers cannot send a JSON content-type
+  # without a CORS preflight, and they always send Origin on cross-origin
+  # POSTs. Requiring JSON content-type and rejecting Origin therefore blocks
+  # browser "simple request" CSRF even when no send_control_token is
+  # configured, while non-browser clients (curl, the pi extension) are
+  # unaffected.
+  defp authorize_mutation(headers, config) do
+    with :ok <- reject_cross_origin(headers),
+         :ok <- require_json_content_type(headers) do
+      authorize(headers, config)
+    end
+  end
+
+  defp reject_cross_origin(headers) do
+    case headers["origin"] do
+      origin when is_binary(origin) and origin != "" ->
+        {:error, 403, "cross-origin request not allowed"}
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp require_json_content_type(headers) do
+    media_type =
+      (headers["content-type"] || "")
+      |> String.split(";", parts: 2)
+      |> hd()
+      |> String.trim()
+      |> String.downcase()
+
+    if media_type == "application/json" do
+      :ok
+    else
+      {:error, 415, "content-type must be application/json"}
     end
   end
 

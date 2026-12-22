@@ -367,7 +367,10 @@ migration rules are in [docs/control-api.md](docs/control-api.md).
 When `send_control_port` is non-zero the bridge serves a local HTTP endpoint
 that reuses the running `DCClient`, so it never fights the Delta Chat account
 lock. `GET /health` is unauthenticated; every other route requires
-`send_control_token` when configured.
+`send_control_token` when configured. All `POST` routes also require
+`content-type: application/json` (`415` otherwise) and reject requests
+with an `Origin` header (`403`) — this blocks browser simple-request
+CSRF even when no token is configured.
 
 ```sh
 curl -sS http://127.0.0.1:4567/health

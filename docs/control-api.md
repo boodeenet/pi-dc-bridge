@@ -16,6 +16,17 @@ Missing or wrong credentials return `401` with
 `{"ok": false, "error": "unauthorized"}`. The token is never logged or
 returned in responses.
 
+All `POST` routes (`/inbox/register`, `/inbox/unregister`, `/sessions`,
+`/send`) additionally require `content-type: application/json`
+(parameters such as `; charset=utf-8` are allowed; otherwise `415`) and
+reject any request carrying a non-empty `Origin` header (`403`), before
+token auth is checked. `GET /health` and `GET /inbox` are unaffected.
+Browsers always send `Origin` on cross-origin POSTs and cannot send a
+JSON content-type without a CORS preflight, so these checks prevent
+browser simple-request CSRF even when `send_control_token` is unset;
+non-browser clients (curl, `scripts/control_send.sh`, the pi extension)
+already send JSON content-type and are unaffected.
+
 ## Endpoints
 
 ### `GET /health`
