@@ -1,6 +1,8 @@
 defmodule PiDcBridge.DCClientTest do
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
   alias PiDcBridge.{DCClient, TestHelpers}
 
   setup do
@@ -321,5 +323,154 @@ defmodule PiDcBridge.DCClientTest do
           &(&1["method"] == "delete_chat" and &1["params"] == [1, chat_id])
         )
     end)
+  end
+
+  test "provisions account from account_qr and logs address and contact QR", %{
+    tmp: tmp,
+    log: log
+  } do
+    qr = "DCACCOUNT:https://example.org/#qr-secret-token"
+    preload = qr_preload(tmp)
+    TestHelpers.put_env(%{"FAKE_DC_PRELOAD" => preload})
+
+    cfg =
+      TestHelpers.make_config(tmp, %{
+        "DC_ADDR" => nil,
+        "DC_PASSWORD" => nil,
+        "DC_ACCOUNT_QR" => qr
+      })
+
+    captured =
+      capture_log([level: :info], fn ->
+        {:ok, dc} = TestHelpers.start_dc(cfg)
+        on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
+        send(self(), {:qr_dc, dc})
+        assert DCClient.account_id(dc) == 1
+      end)
+
+    assert_received {:qr_dc, dc}
+    assert Process.alive?(dc)
+
+    TestHelpers.wait_for_log(log, fn entries ->
+      methods = Enum.map(entries, & &1["method"])
+
+      "get_chat_securejoin_qr_code" in methods and "get_next_event" in methods
+    end)
+
+    entries = TestHelpers.log_entries(log)
+    methods = Enum.map(entries, & &1["method"])
+
+    expected_order = [
+      "add_account",
+      "add_transport_from_qr",
+      "get_config",
+      "select_account",
+      "start_io",
+      "get_chat_securejoin_qr_code"
+    ]
+
+    indices = Enum.map(expected_order, fn method -> Enum.find_index(methods, &(&1 == method)) end)
+    assert Enum.all?(indices, &is_integer/1)
+    assert indices == Enum.sort(indices)
+
+    assert Enum.find(entries, &(&1["method"] == "add_transport_from_qr"))["params"] == [1, qr]
+    assert Enum.find(entries, &(&1["method"] == "get_config"))["params"] == [1, "configured_addr"]
+    assert Enum.find(entries, &(&1["method"] == "select_account"))["params"] == [1]
+    assert Enum.find(entries, &(&1["method"] == "start_io"))["params"] == [1]
+
+    assert Enum.find(entries, &(&1["method"] == "get_chat_securejoin_qr_code"))["params"] ==
+             [1, nil]
+
+    refute Enum.any?(entries, &(&1["method"] == "add_or_update_transport"))
+    refute Enum.any?(entries, &(&1["method"] == "import_backup"))
+
+    account_file = Path.join(cfg.data_dir, "account.id")
+    assert File.read!(account_file) |> String.trim() == "1"
+    assert File.stat!(account_file).mode |> Bitwise.band(0o777) == 0o600
+
+    assert captured =~ "deltachat account configured addr=qr-bridge@example.org"
+    assert captured =~ "deltachat account contact securejoin qr=delta://join/contact-qr"
+    refute captured =~ "qr-secret-token"
+  end
+
+  test "account_qr startup succeeds when contact securejoin QR is unavailable", %{
+    tmp: tmp,
+    log: log
+  } do
+    preload = qr_preload(tmp)
+
+    TestHelpers.put_env(%{
+      "FAKE_DC_FAIL_METHODS" => "get_chat_securejoin_qr_code",
+      "FAKE_DC_PRELOAD" => preload
+    })
+
+    cfg =
+      TestHelpers.make_config(tmp, %{
+        "DC_ADDR" => nil,
+        "DC_PASSWORD" => nil,
+        "DC_ACCOUNT_QR" => "DCACCOUNT:https://example.org/#qr-secret-token"
+      })
+
+    captured =
+      capture_log([level: :info], fn ->
+        {:ok, dc} = TestHelpers.start_dc(cfg)
+        on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
+        send(self(), {:qr_dc, dc})
+        assert DCClient.account_id(dc) == 1
+      end)
+
+    assert_received {:qr_dc, dc}
+    assert Process.alive?(dc)
+    assert File.exists?(Path.join(cfg.data_dir, "account.id"))
+
+    assert TestHelpers.wait_for_log(log, fn entries ->
+             Enum.any?(entries, &(&1["method"] == "get_next_event"))
+           end)
+
+    assert captured =~ "deltachat account contact securejoin qr unavailable"
+    refute captured =~ "qr-secret-token"
+    assert Process.alive?(dc)
+  end
+
+  test "account_qr setup failure is token-free and does not persist account.id", %{tmp: tmp} do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "add_transport_from_qr"})
+
+    cfg =
+      TestHelpers.make_config(tmp, %{
+        "DC_ADDR" => nil,
+        "DC_PASSWORD" => nil,
+        "DC_ACCOUNT_QR" => "DCACCOUNT:https://example.org/#qr-secret-token"
+      })
+
+    Process.flag(:trap_exit, true)
+
+    captured =
+      capture_log([level: :info], fn ->
+        {:ok, pid} = TestHelpers.start_dc(cfg)
+        send(self(), {:qr_dc_pid, pid})
+      end)
+
+    assert_received {:qr_dc_pid, pid}
+    assert_receive {:EXIT, ^pid, {:dc_setup_failed, message}}, 3_000
+    assert message =~ "add_transport_from_qr"
+    refute message =~ "qr-secret-token"
+    refute captured =~ "qr-secret-token"
+    refute File.exists?(Path.join(cfg.data_dir, "account.id"))
+  end
+
+  defp qr_preload(tmp) do
+    preload = Path.join(tmp, "qr-preload-#{System.unique_integer([:positive])}.json")
+
+    File.write!(
+      preload,
+      PiDcBridge.Json.encode!(%{
+        "config" => %{
+          "configured_addr" => "qr-bridge@example.org",
+          "contact_qr" => "delta://join/contact-qr"
+        }
+      })
+    )
+
+    preload
   end
 end

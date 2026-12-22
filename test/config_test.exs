@@ -147,6 +147,8 @@ defmodule PiDcBridge.ConfigTest do
     assert msg =~ "missing value for flag --addr"
     assert {:error, msg} = Config.load(["stray"], env)
     assert msg =~ "invalid argument"
+    assert {:error, msg} = Config.load(["--account-qr"], env)
+    assert msg =~ "missing value for flag --account-qr"
   end
 
   test "secrets are redacted in inspect output", %{tmp: tmp} do
@@ -1264,6 +1266,165 @@ defmodule PiDcBridge.ConfigTest do
     refute Config.valid_address?("a@@example.org")
     refute Config.valid_address?("a b@example.org")
     refute Config.valid_address?(nil)
+  end
+
+  test "account_qr satisfies credentials and makes addr optional", %{tmp: tmp} do
+    qr = "DCACCOUNT:https://example.org/#qr-secret-token"
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.delete("DC_ADDR")
+      |> Map.delete("DC_PASSWORD")
+      |> Map.put("DC_ACCOUNT_QR", qr)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.account_qr == qr
+    assert cfg.addr == nil
+
+    for variant <- [
+          "dcaccount:https://example.org/#qr-secret-token",
+          "dcLogin:https://example.org/#qr-secret-token"
+        ] do
+      env2 = Map.put(env, "DC_ACCOUNT_QR", variant)
+      assert {:ok, cfg} = Config.load([], env2)
+      assert cfg.account_qr == variant
+      assert cfg.addr == nil
+    end
+
+    env_with_addr =
+      env
+      |> Map.put("DC_ADDR", "bridge@example.org")
+
+    assert {:ok, cfg} = Config.load([], env_with_addr)
+    assert cfg.account_qr == qr
+    assert cfg.addr == "bridge@example.org"
+  end
+
+  test "account_qr precedence CLI > env > file > default with blank fallthrough", %{tmp: tmp} do
+    assert {:ok, cfg} = Config.load([], TestHelpers.base_env(tmp))
+    assert cfg.account_qr == nil
+
+    config_path = Path.join(tmp, "account-qr.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "account_qr" => "DCACCOUNT:file",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work
+             })
+
+    file_env =
+      TestHelpers.base_env(tmp)
+      |> Map.delete("DC_ADDR")
+      |> Map.delete("DC_PASSWORD")
+      |> Map.delete("DC_ACCOUNT_QR")
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], file_env)
+    assert cfg.account_qr == "DCACCOUNT:file"
+
+    env_env = Map.put(file_env, "DC_ACCOUNT_QR", "DCACCOUNT:env")
+    assert {:ok, cfg} = Config.load([], env_env)
+    assert cfg.account_qr == "DCACCOUNT:env"
+
+    blank_env = Map.put(file_env, "DC_ACCOUNT_QR", "")
+    assert {:ok, cfg} = Config.load([], blank_env)
+    assert cfg.account_qr == "DCACCOUNT:file"
+
+    assert {:ok, cfg} = Config.load(["--account-qr", "DCACCOUNT:cli"], env_env)
+    assert cfg.account_qr == "DCACCOUNT:cli"
+
+    assert {:ok, cfg} = Config.load(["--account-qr=DCACCOUNT:cli2"], env_env)
+    assert cfg.account_qr == "DCACCOUNT:cli2"
+  end
+
+  test "account_qr rejects invalid prefixes without echoing the token", %{tmp: tmp} do
+    base =
+      TestHelpers.base_env(tmp)
+      |> Map.delete("DC_ADDR")
+      |> Map.delete("DC_PASSWORD")
+
+    for bad <- [
+          "https://example.org/#qr-secret-token",
+          "DCACCOUNT",
+          "DCLOGIN"
+        ] do
+      assert {:error, msg} = Config.load([], Map.put(base, "DC_ACCOUNT_QR", bad)),
+             "expected error for #{inspect(bad)}"
+
+      assert msg =~ "invalid account_qr", "for #{bad}: #{msg}"
+      refute msg =~ "qr-secret-token"
+    end
+  end
+
+  test "account_qr cannot be combined with password or backup", %{tmp: tmp} do
+    qr = "DCACCOUNT:https://example.org/#qr-secret-token"
+
+    env = Map.put(TestHelpers.base_env(tmp), "DC_ACCOUNT_QR", qr)
+    assert {:error, msg} = Config.load([], env)
+    assert msg =~ "cannot be combined"
+    refute msg =~ "qr-secret-token"
+
+    backup = Path.join(tmp, "qr-backup.backup")
+    File.write!(backup, "backup")
+
+    env2 =
+      TestHelpers.base_env(tmp)
+      |> Map.delete("DC_PASSWORD")
+      |> Map.put("DC_BACKUP", backup)
+      |> Map.put("DC_ACCOUNT_QR", qr)
+
+    assert {:error, msg} = Config.load([], env2)
+    assert msg =~ "cannot be combined"
+    refute msg =~ "qr-secret-token"
+  end
+
+  test "account_qr is redacted in inspect output", %{tmp: tmp} do
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.delete("DC_ADDR")
+      |> Map.delete("DC_PASSWORD")
+      |> Map.put("DC_ACCOUNT_QR", "DCACCOUNT:https://example.org/#qr-secret-token")
+
+    assert {:ok, cfg} = Config.load([], env)
+    inspected = inspect(cfg)
+    refute inspected =~ "qr-secret-token"
+    assert inspected =~ "***"
+    assert Config.redact(cfg).account_qr == "***"
+  end
+
+  test "legacy dc.account_qr alias is lifted when flat key absent", %{tmp: tmp} do
+    config_path = Path.join(tmp, "legacy-account-qr.json")
+    work = TestHelpers.work_dir(tmp)
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "dc" => %{"account_qr" => "DCACCOUNT:legacy"},
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work
+             })
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.delete("DC_ADDR")
+      |> Map.delete("DC_PASSWORD")
+      |> Map.delete("DC_ACCOUNT_QR")
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.account_qr == "DCACCOUNT:legacy"
+
+    assert :ok =
+             Config.write_file(config_path, %{
+               "dc" => %{"account_qr" => "DCACCOUNT:legacy"},
+               "account_qr" => "DCACCOUNT:flat",
+               "allowlist" => "alice@example.org",
+               "default_cwd" => work
+             })
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.account_qr == "DCACCOUNT:flat"
   end
 
   test "allowlisted_addresses from loaded config excludes numeric entries" do

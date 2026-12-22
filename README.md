@@ -39,9 +39,11 @@ Start the bridge from the directory you want it to live in:
 mix run --no-halt -- --config ~/pi-dc-bridge-config.json
 ```
 
-On first start the bridge creates a Delta Chat account (or imports a backup),
-persists the account id under `data_dir`, and logs
-`deltachat rpc server ready account_id=...`.
+On first start the bridge creates a Delta Chat account, imports a backup, or
+provisions one from a chatmail `DCACCOUNT:`/`DCLOGIN:` QR when `account_qr` is
+set, persists the account id under `data_dir`, logs the configured address
+(token-free), best-effort logs the account contact SecureJoin QR for
+QR-provisioned accounts, and logs `deltachat rpc server ready account_id=...`.
 
 Check that it is up:
 
@@ -68,6 +70,18 @@ imports it with `import_backup` and a nil passphrase, so the backup must be
 unencrypted. The backup contains the full account: database, keys and
 transport credentials. `addr` is still required by config validation.
 
+To provision a new chatmail account from a QR code, use `account_qr` with a
+`DCACCOUNT:` or `DCLOGIN:` value (prefix matched case-insensitively):
+
+```json
+{"account_qr": "DCACCOUNT:https://example.org/#..."}
+```
+
+`addr`, `password` and `backup` are optional with `account_qr`; the bridge
+calls `add_transport_from_qr`, logs the configured address without the QR
+token, then starts the account. `account_qr` cannot be combined with
+`password` or `backup` and is redacted from logs/`inspect` output.
+
 ## Configuration
 
 Precedence: CLI flags > environment variables > JSON config file > defaults.
@@ -79,9 +93,10 @@ output.
 
 | Flag | Env | Config key | Default | Notes |
 | --- | --- | --- | --- | --- |
-| `--addr` | `DC_ADDR` | `addr` | required | Delta Chat email address |
-| `--password` | `DC_PASSWORD` | `password` | | Required unless `--backup` is set |
-| `--backup` | `DC_BACKUP` | `backup` | | Unencrypted Delta Chat backup to import |
+| `--addr` | `DC_ADDR` | `addr` | required | Delta Chat email address; required unless `--account-qr` is set |
+| `--password` | `DC_PASSWORD` | `password` | | Required unless `--backup` or `--account-qr` is set |
+| `--backup` | `DC_BACKUP` | `backup` | | Unencrypted Delta Chat backup to import; cannot be combined with `--account-qr` |
+| `--account-qr` | `DC_ACCOUNT_QR` | `account_qr` | | Chatmail `DCACCOUNT:`/`DCLOGIN:` provisioning QR (case-insensitive prefix); makes `addr` optional; cannot combine with `password` or `backup`; redacted as a secret |
 | `--allowlist` | `DC_ALLOWLIST` | `allowlist` | required | Comma separated addresses or numeric chat ids (`--allow` / `DC_ALLOW` alias) |
 | `--data-dir` | `DATA_DIR` | `data_dir` | `data` | Stores `account.id` and bridge state; created if missing |
 | `--dc-server` | `DC_SERVER` | `dc_server` | `deltachat-rpc-server` | Executable path or name |
@@ -174,9 +189,12 @@ Keep the file mode `0600`; it may contain the password.
 
 ### Validation and precedence notes
 
-Validation fails with specific messages for a missing `addr`, missing
-`password`/`backup`, bad executable/backup/cwd/data paths, an empty allowlist,
-and invalid bind addresses. `log_max_no_bytes` must be `> 0` and
+Validation fails with specific messages for a missing `addr` (unless
+`account_qr` is set), missing `password`/`backup`/`account_qr`, an invalid
+`account_qr` prefix or a combination of `account_qr` with `password` or
+`backup`, bad executable/backup/cwd/data paths, an empty allowlist, and
+invalid bind addresses. Blank and JSON `null` values fall through to the next
+source (CLI > env > file). `log_max_no_bytes` must be `> 0` and
 `log_max_no_files` `>= 0`; `group_ttl_ms` must be a non-negative integer.
 
 `commands` may be a list or a comma/newline string. Entries are lowercased,
@@ -198,7 +216,7 @@ first start or after an expiration.
 
 Legacy Node bridge configs are still accepted for compatibility; this is not
 the format for new configs. The shape
-`dc: {addr, password|backup, send_control_port, send_control_bind, send_control_token}`
+`dc: {addr, password|backup|account_qr, send_control_port, send_control_bind, send_control_token}`
 plus `allow`, `projectCwd`, `piBin`, `piArgs`, `ack`, and `maxReplyChars` is
 lifted to the flat keys above. Flat keys win, legacy `piArgs` are extra args
 after `--mode rpc`, and unknown keys such as `runTimeoutMs` are ignored.
@@ -433,7 +451,8 @@ mix test
 The suite uses fake Delta Chat JSON-RPC and fake pi JSONL servers in
 `test/support/` and covers config validation, DC setup and polling, pi events
 and commands, per-chat isolation and crash restart, progress edits, telemetry,
-metrics, the control endpoints, external routing and group pruning.
+metrics, the control endpoints, external routing, group pruning, and
+chatmail QR account provisioning.
 
 Isolated extension smoke test (fake control API and fake pi, no Delta Chat or
 model needed):
