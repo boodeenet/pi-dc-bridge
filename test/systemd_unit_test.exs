@@ -119,7 +119,7 @@ defmodule PiDcBridge.SystemdUnitTest do
 
     for needle <- [
           # Release build (including the overlay source path for the unit).
-          "MIX_ENV=prod mix release pi_dc_bridge",
+          "MIX_ENV=prod mix release pi_dc_bridge --overwrite",
           "_build/prod/rel/pi_dc_bridge/etc/systemd/system/pi_dc_bridge.service",
           "rel/overlays/etc/systemd/system/pi_dc_bridge.service",
           # Service user/group variables (must match unit User=/Group=).
@@ -239,9 +239,9 @@ defmodule PiDcBridge.SystemdUnitTest do
     # so the manual reference below does not satisfy these checks.
     update = section_between(docs, "## Update")
     assert update =~ "scripts/install-linux.sh"
-    assert update =~ "MIX_ENV=prod mix release pi_dc_bridge"
+    assert update =~ "MIX_ENV=prod mix release pi_dc_bridge --overwrite"
     assert update =~ "--no-start"
-    build_idx = idx(update, "MIX_ENV=prod mix release pi_dc_bridge")
+    build_idx = idx(update, "MIX_ENV=prod mix release pi_dc_bridge --overwrite")
     script_idx = idx(update, "sudo scripts/install-linux.sh")
     assert build_idx < script_idx
     stop_idx = idx(update, "systemctl stop pi_dc_bridge")

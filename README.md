@@ -437,8 +437,11 @@ Exported counters:
 Build the release:
 
 ```sh
-MIX_ENV=prod mix release pi_dc_bridge
+MIX_ENV=prod mix release pi_dc_bridge --overwrite
 ```
+
+(`--overwrite` replaces an existing release directory, so rebuilds are
+idempotent.)
 
 Run it with the service environment:
 
@@ -489,7 +492,8 @@ metrics, the control endpoints, external routing, group pruning, and
 chatmail QR account provisioning.
 
 Isolated extension smoke test (fake control API and fake pi, no Delta Chat or
-model needed):
+model needed). `mix test` runs it and fails if `node` is not on `PATH`;
+set `ALLOW_MISSING_NODE=1` to skip it explicitly on hosts without Node:
 
 ```sh
 node scripts/extension_smoke.mjs

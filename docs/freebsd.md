@@ -9,16 +9,19 @@ configuration and usage.
 Build the release:
 
 ```sh
-MIX_ENV=prod mix release pi_dc_bridge
+MIX_ENV=prod mix release pi_dc_bridge --overwrite
 ```
+
+(`--overwrite` replaces an existing release directory, so rebuilds are
+idempotent.)
 
 The release includes `bin/pi_dc_bridge`, `rel/env.sh.eex` defaults for a named
 node and `RELEASE_COOKIE`, and the rc.d script at
 `_build/prod/rel/pi_dc_bridge/etc/rc.d/pi_dc_bridge` (overlay source:
 `rel/overlays/etc/rc.d/pi_dc_bridge`).
 
-Install it with the idempotent install script (`scripts/freebsd_install.sh`
-is a symlink to the same script):
+Install it with the idempotent install script `scripts/install-freebsd.sh`
+(`scripts/freebsd_install.sh` is a symlink to it):
 
 ```sh
 scripts/install-freebsd.sh [--config config.json] [--release DIR] [--no-start]
