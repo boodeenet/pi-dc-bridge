@@ -9,6 +9,31 @@ other tools send Delta Chat messages through the running connection, and an
 optional pi extension connects interactive pi sessions to Delta Chat chats or
 groups of their own.
 
+## Table of contents
+
+- [Requirements](#requirements)
+- [Quick start](#quick-start)
+  - [Chatmail profiles](#chatmail-profiles)
+- [Configuration](#configuration)
+  - [Core settings](#core-settings)
+  - [Chat and pi behavior](#chat-and-pi-behavior)
+  - [Control API and metrics](#control-api-and-metrics)
+  - [Logging and group pruning](#logging-and-group-pruning)
+  - [External chat routing](#external-chat-routing)
+  - [Example config](#example-config)
+  - [Validation and precedence notes](#validation-and-precedence-notes)
+- [Chat commands](#chat-commands)
+  - [Attachments](#attachments)
+  - [Progress and failures](#progress-and-failures)
+- [External pi sessions](#external-pi-sessions)
+  - [Pi extension (tmux/TUI)](#pi-extension-tmuxtui)
+- [Control API](#control-api)
+- [Metrics](#metrics)
+- [Release and deployment](#release-and-deployment)
+- [Development](#development)
+  - [Tests](#tests)
+  - [Introspection and telemetry](#introspection-and-telemetry)
+
 ## Requirements
 
 - Erlang/OTP 28+ and Elixir 1.19+ (stdlib JSON, no Hex dependencies)

@@ -134,6 +134,7 @@ Out of scope:
 
 ### 2026-12-22
 
+- README table of contents: added a `Table of contents` section after the intro linking all README headings (with GitHub-style anchors).
 - Account QR validation hardening: `parse_account_qr/1` now runs first in `normalize_types/1` so `validate_addr/1`/`validate_account_qr/1`/`validate_credentials/1` only see nil or a trimmed binary, and `validate_account_qr/1` defensively rejects non-string values (`invalid account_qr: expected a string`, token-free) and treats whitespace-only as absent instead of crashing in `String.upcase/1`; regression tests for non-string and whitespace-only file values added.
 - Chatmail QR account provisioning: added `account_qr` config (`--account-qr`/`DC_ACCOUNT_QR`/`account_qr`, blank fallthrough, legacy `dc.account_qr` alias, redacted) with `addr` optional and token-free validation rejecting invalid prefixes and combinations with `password`/`backup`; `DCClient` calls `add_account` + `add_transport_from_qr`, logs `get_config(account_id, "configured_addr")` token-free, starts the account, and best-effort logs the contact SecureJoin QR (`get_chat_securejoin_qr_code(account_id, nil)`) without failing startup; fake DC RPCs, config/DC tests, README config table/Chatmail/validation notes updated.
 - README rework: reorganized into quick start, purpose-grouped config tables, chat commands table, concise external-session/extension and control API sections linking `docs/control-api.md`, plus release/deployment and development sections; deep internals now live only in the linked docs.
