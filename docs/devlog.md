@@ -9,7 +9,23 @@ deployment.
 
 ## Active milestone
 
-### Lazy group provisioning in the pi extension (2026-12-22)
+### TUI-only extension sessions and lazy group default (2026-12-22)
+
+Acceptance criteria:
+
+- The extension only activates in interactive TUI sessions: `ctx.mode` is captured at `session_start` (trimmed/lowercased) and a non-empty string mode other than `tui` (`json`, `print`, `rpc`) makes the extension inert for that session, issuing no `GET /inbox`, no `POST /inbox/register` or `/inbox/unregister`, no `POST /sessions`, no `/send`, no state load/migration/write, and logging one token-free stderr line explaining it is inactive; a missing, blank/whitespace, or non-string `ctx.mode` counts as missing and keeps the previous active behavior, and `tui` is unchanged. An active→inert transition invalidates in-flight polls (no cursor/state write while inert) while late provisioning/registration cleanup from the prior active generation still unregisters.
+- Subagent sessions spawned as `pi --mode json -p --no-session` therefore create no Delta Chat groups and send no notifications.
+- Lazy group provisioning becomes the default in group mode: with no `lazy_group`/`lazyGroup` setting or env value, group mode idles until the first `shouldNotify`-passing notification. Explicit falsy values (`0`/`false`/`no`/`off` env, or file boolean `false`/string falsy values) opt back into eager provisioning at session start; existing precedence, blank/`null` fallthrough, and invalid-value handling stay unchanged.
+- Extension smoke tests cover non-tui modes (`json`, `print`, `rpc`) doing nothing (zero bridge requests, no state file/migration), `tui` and missing-mode active behavior, lazy default on, eager opt-out via env and file, and the existing lazy/eager matrices updated for the new default; README and `docs/control-api.md` document the TUI-only activation, lazy default, and opt-out.
+
+Out of scope:
+
+- A TUI slash command to edit extension configuration.
+- Cleaning up groups already created by earlier subagent sessions.
+
+### Lazy group provisioning in the pi extension (2026-12-22) — superseded default
+
+> Superseded by the TUI-only milestone above: lazy provisioning is now the default (explicit falsy opts back into eager). The "default off" wording in the first criterion below is historical; all other criteria (precedence, blank/`null` fallthrough, invalid handling, idle/first-notify/retry/races) remain in effect.
 
 Acceptance criteria:
 
@@ -86,6 +102,7 @@ Out of scope:
 
 ### 2026-12-22
 
+- TUI-only extension sessions and lazy group default: extension captures `ctx.mode` at `session_start` and is inert for non-empty non-`tui` string modes (`json`/`print`/`rpc` — zero bridge requests, no state load/migration/write, one token-free stderr line; missing/blank/non-string mode stays active, so `pi --mode json -p --no-session` subagents create no groups/notifications; active→inert races invalidate in-flight polls but still unregister late groups/registrations); lazy group provisioning is now the group-mode default with explicit falsy (`0`/`false`/`no`/`off` env, or file boolean/string falsy) opting back into eager provisioning (precedence/blank/`null`/invalid handling unchanged). Smoke tests (Scenario S + updated I3 matrix and eager opt-outs), README and `docs/control-api.md` updated.
 - Lazy group provisioning (opt-in, group mode): `DELTACHAT_BRIDGE_LAZY_GROUP`/`PI_DC_BRIDGE_LAZY_GROUP` env or file `lazy_group`/`lazyGroup` (truthy `1`/`true`/`yes`/`on`, env wins over file, blank/`null` treated as absent with fallthrough, invalid logged+disabled, default off=eager); with no stored group the poll loop idles with no `/sessions`/`/inbox`/`/inbox/register` requests, and the first `shouldNotify`-passing notification provisions/persists/surfaces the invite then sends (failure deduped/redacted, discards that send, provisioning retried on later notifications); concurrent provisioning is single-flight per generation; generation/shutdown guards unregister late groups with no state; stored-group reuse unchanged; smoke tests (Scenario I3) and README/control API docs updated (tradeoff: a never-notifying session has no group to receive messages).
 
 ### 2026-12-21

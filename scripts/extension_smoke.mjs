@@ -37,10 +37,12 @@ const state = {
   inFlightSessions: 0,
   nextGroupChatId: 555,
   lastGroupChatId: null,
+  requests: [],
 };
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
+  state.requests.push({ method: req.method, path: url.pathname });
   const authorized = req.headers.authorization === `Bearer ${TOKEN}`;
 
   if (url.pathname === "/inbox" && req.method === "GET") {
@@ -235,10 +237,12 @@ function createFakePi(ctxOpts = {}) {
     sessionId: "smoke-session-1",
     sessionName: undefined,
     cwd: "/tmp/smoke-project",
+    mode: "tui",
     ...ctxOpts,
   };
 
   const makeCtx = () => ({
+    mode: sessionCtx.mode,
     cwd: sessionCtx.cwd,
     ui: {
       notify(message, kind) {
@@ -494,6 +498,7 @@ function resetServer(epoch, messages = [], opts = {}) {
   state.registerDelayMs = 0;
   state.inFlightRegister = 0;
   state.sessionCreations.length = 0;
+  state.requests.length = 0;
   state.failSessions = false;
   state.failSessionsWithToken = false;
   state.sessionJoinQr = null;
@@ -1165,7 +1170,7 @@ async function main() {
     // ---------------------------------------------------------------------
     {
       const attemptName = async (label, { envOverrides = {}, sessionContext } = {}) => {
-        setEnv(baseUrl, { chatId: null, ...envOverrides });
+        setEnv(baseUrl, { chatId: null, lazyGroup: "0", ...envOverrides });
         resetServer(`epoch-group-${label}`, []);
         const fake = createFakePi(sessionContext);
         mod.default(fake.pi);
@@ -1229,7 +1234,7 @@ async function main() {
       // state stores group + cursor, mode 0600, no token.
       {
         const sp = freshStatePath("group");
-        setEnv(baseUrl, { chatId: null, statePath: sp });
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
         resetServer("epoch-group-full", [
           { seq: 1, msg_id: 3001, text: "group hello", sender: "alice@example.org" },
         ]);
@@ -1274,7 +1279,7 @@ async function main() {
           { seq: 1, msg_id: 3001, text: "group hello", sender: "alice@example.org" },
           { seq: 2, msg_id: 3002, text: "group second", sender: "alice@example.org" },
         ];
-        setEnv(baseUrl, { chatId: null, statePath: sp });
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
         const fake2 = createFakePi({ sessionId: "grp-full", sessionName: "Full Group" });
         mod.default(fake2.pi);
         await fake2.emit("session_start");
@@ -1300,7 +1305,7 @@ async function main() {
       // and is not re-surfaced when the stored group is reused.
       {
         const sp = freshStatePath("group-joinqr");
-        setEnv(baseUrl, { chatId: null, statePath: sp });
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
         resetServer("epoch-group-joinqr", [
           { seq: 1, msg_id: 3051, text: "joinqr hello", sender: "alice@example.org" },
         ]);
@@ -1339,7 +1344,7 @@ async function main() {
           { seq: 1, msg_id: 3051, text: "joinqr hello", sender: "alice@example.org" },
           { seq: 2, msg_id: 3052, text: "joinqr second", sender: "alice@example.org" },
         ];
-        setEnv(baseUrl, { chatId: null, statePath: sp });
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
         const fake2 = createFakePi({ sessionId: "grp-joinqr", sessionName: "Invite Group" });
         mod.default(fake2.pi);
         const before2 = stderrLines.length;
@@ -1358,7 +1363,7 @@ async function main() {
       // Provisioning failure: logged (redacted), no poll of undefined target, retries.
       {
         const sp = freshStatePath("group-fail");
-        setEnv(baseUrl, { chatId: null, statePath: sp });
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
         resetServer("epoch-group-fail", [
           { seq: 1, msg_id: 3101, text: "after provision", sender: "alice@example.org" },
         ]);
@@ -1382,7 +1387,7 @@ async function main() {
       // Shutdown during provisioning: group not used/registered after response.
       {
         const sp = freshStatePath("group-shutdown");
-        setEnv(baseUrl, { chatId: null, statePath: sp });
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
         resetServer("epoch-group-shutdown", []);
         state.sessionDelayMs = 300;
         const fake = createFakePi({ sessionId: "grp-shutdown", sessionName: "Slow Group" });
@@ -1459,9 +1464,9 @@ async function main() {
     }
 
     // ---------------------------------------------------------------------
-    // Scenario I3: lazy group provisioning (opt-in): idle poll, first-
+    // Scenario I3: lazy group provisioning (default-on): idle poll, first-
     // notify provisioning, failure dedupe/retry, shutdown/reload races,
-    // stored-group reuse, config parsing/precedence, eager default
+    // stored-group reuse, config parsing/precedence, lazy default
     // ---------------------------------------------------------------------
     {
       const lazyNotify = async (fake, text) => {
@@ -1506,7 +1511,7 @@ async function main() {
       }
       for (const v of ["0", "false", "no", "off"]) {
         const r = await classifyLazy(`falsy-${v}`, { lazyGroup: v, notify: "high" });
-        assert.equal(r.creations, 1, `falsy env ${v} must keep eager provisioning`);
+        assert.equal(r.creations, 1, `falsy env ${v} must opt back into eager provisioning`);
         assert.equal(r.warnings.length, 0);
       }
       for (const key of ["lazy_group", "lazyGroup"]) {
@@ -1554,7 +1559,8 @@ async function main() {
           notify: "high",
           configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: "   " }),
         });
-        assert.equal(r.creations, 1, "blank file lazy_group must be treated as absent (eager)");
+        assert.equal(r.lazy, true, "blank file lazy_group is absent -> lazy default");
+        assert.equal(r.creations, 0, "blank file lazy_group is absent -> lazy default");
         assert.equal(r.warnings.length, 0, "blank file lazy_group must not log invalid warning");
       }
       {
@@ -1563,7 +1569,7 @@ async function main() {
             notify: "high",
             configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, [key]: false }),
           });
-          assert.equal(r.creations, 1, `file ${key}: false must keep eager provisioning`);
+          assert.equal(r.creations, 1, `file ${key}: false must opt back into eager provisioning`);
           assert.equal(r.warnings.length, 0, `file ${key}: false is valid falsy, no warning`);
         }
         const rt = await classifyLazy("filestrtruthy", {
@@ -1576,7 +1582,7 @@ async function main() {
           notify: "high",
           configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazyGroup: "off" }),
         });
-        assert.equal(rf.creations, 1, "file lazyGroup: 'off' (string falsy) must keep eager provisioning");
+        assert.equal(rf.creations, 1, "file lazyGroup: 'off' (string falsy) must opt back into eager provisioning");
         assert.equal(rf.warnings.length, 0);
       }
       {
@@ -1596,7 +1602,8 @@ async function main() {
           notify: "high",
           configPath: writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25, lazy_group: null }),
         });
-        assert.equal(rn2.creations, 1, "null-only file lazy_group is absent and must keep eager provisioning");
+        assert.equal(rn2.lazy, true, "null-only file lazy_group is absent -> lazy default");
+        assert.equal(rn2.creations, 0, "null-only file lazy_group is absent -> lazy default");
         assert.equal(rn2.warnings.length, 0, "null file lazy_group is absent, no warning");
         const rnum = await classifyLazy("filenumeric", {
           notify: "high",
@@ -1630,14 +1637,14 @@ async function main() {
       }
       {
         const r = await classifyLazy("default", { notify: "high" });
-        assert.equal(r.creations, 1, "default (no env/file) must keep eager provisioning");
+        assert.equal(r.lazy, true, "default (no env/file) must be lazy");
       }
 
       // Lazy poll idling + first-notify provisioning/send/invite/persist/reuse.
       const lazyStatePath = freshStatePath("lazy-first");
       let lazyChatId;
       {
-        setEnv(baseUrl, { chatId: null, statePath: lazyStatePath, lazyGroup: "1", notify: "high" });
+        setEnv(baseUrl, { chatId: null, statePath: lazyStatePath, notify: "high" });
         resetServer("epoch-lazy-first", [
           { seq: 1, msg_id: 3601, text: "lazy hello", sender: "alice@example.org" },
         ]);
@@ -1945,7 +1952,7 @@ async function main() {
         const agentDir = path.join(home, ".pi", "agent");
         const stateFile = path.join(agentDir, "deltachat-bridge-state.json");
         const runGroup = async (sessionId, epoch, label, seq = 1) => {
-          setEnv(baseUrl, { chatId: null });
+          setEnv(baseUrl, { chatId: null, lazyGroup: "0" });
           delete process.env.DELTACHAT_BRIDGE_STATE;
           delete process.env.PI_DC_BRIDGE_STATE;
           process.env.HOME = home;
@@ -2160,7 +2167,7 @@ async function main() {
 
         // Second new pi session: its own newly created group, first
         // session's entry preserved in the same v3 file.
-        setEnv(baseUrl, { chatId: null });
+        setEnv(baseUrl, { chatId: null, lazyGroup: "0" });
         delete process.env.DELTACHAT_BRIDGE_STATE;
         delete process.env.PI_DC_BRIDGE_STATE;
         process.env.HOME = home;
@@ -2279,7 +2286,7 @@ async function main() {
 
         // No reimport on a later load: deleted siblings stay deleted and
         // the imported entries survive a fresh session's writes.
-        setEnv(baseUrl, { chatId: null });
+        setEnv(baseUrl, { chatId: null, lazyGroup: "0" });
         delete process.env.DELTACHAT_BRIDGE_STATE;
         delete process.env.PI_DC_BRIDGE_STATE;
         process.env.HOME = home;
@@ -2466,7 +2473,7 @@ async function main() {
           ageMs: 60000,
         });
         const ownerBefore = fs.readFileSync(path.join(lockPath, "owner"), "utf8");
-        setEnv(baseUrl, { chatId: null, statePath: sp });
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
         resetServer("epoch-lock-live-old", [
           { seq: 1, msg_id: 2503, text: "must not inject under foreign lock", sender: "alice@example.org" },
         ]);
@@ -2520,7 +2527,7 @@ async function main() {
           JSON.stringify({ version: 2, targets: { group: siblingGroup }, group: siblingGroup })
         );
         const runExplicit = async (sessionId, epoch, label) => {
-          setEnv(baseUrl, { chatId: null, statePath: sp });
+          setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
           resetServer(epoch, [
             { seq: 1, msg_id: 2601, text: `${label} hello`, sender: "alice@example.org" },
           ]);
@@ -2573,7 +2580,7 @@ async function main() {
       fs.writeFileSync(sp, sentinel, { mode: 0o600 });
       const lockPath = writeLockDir(sp, { pid: process.pid, nonce: "boundedprovnonce" });
       const ownerBefore = fs.readFileSync(path.join(lockPath, "owner"), "utf8");
-      setEnv(baseUrl, { chatId: null, statePath: sp });
+      setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
       resetServer("epoch-lock-bounded-prov", [
         { seq: 1, msg_id: 2701, text: "bounded provision hello", sender: "alice@example.org" },
       ]);
@@ -2606,7 +2613,7 @@ async function main() {
     {
       const sp = freshStatePath("proto-keys");
       const runId = async (sessionId, epoch, label, seq = 1) => {
-        setEnv(baseUrl, { chatId: null, statePath: sp });
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
         resetServer(epoch, [
           { seq, msg_id: 2800 + seq, text: `${label} hello`, sender: "alice@example.org" },
         ]);
@@ -2865,7 +2872,7 @@ async function main() {
     // ---------------------------------------------------------------------
     {
       const sp = freshStatePath("reload-race");
-      setEnv(baseUrl, { chatId: null, statePath: sp });
+      setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
       resetServer("epoch-race-reload", [
         { seq: 1, msg_id: 3501, text: "race new hello", sender: "alice@example.org" },
       ]);
@@ -2904,6 +2911,268 @@ async function main() {
       );
       await fake.emit("session_shutdown", {});
       assertNoLockOrTmpLeftovers(sp, "reload race state");
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario S: TUI-only sessions — present non-tui modes are inert
+    // (zero bridge requests, no state load/migration/write, one
+    // token-free stderr line); tui and missing mode stay active
+    // ---------------------------------------------------------------------
+    {
+      const assertNoBridgeRequests = (label) => {
+        assert.equal(state.requests.length, 0, `${label}: no bridge requests`);
+        assert.equal(state.inboxRequests.length, 0, `${label}: no GET /inbox`);
+        assert.equal(state.inboxQueries.length, 0, `${label}: no inbox queries`);
+        assert.equal(state.registrations.length, 0, `${label}: no register`);
+        assert.equal(state.unregistrations.length, 0, `${label}: no unregister`);
+        assert.equal(state.sessionCreations.length, 0, `${label}: no POST /sessions`);
+        assert.equal(state.sends.length, 0, `${label}: no /send`);
+      };
+      const assertOneInactiveLine = (label, before) => {
+        const added = stderrLines.slice(before);
+        assert.equal(added.length, 1, `${label}: exactly one stderr line`);
+        const inactive = added.filter((l) => /inactive/i.test(l));
+        assert.equal(inactive.length, 1, `${label}: exactly one inactive line`);
+        assert.ok(!inactive[0].includes(TOKEN), `${label}: inactive line must not leak token`);
+      };
+
+      for (const mode of ["json", "print", "rpc"]) {
+        const sp = freshStatePath(`mode-${mode}`);
+        setEnv(baseUrl, { chatId: null, lazyGroup: "0", statePath: sp });
+        resetServer(`epoch-mode-${mode}`, [
+          { seq: 1, msg_id: 3901, text: `mode ${mode} question`, sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: `mode-${mode}`, sessionName: "Mode", mode });
+        mod.default(fake.pi);
+        const before = stderrLines.length;
+        await fake.emit("session_start");
+        await sleep(120);
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: `mode ${mode} reply` }] },
+        });
+        await fake.emit("agent_settled", {});
+        await fake.emit("session_shutdown", {});
+        assertNoBridgeRequests(mode);
+        assert.equal(fake.injections.length, 0, `${mode}: no injections while inert`);
+        assert.equal(fs.existsSync(sp), false, `${mode}: no state file while inert`);
+        assertOneInactiveLine(mode, before);
+      }
+
+      // Inert sessions must not load/migrate/write legacy state.
+      {
+        const home = freshHomeDir("mode-migrate");
+        const prevHome = process.env.HOME;
+        const agentDir = path.join(home, ".pi", "agent");
+        fs.mkdirSync(agentDir, { recursive: true });
+        const legacyPath = path.join(agentDir, "deltachat-bridge-state.json");
+        const legacyContent = JSON.stringify({
+          version: 1,
+          targets: {
+            [`chat_id:${CHAT_ID}|work`]: { epoch: "epoch-mode-migrate", after: 1 },
+          },
+        });
+        fs.writeFileSync(legacyPath, legacyContent);
+        try {
+          setEnv(baseUrl);
+          delete process.env.DELTACHAT_BRIDGE_STATE;
+          delete process.env.PI_DC_BRIDGE_STATE;
+          process.env.HOME = home;
+          resetServer("epoch-mode-migrate", [
+            { seq: 2, msg_id: 3902, text: "mode migrate question", sender: "alice@example.org" },
+          ]);
+          const fake = createFakePi({ sessionId: "mode-migrate", mode: "json" });
+          mod.default(fake.pi);
+          const before = stderrLines.length;
+          await fake.emit("session_start");
+          await sleep(60);
+          await fake.emit("session_shutdown", {});
+          assertNoBridgeRequests("mode-migrate");
+          assert.equal(fs.readFileSync(legacyPath, "utf8"), legacyContent, "mode-migrate: legacy file byte-unchanged");
+          assert.equal(fs.existsSync(`${legacyPath}.migrated`), false, "mode-migrate: no .migrated file");
+          assertNoLockOrTmpLeftovers(legacyPath, "mode-migrate state");
+          assertOneInactiveLine("mode-migrate", before);
+        } finally {
+          if (prevHome === undefined) delete process.env.HOME;
+          else process.env.HOME = prevHome;
+        }
+      }
+
+      // Active control: mode "tui" polls, injects, sends, unregisters.
+      {
+        const before = stderrLines.length;
+        const r = await exerciseTarget(mod, baseUrl, {
+          label: "mode tui active",
+          epoch: "epoch-mode-tui",
+          sessionContext: { sessionId: "mode-tui", sessionName: "Mode Tui", mode: "tui" },
+        });
+        assert.equal(r.sends.length, 1, "tui: reply sent");
+        assert.equal(r.unregistrations.length, 1, "tui: unregistered on shutdown");
+        assert.ok(!stderrLines.slice(before).some((l) => /inactive/i.test(l)), "tui: no inactive line");
+      }
+
+      // Active control: missing ctx.mode keeps legacy active behavior.
+      {
+        const before = stderrLines.length;
+        const r = await exerciseTarget(mod, baseUrl, {
+          label: "mode missing active",
+          epoch: "epoch-mode-missing",
+          sessionContext: { sessionId: "mode-missing", sessionName: "Mode Missing", mode: undefined },
+        });
+        assert.equal(r.sends.length, 1, "missing mode: reply sent");
+        assert.equal(r.unregistrations.length, 1, "missing mode: unregistered on shutdown");
+        assert.ok(!stderrLines.slice(before).some((l) => /inactive/i.test(l)), "missing mode: no inactive line");
+      }
+
+      // Case/whitespace normalization: "JSON"/" Json " are inert, as
+      // with their lowercase forms.
+      for (const [idx, mode] of ["JSON", " Json "].entries()) {
+        const sp = freshStatePath(`mode-case-${idx}`);
+        setEnv(baseUrl, { chatId: null, lazyGroup: "0", statePath: sp });
+        resetServer(`epoch-mode-case-${idx}`, [
+          { seq: 1, msg_id: 3903, text: `mode case ${idx} question`, sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: `mode-case-${idx}`, sessionName: "Mode", mode });
+        mod.default(fake.pi);
+        const before = stderrLines.length;
+        await fake.emit("session_start");
+        await sleep(120);
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: `mode case ${idx} reply` }] },
+        });
+        await fake.emit("agent_settled", {});
+        await fake.emit("session_shutdown", {});
+        assertNoBridgeRequests(`mode ${JSON.stringify(mode)}`);
+        assert.equal(fake.injections.length, 0, `mode ${JSON.stringify(mode)}: no injections while inert`);
+        assert.equal(fs.existsSync(sp), false, `mode ${JSON.stringify(mode)}: no state file while inert`);
+        assertOneInactiveLine(`mode ${JSON.stringify(mode)}`, before);
+      }
+
+      // Blank/whitespace and non-string modes count as missing
+      // (normalizedSessionMode returns undefined), so they stay active;
+      // a padded/upper-case " TUI " normalizes to tui and is active too.
+      for (const [idx, mode] of ["", "   ", null, 123, " TUI "].entries()) {
+        const before = stderrLines.length;
+        const r = await exerciseTarget(mod, baseUrl, {
+          label: `mode blank-or-other ${idx}`,
+          epoch: `epoch-mode-blank-${idx}`,
+          sessionContext: { sessionId: `mode-blank-${idx}`, sessionName: "Mode Blank", mode },
+        });
+        assert.equal(r.sends.length, 1, `mode ${JSON.stringify(mode)}: treated as missing/tui, reply sent`);
+        assert.equal(r.unregistrations.length, 1, `mode ${JSON.stringify(mode)}: unregistered on shutdown`);
+        assert.ok(!stderrLines.slice(before).some((l) => /inactive/i.test(l)), `mode ${JSON.stringify(mode)}: no inactive line`);
+      }
+
+      // agent_settled defense in depth: a non-tui ctx.mode on the handler
+      // itself suppresses the send even if session_start said tui.
+      {
+        setEnv(baseUrl, { notify: "high" });
+        resetServer("epoch-mode-settled-ctx", [
+          { seq: 1, msg_id: 3904, text: "settled ctx question", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "mode-settled-ctx", sessionName: "Mode Settled" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => fake.injections.some((i) => i.text === "settled ctx question"), "settled-ctx injection");
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "settled ctx reply" }] },
+        });
+        const jsonCtx = fake.makeCtx();
+        jsonCtx.mode = "json";
+        await fake.emit("agent_settled", {}, jsonCtx);
+        await sleep(90);
+        assert.equal(state.sends.length, 0, "agent_settled with json ctx.mode must not send");
+        await fake.emit("agent_settled", {});
+        await waitFor(() => state.sends.length === 1, "settled-ctx normal send");
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Active->inert during injection: the in-flight poll finishing
+      // sendUserMessage after the transition must not advance/persist
+      // the cursor (no state file while inert). Regression: the inert
+      // branch previously left lastStartedGeneration matching the old
+      // poll, taking the shutdown-only advance path.
+      {
+        const sp = freshStatePath("mode-active-inert-inject");
+        setEnv(baseUrl, { statePath: sp });
+        resetServer("epoch-mode-active-inert-inject", [
+          { seq: 1, msg_id: 3905, text: "inject across inert transition", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "mode-active-inert-inject", sessionName: "Mode Race" });
+        fake.setInjectionDelayMs(300);
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injectionStarts.some((i) => i.text === "inject across inert transition"),
+          "injection started before inert transition"
+        );
+        assert.equal(fs.existsSync(sp), false, "no state written before the inert transition");
+        const registrationsBefore = state.registrations.length;
+        fake.setSessionContext({ mode: "json" });
+        await fake.emit("session_start");
+        await waitFor(() => fake.injections.length === 1, "injection completed across inert transition");
+        await sleep(150);
+        assert.equal(fs.existsSync(sp), false, "in-flight poll must not persist state after active->inert transition");
+        assert.equal(state.registrations.length, registrationsBefore, "in-flight poll must not register after inert transition");
+        assert.equal(state.unregistrations.length, 0, "inert transition itself must not unregister");
+        fake.setInjectionDelayMs(0);
+        await fake.emit("session_shutdown", {});
+        assert.equal(fs.existsSync(sp), false, "inert shutdown must not write state for the raced poll");
+      }
+
+      // Active->inert during in-flight provisioning (POST /sessions):
+      // the late-arriving group from the prior active generation must
+      // still be unregistered (not suppressed by inertness) and no
+      // state written.
+      {
+        const sp = freshStatePath("mode-active-inert-provision");
+        setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
+        resetServer("epoch-mode-active-inert-provision", []);
+        state.sessionDelayMs = 400;
+        const fake = createFakePi({ sessionId: "mode-active-inert-provision", sessionName: "Mode Provision" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => state.inFlightSessions >= 1, "provisioning in flight before inert transition");
+        fake.setSessionContext({ mode: "json" });
+        await fake.emit("session_start");
+        await waitFor(() => state.unregistrations.length >= 1, "orphaned group unregistered after inert transition");
+        state.sessionDelayMs = 0;
+        assert.equal(state.sessionCreations.length, 1, "only the prior active provisioning request was made");
+        assert.deepEqual(state.unregistrations, [{ chat_id: state.lastGroupChatId }], "late group from prior active generation must be unregistered after inert transition");
+        assert.equal(state.inboxQueries.length, 0, "no inbox poll after inert transition");
+        assert.equal(state.registrations.length, 0, "no registration for the orphaned group");
+        assert.equal(state.sends.length, 0, "no send after inert transition");
+        assert.equal(fs.existsSync(sp), false, "no state written for the orphaned group");
+        await fake.emit("session_shutdown", {});
+        await sleep(60);
+        assert.equal(state.unregistrations.length, 1, "inert shutdown must not add another unregister");
+      }
+
+      // Active->inert during in-flight registration (POST
+      // /inbox/register): the late registration from the prior active
+      // generation must still be unregistered.
+      {
+        const sp = freshStatePath("mode-active-inert-register");
+        setEnv(baseUrl, { statePath: sp });
+        resetServer("epoch-mode-active-inert-register", []);
+        state.registerDelayMs = 300;
+        const fake = createFakePi({ sessionId: "mode-active-inert-register", sessionName: "Mode Register" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => state.inFlightRegister >= 1, "register in flight before inert transition");
+        fake.setSessionContext({ mode: "json" });
+        await fake.emit("session_start");
+        await waitFor(() => state.unregistrations.length >= 1, "late registration unregistered after inert transition");
+        state.registerDelayMs = 0;
+        assert.deepEqual(state.registrations, [{ chat_id: CHAT_ID }]);
+        assert.deepEqual(state.unregistrations, [{ chat_id: CHAT_ID }], "late registration from prior active generation must be unregistered after inert transition");
+        await fake.emit("session_shutdown", {});
+        await sleep(60);
+        assert.equal(state.unregistrations.length, 1, "inert shutdown must not add another unregister");
+        assert.equal(fs.existsSync(sp), false, "no state written while inert");
+      }
     }
 
     assert.ok(

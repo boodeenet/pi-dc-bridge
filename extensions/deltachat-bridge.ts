@@ -38,9 +38,10 @@ type BridgeConfig = {
   // target is configured the extension provisions/reuses a group via
   // POST /sessions using this name if set.
   groupName?: string;
-  // Opt-in lazy group provisioning in group mode: when true and no stored
-  // group exists, polling idles and the first notification passing
-  // shouldNotify provisions the group before sending.
+  // Lazy group provisioning in group mode (default on): when true and no
+  // stored group exists, polling idles and the first notification passing
+  // shouldNotify provisions the group before sending. Explicit falsy
+  // opts back into eager provisioning at session start.
   lazyGroup: boolean;
   pollMs: number;
   notify: NotifyLevel;
@@ -878,6 +879,16 @@ function parsePositiveInt(value: unknown): number | undefined {
   return undefined;
 }
 
+function normalizedSessionMode(mode: unknown): string | undefined {
+  return typeof mode === "string" && mode.trim() !== ""
+    ? mode.trim().toLowerCase()
+    : undefined;
+}
+
+function isInertSessionMode(mode: string | undefined): boolean {
+  return mode !== undefined && mode !== "tui";
+}
+
 function parseLazyGroup(value: unknown): boolean | undefined {
   if (typeof value === "boolean") return value;
   if (typeof value !== "string") return undefined;
@@ -1013,16 +1024,18 @@ function loadConfig(): BridgeConfig | null {
     }
   }
 
-  // Opt-in lazy group provisioning: env wins over file (an invalid env
-  // value disables it and is logged, never falling through to the file).
-  // Blank (and null) values are treated as absent: firstEnv skips blank
-  // env values, and a blank/null file key falls through to the next file
-  // alias. The first present file alias wins; if it is invalid (including
-  // non-string/non-boolean values such as numbers), it is logged and
-  // disables lazy provisioning without falling through. The warning is
-  // emitted on every loadConfig (each session_start) and never echoes the
-  // raw value or the token. Default false keeps eager behavior.
-  let lazyGroup = false;
+  // Lazy group provisioning is the default in group mode: env wins over
+  // file (an invalid env value disables it and is logged, never falling
+  // through to the file). Blank (and null) values are treated as absent:
+  // firstEnv skips blank env values, and a blank/null file key falls
+  // through to the next file alias. The first present file alias wins;
+  // if it is invalid (including non-string/non-boolean values such as
+  // numbers), it is logged and disables lazy provisioning (-> eager)
+  // without falling through. The warning is emitted on every loadConfig
+  // (each session_start) and never echoes the raw value or the token.
+  // Explicit falsy (0/false/no/off env or file false) opts into eager;
+  // absent/blank/null leave the default true.
+  let lazyGroup = true;
   const lazyEnv = firstEnv(LAZY_GROUP_ENV_NAMES);
   if (lazyEnv !== undefined) {
     const parsed = parseLazyGroup(lazyEnv);
@@ -1196,6 +1209,14 @@ export default function (pi: ExtensionAPI) {
   // overwriting groupChatId, which would leak an orphan group.
   let groupProvisionPromise: Promise<boolean> | null = null;
   let groupProvisionGeneration: number | null = null;
+  let sessionMode: string | undefined;
+  let sessionInert = false;
+  // Generation at which the current inert session started (null while
+  // active). Late cleanup for requests from an earlier (active)
+  // generation must still run after an active->inert transition, while
+  // requests originating in the inert generation itself (defensively
+  // unreachable: inert handlers never start any) must not.
+  let inertGeneration: number | null = null;
   // Latest session_start ctx, kept only so group creation (which happens
   // asynchronously on the first poll tick) can call ctx.ui.notify defensively.
   let sessionContext: any = undefined;
@@ -1349,6 +1370,7 @@ export default function (pi: ExtensionAPI) {
       );
       const chatId = parsePositiveInt(response?.chat_id);
       if (!isCurrentGeneration(gen) || stopped) {
+        if (sessionInert && inertGeneration !== null && gen >= inertGeneration) return false;
         // Shutdown raced provisioning: the bridge already registered the
         // new group inbox-side, so unregister the returned chat_id before
         // returning (no state file is written for the orphaned group).
@@ -1423,6 +1445,7 @@ export default function (pi: ExtensionAPI) {
         "register"
       );
       if (!isCurrentGeneration(gen) || stopped) {
+        if (sessionInert && inertGeneration !== null && gen >= inertGeneration) return;
         // Shutdown/reload raced this registration: the server may now
         // hold a registration whose response landed after the old
         // session stopped (and already unregistered). Undo the
@@ -1591,7 +1614,7 @@ export default function (pi: ExtensionAPI) {
             advanceCursor(seq);
             lastInjectError = null;
             runExternal = true;
-          } else if (gen === lastStartedGeneration && activeGeneration === null) {
+          } else if (gen === lastStartedGeneration && activeGeneration === null && !sessionInert) {
             // Only shutdown intervened (no new session started): the
             // session globals still belong to this poll's session, so
             // advancing/persisting its own cursor here is safe and
@@ -1721,6 +1744,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   const captureSessionContext = (ctx: any, event?: any): void => {
+    sessionMode = normalizedSessionMode(ctx?.mode);
     if (ctx && typeof ctx === "object") sessionContext = ctx;
     const sm = ctx?.sessionManager ?? event?.sessionManager;
     const ev = event && typeof event === "object" ? event : {};
@@ -1773,26 +1797,54 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (event: any, ctx: any) => {
     captureSessionContext(ctx, event);
+    if (isInertSessionMode(sessionMode)) {
+      sessionInert = true;
+      config = null;
+      stopped = true;
+      polling = false;
+      activeGeneration = null;
+      pollGeneration++;
+      // Invalidate any in-flight poll from a prior active session:
+      // lastStartedGeneration must no longer match it, otherwise its
+      // post-injection cursor advance would persist state while inert
+      // (that advance is for the shutdown-only case, not a new session).
+      lastStartedGeneration = pollGeneration;
+      inertGeneration = pollGeneration;
+      if (timer) { clearInterval(timer); timer = null; }
+      process.stderr.write(
+        "[deltachat-bridge] inactive: extension only runs in interactive TUI sessions; skipping this session\n"
+      );
+      return;
+    }
+    sessionInert = false;
+    inertGeneration = null;
     startPolling();
   });
 
   pi.on("session_shutdown", async () => {
     stopPolling();
-    const cfg = config;
-    if (cfg) await unregisterExternal(cfg);
+    if (!sessionInert) {
+      const cfg = config;
+      if (cfg) await unregisterExternal(cfg);
+    }
   });
 
   pi.on("agent_start", async () => {
+    if (sessionInert) return;
     if (runStartedAt === null) runStartedAt = Date.now();
   });
 
   pi.on("message_end", async (event: any) => {
+    if (sessionInert) return;
     const message = event?.message;
     if (!message || message.role !== "assistant") return;
     latestAssistantText = extractAssistantText(message.content);
   });
 
-  pi.on("agent_settled", async () => {
+  pi.on("agent_settled", async (_event: any, ctx: any) => {
+    // Defense in depth: also honor a non-tui ctx.mode on this handler
+    // in case agent_settled arrives without a preceding session_start.
+    if (sessionInert || isInertSessionMode(normalizedSessionMode(ctx?.mode))) return;
     const gen = pollGeneration;
     const text = latestAssistantText.trim();
     const startedAt = runStartedAt;
