@@ -699,8 +699,8 @@ reimport, the directory-lock protocol (fresh empty-owner grace, live-pid
 locks never stolen on age, dead-pid stale recovery, bounded timeout with
 no save/clobber even when provisioning succeeds, foreign-nonce release
 ownership, atomic-temp cleanup/mode, no lock/temp leftovers normally), and
-that the token never appears in stderr. `mix test` also runs it when `node`
-is on `PATH`.
+that the token never appears in stderr. `mix test` runs it and fails when
+`node` is not on `PATH`; set `ALLOW_MISSING_NODE=1` to skip explicitly.
 
 ### Manual live check (tmux)
 
