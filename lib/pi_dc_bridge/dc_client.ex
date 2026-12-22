@@ -332,9 +332,83 @@ defmodule PiDcBridge.DCClient do
         state
       end
 
+    state =
+      if present?(config.account_qr) do
+        configure_from_qr(state, account_id)
+      else
+        state
+      end
+
     state = select_and_start(state, account_id)
     write_account_id(account_file, account_id)
+
+    state =
+      if present?(config.account_qr) do
+        log_account_contact_qr(state, account_id)
+      else
+        state
+      end
+
     {account_id, state}
+  end
+
+  defp configure_from_qr(state, account_id) do
+    qr = state.config.account_qr |> String.trim()
+
+    state =
+      case raw_call(state, "add_transport_from_qr", [account_id, qr]) do
+        {{:ok, _result}, state} -> state
+        {{:error, reason}, _state} -> raise rpc_failure_message("add_transport_from_qr", reason)
+      end
+
+    {configured_addr, state} =
+      case raw_call(state, "get_config", [account_id, "configured_addr"]) do
+        {{:ok, result}, state} -> {result, state}
+        {{:error, reason}, _state} -> raise rpc_failure_message("get_config", reason)
+      end
+
+    addr =
+      cond do
+        is_binary(configured_addr) and String.trim(configured_addr) != "" ->
+          String.trim(configured_addr)
+
+        present?(state.config.addr) ->
+          String.trim(state.config.addr)
+
+        true ->
+          "unknown"
+      end
+
+    Logger.info("deltachat account configured addr=#{addr}")
+    state
+  end
+
+  defp log_account_contact_qr(state, account_id) do
+    case raw_call(state, "get_chat_securejoin_qr_code", [account_id, nil]) do
+      {{:ok, qr}, state} when is_binary(qr) and qr != "" ->
+        Logger.info("deltachat account contact securejoin qr=#{qr}")
+        state
+
+      {{:ok, _other}, state} ->
+        Logger.warning("deltachat account contact securejoin qr unavailable")
+        state
+
+      {{:error, _reason}, state} ->
+        Logger.warning("deltachat account contact securejoin qr unavailable")
+        state
+    end
+  end
+
+  defp rpc_failure_message(method, {:rpc_error, code, _message}) when is_integer(code) do
+    "deltachat #{method} failed (rpc_error code=#{code})"
+  end
+
+  defp rpc_failure_message(method, {:rpc_error, code}) when is_integer(code) do
+    "deltachat #{method} failed (rpc_error code=#{code})"
+  end
+
+  defp rpc_failure_message(method, _reason) do
+    "deltachat #{method} failed"
   end
 
   defp select_and_start(state, account_id) do
