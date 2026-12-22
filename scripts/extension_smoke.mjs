@@ -8,6 +8,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { spawnSync } from "node:child_process";
 
 const TOKEN = "smoke-secret-token";
 const CHAT_ID = 42;
@@ -324,6 +325,11 @@ function deleteStateFile(p) {
     // ignore missing/already-cleaned files
   }
   try {
+    fs.unlinkSync(`${p}.lock`);
+  } catch {
+    // ignore missing/already-cleaned lock files
+  }
+  try {
     const dir = path.dirname(p);
     const base = path.basename(p);
     for (const name of fs.readdirSync(dir)) {
@@ -338,6 +344,21 @@ function deleteStateFile(p) {
   } catch {
     // ignore
   }
+}
+
+
+function assertNoLockOrTmpLeftovers(statePath, label = "state") {
+  assert.equal(fs.existsSync(`${statePath}.lock`), false, `${label}: no leftover lock file`);
+  const dir = path.dirname(statePath);
+  const base = path.basename(statePath);
+  assert.ok(
+    !fs.readdirSync(dir).some((n) => n.startsWith(`${base}.tmp-`)),
+    `${label}: no leftover temp state file`
+  );
+}
+
+function readStateJson(statePath) {
+  return JSON.parse(fs.readFileSync(statePath, "utf8"));
 }
 
 function writeStateFile(content) {
@@ -957,9 +978,14 @@ async function main() {
       const content = fs.readFileSync(r.statePath, "utf8");
       assert.ok(!content.includes(TOKEN), "state file must not contain the token");
       assert.deepEqual(JSON.parse(content), {
-        version: 2,
-        targets: { [key]: { epoch: "epoch-reload", after: 2 } },
+        version: 3,
+        sessions: {
+          "smoke-session-1": {
+            targets: { [key]: { epoch: "epoch-reload", after: 2 } },
+          },
+        },
       });
+      assertNoLockOrTmpLeftovers(r.statePath, "reload state");
       assert.ok(
         !fs.readdirSync(path.dirname(r.statePath)).some((n) => n.startsWith(`${path.basename(r.statePath)}.tmp-`)),
         "no leftover temp state file"
@@ -985,7 +1011,8 @@ async function main() {
       assert.deepEqual(r2.second.injections.map((i) => i.text), ["new epoch after reload"]);
       assert.ok(r2.secondRequests.includes(0), "epoch change must refetch from 0");
       const saved2 = JSON.parse(fs.readFileSync(r2.statePath, "utf8"));
-      assert.deepEqual(saved2.targets[key], { epoch: "epoch-reload-new", after: 1 });
+      assert.equal(saved2.version, 3);
+      assert.deepEqual(saved2.sessions["smoke-session-1"].targets[key], { epoch: "epoch-reload-new", after: 1 });
       await r2.second.emit("session_shutdown", {});
 
       // (c) Malformed/legacy state is ignored safely and polling starts at 0.
@@ -1000,6 +1027,9 @@ async function main() {
         ["numeric epoch", { version: 1, targets: { [key]: { epoch: 7, after: 5 } } }],
         ["entry not object", { version: 1, targets: { [key]: 42 } }],
         ["wrong version", { version: 99, targets: { [key]: { epoch: "epoch-reload-bad", after: 5 } } }],
+        ["v3 sessions array", { version: 3, sessions: [] }],
+        ["v3 bad entry", { version: 3, sessions: { "smoke-session-1": { targets: { [key]: { epoch: "epoch-reload-bad", after: -1 } } } } }],
+        ["v3 entry not object", { version: 3, sessions: { "smoke-session-1": 42 } }],
       ];
       for (const [label, stateContent] of malformedCases) {
         const sp = writeStateFile(stateContent);
@@ -1175,11 +1205,13 @@ async function main() {
         assert.deepEqual(state.unregistrations, [{ chat_id: createdChatId }]);
 
         const saved = JSON.parse(fs.readFileSync(sp, "utf8"));
-        assert.equal(saved.version, 2);
-        assert.equal(saved.group.chat_id, createdChatId);
-        assert.equal(saved.group.name, "Full Group");
-        assert.equal(saved.group.after, 1);
-        assert.equal(saved.targets.group.chat_id, createdChatId);
+        assert.equal(saved.version, 3);
+        assert.equal(saved.sessions["grp-full"].group.chat_id, createdChatId);
+        assert.equal(saved.sessions["grp-full"].group.name, "Full Group");
+        assert.equal(saved.sessions["grp-full"].group.after, 1);
+        assert.equal(saved.sessions["grp-full"].targets.group.chat_id, createdChatId);
+        assert.equal(saved.sessions["grp-full"].targets.group.after, 1);
+        assertNoLockOrTmpLeftovers(sp, "group state");
         assert.equal(fs.statSync(sp).mode & 0o777, 0o600);
         assert.ok(!fs.readFileSync(sp, "utf8").includes(TOKEN));
 
@@ -1374,21 +1406,23 @@ async function main() {
     }
 
     // ---------------------------------------------------------------------
-    // Scenario J: per-pi-session default state files (new id = new group),
-    // sanitized session id component
+    // Scenario J: single default v3 state file (new id = new group, same
+    // id = reuse), sanitized session keys inside `sessions`, sanitized
+    // ids never create separate/traversal files
     // ---------------------------------------------------------------------
     {
       const home = freshHomeDir("groups");
       const prevHome = process.env.HOME;
       try {
         const agentDir = path.join(home, ".pi", "agent");
-        const runGroup = async (sessionId, epoch, label) => {
+        const stateFile = path.join(agentDir, "deltachat-bridge-state.json");
+        const runGroup = async (sessionId, epoch, label, seq = 1) => {
           setEnv(baseUrl, { chatId: null });
           delete process.env.DELTACHAT_BRIDGE_STATE;
           delete process.env.PI_DC_BRIDGE_STATE;
           process.env.HOME = home;
           resetServer(epoch, [
-            { seq: 1, msg_id: 3201, text: `${label} question`, sender: "alice@example.org" },
+            { seq, msg_id: 3200 + seq, text: `${label} question`, sender: "alice@example.org" },
           ]);
           const fake = createFakePi({ sessionId, sessionName: label });
           mod.default(fake.pi);
@@ -1402,28 +1436,69 @@ async function main() {
 
         const g1 = await runGroup("sess-one", "epoch-home-g1", "one");
         assert.deepEqual(g1.creations, [{ name: "one" }]);
-        const f1 = path.join(agentDir, "deltachat-bridge-state.sess-one.json");
-        assert.ok(fs.existsSync(f1), "sess-one state file");
+        assert.ok(fs.existsSync(stateFile), "single default state file");
         assert.ok(Number.isInteger(g1.chatId) && g1.chatId > 0);
-        assert.equal(JSON.parse(fs.readFileSync(f1, "utf8")).group.chat_id, g1.chatId);
+        let saved = readStateJson(stateFile);
+        assert.equal(saved.version, 3);
+        assert.equal(saved.sessions["sess-one"].group.chat_id, g1.chatId);
+        assert.equal(saved.sessions["sess-one"].group.after, 1);
+        assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600);
+        assert.ok(!fs.readFileSync(stateFile, "utf8").includes(TOKEN));
+        assertNoLockOrTmpLeftovers(stateFile, "default state");
+        assert.equal(
+          fs.existsSync(path.join(agentDir, "deltachat-bridge-state.sess-one.json")),
+          false,
+          "no per-session state file"
+        );
 
         const g2 = await runGroup("sess-two", "epoch-home-g2", "two");
         assert.deepEqual(g2.creations, [{ name: "two" }]);
-        const f2 = path.join(agentDir, "deltachat-bridge-state.sess-two.json");
-        assert.ok(fs.existsSync(f2), "sess-two state file");
         assert.ok(Number.isInteger(g2.chatId) && g2.chatId > 0);
         assert.notEqual(g2.chatId, g1.chatId, "distinct pi sessions must get distinct groups");
-        assert.equal(JSON.parse(fs.readFileSync(f2, "utf8")).group.chat_id, g2.chatId);
-        assert.ok(fs.existsSync(f1));
-        assert.equal(JSON.parse(fs.readFileSync(f1, "utf8")).group.chat_id, g1.chatId);
+        saved = readStateJson(stateFile);
+        assert.equal(saved.version, 3);
+        assert.deepEqual(Object.keys(saved.sessions).sort(), ["sess-one", "sess-two"]);
+        assert.equal(saved.sessions["sess-two"].group.chat_id, g2.chatId);
+        assert.equal(
+          saved.sessions["sess-one"].group.chat_id,
+          g1.chatId,
+          "sess-two write must not clobber sess-one entry"
+        );
 
-        // Sanitized session id: traversal separators become underscores.
+        // Reload with the same pi session id reuses group/cursor: no new
+        // /sessions call, same chat id, next sequence injected.
+        const g1again = await runGroup("sess-one", "epoch-home-g1", "one again", 2);
+        assert.deepEqual(g1again.creations, [], "same session id must reuse its group");
+        assert.equal(g1again.chatId, g1.chatId);
+        saved = readStateJson(stateFile);
+        assert.equal(saved.sessions["sess-one"].group.after, 2);
+        assert.equal(saved.sessions["sess-two"].group.chat_id, g2.chatId, "reload write must not clobber sess-two");
+
+        // Sanitized session id: traversal separators become underscores
+        // as a key inside the single file (no separate/traversal file).
         const g3 = await runGroup("../evil/session!", "epoch-home-g3", "three");
         assert.equal(g3.creations.length, 1);
         assert.notEqual(g3.chatId, g1.chatId);
         assert.notEqual(g3.chatId, g2.chatId);
-        const sanitized = path.join(agentDir, "deltachat-bridge-state._evil_session_.json");
-        assert.ok(fs.existsSync(sanitized), "sanitized state file");
+        saved = readStateJson(stateFile);
+        assert.ok(saved.sessions["_evil_session_"], "sanitized session key in sessions map");
+        assert.equal(saved.sessions["_evil_session_"].group.chat_id, g3.chatId);
+        assert.equal(
+          saved.sessions["sess-one"].group.chat_id,
+          g1.chatId,
+          "sanitized-session write must not clobber earlier sessions"
+        );
+        assert.equal(
+          fs.existsSync(path.join(agentDir, "deltachat-bridge-state._evil_session_.json")),
+          false,
+          "no separate sanitized state file"
+        );
+        assert.equal(
+          fs.existsSync(path.join(home, "evil", "session_.json")),
+          false,
+          "no traversal state file"
+        );
+        assertNoLockOrTmpLeftovers(stateFile, "default state after sanitized session");
       } finally {
         if (prevHome === undefined) delete process.env.HOME;
         else process.env.HOME = prevHome;
@@ -1431,7 +1506,9 @@ async function main() {
     }
 
     // ---------------------------------------------------------------------
-    // Scenario K: legacy default state file migrates to per-session file
+    // Scenario K: legacy shared v1 `deltachat-bridge-state.json` converts
+    // in place to v3 for the current session (pipe suffix stripped, old
+    // base rewritten not renamed, no .migrated/per-session file)
     // ---------------------------------------------------------------------
     {
       const home = freshHomeDir("legacy");
@@ -1439,11 +1516,14 @@ async function main() {
       const agentDir = path.join(home, ".pi", "agent");
       fs.mkdirSync(agentDir, { recursive: true });
       const legacyPath = path.join(agentDir, "deltachat-bridge-state.json");
+      const legacyToken = "legacy-file-token-must-not-leak";
       fs.writeFileSync(
         legacyPath,
         JSON.stringify({
           version: 1,
-          targets: { [`chat_id:${CHAT_ID}|work`]: { epoch: "epoch-legacy-migrate", after: 1 } },
+          targets: {
+            [`chat_id:${CHAT_ID}|work`]: { epoch: "epoch-legacy-migrate", after: 1, token: legacyToken },
+          },
         })
       );
       try {
@@ -1466,13 +1546,23 @@ async function main() {
         await sleep(60);
         assert.deepEqual(fake.injections.map((i) => i.text), ["new legacy message"]);
         await fake.emit("session_shutdown", {});
-        const migrated = path.join(agentDir, "deltachat-bridge-state.smoke-session-1.json");
-        assert.ok(fs.existsSync(migrated), "legacy state must migrate to per-pi-session file");
-        assert.deepEqual(JSON.parse(fs.readFileSync(migrated, "utf8")).targets, {
+        assert.ok(fs.existsSync(legacyPath), "legacy base file converted in place (not renamed away)");
+        assert.equal(fs.existsSync(`${legacyPath}.migrated`), false, "no .migrated file");
+        const converted = readStateJson(legacyPath);
+        assert.equal(converted.version, 3);
+        assert.deepEqual(converted.sessions["smoke-session-1"].targets, {
           [`chat_id:${CHAT_ID}`]: { epoch: "epoch-legacy-migrate", after: 2 },
         });
-        assert.equal(fs.existsSync(legacyPath), false, "legacy source must be renamed away");
-        assert.ok(fs.existsSync(`${legacyPath}.migrated`), "legacy source renamed to .migrated");
+        assert.equal(
+          fs.existsSync(path.join(agentDir, "deltachat-bridge-state.smoke-session-1.json")),
+          false,
+          "no per-session file created during conversion"
+        );
+        assert.equal(fs.statSync(legacyPath).mode & 0o777, 0o600);
+        assert.ok(!fs.readFileSync(legacyPath, "utf8").includes(legacyToken), "legacy token must not be rewritten");
+        assert.ok(!fs.readFileSync(legacyPath, "utf8").includes(TOKEN));
+        assert.ok(stderrLines.every((line) => !line.includes(legacyToken)), "stderr must not contain legacy token");
+        assertNoLockOrTmpLeftovers(legacyPath, "converted legacy state");
       } finally {
         if (prevHome === undefined) delete process.env.HOME;
         else process.env.HOME = prevHome;
@@ -1480,8 +1570,9 @@ async function main() {
     }
 
     // ---------------------------------------------------------------------
-    // Scenario K2: one-time legacy group migration; a second new pi
-    // session does not reimport it and gets its own group
+    // Scenario K2: legacy shared v2 group converts in place to v3 for the
+    // first session; a second new pi session gets its own group and does
+    // not clobber/reimport the first entry (base file remains v3)
     // ---------------------------------------------------------------------
     {
       const home = freshHomeDir("legacy-group");
@@ -1523,12 +1614,15 @@ async function main() {
         assert.equal(state.inboxQueries[0].chat_id, "700");
         assert.equal(state.inboxQueries[0].after, "1");
         await first.emit("session_shutdown", {});
-        assert.equal(fs.existsSync(legacyPath), false, "legacy source renamed away");
-        assert.ok(fs.existsSync(`${legacyPath}.migrated`));
-        const firstState = path.join(agentDir, "deltachat-bridge-state.legacy-one.json");
-        assert.equal(JSON.parse(fs.readFileSync(firstState, "utf8")).group.chat_id, 700);
+        assert.ok(fs.existsSync(legacyPath), "legacy base converted in place");
+        assert.equal(fs.existsSync(`${legacyPath}.migrated`), false, "no .migrated file");
+        let saved = readStateJson(legacyPath);
+        assert.equal(saved.version, 3);
+        assert.equal(saved.sessions["legacy-one"].group.chat_id, 700);
+        assert.equal(saved.sessions["legacy-one"].targets.group.chat_id, 700);
 
-        // Second new pi session: no reimport, its own newly created group.
+        // Second new pi session: its own newly created group, first
+        // session's entry preserved in the same v3 file.
         setEnv(baseUrl, { chatId: null });
         delete process.env.DELTACHAT_BRIDGE_STATE;
         delete process.env.PI_DC_BRIDGE_STATE;
@@ -1548,10 +1642,16 @@ async function main() {
         assert.ok(Number.isInteger(ownChatId) && ownChatId > 0 && ownChatId !== 700);
         assert.equal(state.inboxQueries[0].chat_id, String(ownChatId));
         await second.emit("session_shutdown", {});
-        const secondState = path.join(agentDir, "deltachat-bridge-state.legacy-two.json");
-        assert.equal(JSON.parse(fs.readFileSync(secondState, "utf8")).group.chat_id, ownChatId);
-        assert.equal(fs.existsSync(legacyPath), false, "legacy must not be reimported");
-        assert.ok(fs.existsSync(`${legacyPath}.migrated`));
+        saved = readStateJson(legacyPath);
+        assert.equal(saved.version, 3);
+        assert.equal(saved.sessions["legacy-two"].group.chat_id, ownChatId);
+        assert.equal(
+          saved.sessions["legacy-one"].group.chat_id,
+          700,
+          "second session must not clobber the migrated legacy-one entry"
+        );
+        assert.equal(fs.existsSync(`${legacyPath}.migrated`), false);
+        assertNoLockOrTmpLeftovers(legacyPath, "legacy-group state");
       } finally {
         if (prevHome === undefined) delete process.env.HOME;
         else process.env.HOME = prevHome;
@@ -1559,14 +1659,18 @@ async function main() {
     }
 
     // ---------------------------------------------------------------------
-    // Scenario K3: previous named-session default file
-    // (`deltachat-bridge-state.default.json`) migrates one-time
+    // Scenario K3: legacy sibling files import into the v3 sessions map:
+    // `.default.json` maps to the current session only when absent,
+    // `<component>.json` imports under its component key, imported
+    // siblings are deleted after a successful v3 write, and
+    // malformed/unsupported siblings are left untouched.
     // ---------------------------------------------------------------------
     {
       const home = freshHomeDir("legacy-default");
       const prevHome = process.env.HOME;
       const agentDir = path.join(home, ".pi", "agent");
       fs.mkdirSync(agentDir, { recursive: true });
+      const stateFile = path.join(agentDir, "deltachat-bridge-state.json");
       const defaultPath = path.join(agentDir, "deltachat-bridge-state.default.json");
       const defaultGroup = {
         chat_id: 701,
@@ -1577,6 +1681,27 @@ async function main() {
       fs.writeFileSync(
         defaultPath,
         JSON.stringify({ version: 2, targets: { group: defaultGroup }, group: defaultGroup })
+      );
+      const otherPath = path.join(agentDir, "deltachat-bridge-state.other-sess.json");
+      const otherGroup = {
+        chat_id: 702,
+        name: "Other Group",
+        epoch: "epoch-other-sess",
+        after: 3,
+      };
+      fs.writeFileSync(
+        otherPath,
+        JSON.stringify({ version: 2, targets: { group: otherGroup }, group: otherGroup })
+      );
+      const badPath = path.join(agentDir, "deltachat-bridge-state.bad-one.json");
+      fs.writeFileSync(badPath, "{not json");
+      const unsupportedPath = path.join(agentDir, "deltachat-bridge-state.unsupported-one.json");
+      fs.writeFileSync(
+        unsupportedPath,
+        JSON.stringify({
+          version: 99,
+          targets: { [`chat_id:${CHAT_ID}`]: { epoch: "epoch-unsupported", after: 9 } },
+        })
       );
       try {
         setEnv(baseUrl, { chatId: null });
@@ -1598,13 +1723,256 @@ async function main() {
         assert.equal(state.inboxQueries[0].chat_id, "701");
         assert.equal(state.inboxQueries[0].after, "1");
         await fake.emit("session_shutdown", {});
-        assert.equal(fs.existsSync(defaultPath), false, ".default.json source renamed away");
-        assert.ok(fs.existsSync(`${defaultPath}.migrated`));
-        const migrated = path.join(agentDir, "deltachat-bridge-state.default-migrated-one.json");
-        assert.equal(JSON.parse(fs.readFileSync(migrated, "utf8")).group.chat_id, 701);
+        const saved = readStateJson(stateFile);
+        assert.equal(saved.version, 3);
+        assert.equal(saved.sessions["default-migrated-one"].group.chat_id, 701);
+        assert.equal(
+          saved.sessions["other-sess"].group.chat_id,
+          702,
+          "component sibling must import under its component key"
+        );
+        assert.equal(fs.existsSync(defaultPath), false, ".default.json sibling deleted after import");
+        assert.equal(fs.existsSync(`${defaultPath}.migrated`), false, "no .migrated sibling");
+        assert.equal(fs.existsSync(otherPath), false, "component sibling deleted after import");
+        assert.equal(fs.readFileSync(badPath, "utf8"), "{not json", "malformed sibling left untouched");
+        assert.ok(fs.existsSync(unsupportedPath), "unsupported sibling left untouched");
+        assert.ok(!("bad-one" in saved.sessions), "malformed sibling must not be imported");
+        assert.ok(!("unsupported-one" in saved.sessions), "unsupported sibling must not be imported");
+        assertNoLockOrTmpLeftovers(stateFile, "sibling-import state");
+
+        // No reimport on a later load: deleted siblings stay deleted and
+        // the imported entries survive a fresh session's writes.
+        setEnv(baseUrl, { chatId: null });
+        delete process.env.DELTACHAT_BRIDGE_STATE;
+        delete process.env.PI_DC_BRIDGE_STATE;
+        process.env.HOME = home;
+        resetServer("epoch-legacy-default", [
+          { seq: 3, msg_id: 2303, text: "after import hello", sender: "alice@example.org" },
+        ]);
+        const second = createFakePi({ sessionId: "post-import", sessionName: "Post Import" });
+        mod.default(second.pi);
+        await second.emit("session_start");
+        await waitFor(
+          () => second.injections.some((i) => i.text === "after import hello"),
+          "post-import injection"
+        );
+        assert.equal(fs.existsSync(defaultPath), false, ".default.json must not reappear/reimport");
+        assert.equal(fs.existsSync(otherPath), false, "component sibling must not reappear/reimport");
+        await second.emit("session_shutdown", {});
+        const saved2 = readStateJson(stateFile);
+        assert.equal(saved2.sessions["other-sess"].group.chat_id, 702);
+        assert.equal(saved2.sessions["default-migrated-one"].group.chat_id, 701);
       } finally {
         if (prevHome === undefined) delete process.env.HOME;
         else process.env.HOME = prevHome;
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario K4: `.default.json` does NOT map onto a current session
+    // that already has a v3 entry (existing entry wins, sibling left)
+    // ---------------------------------------------------------------------
+    {
+      const home = freshHomeDir("legacy-default-present");
+      const prevHome = process.env.HOME;
+      const agentDir = path.join(home, ".pi", "agent");
+      fs.mkdirSync(agentDir, { recursive: true });
+      const stateFile = path.join(agentDir, "deltachat-bridge-state.json");
+      const existingGroup = {
+        chat_id: 703,
+        name: "Existing Group",
+        epoch: "epoch-existing-default",
+        after: 1,
+      };
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({
+          version: 3,
+          sessions: {
+            "already-here": {
+              targets: { group: existingGroup },
+              group: existingGroup,
+            },
+          },
+        })
+      );
+      const defaultPath = path.join(agentDir, "deltachat-bridge-state.default.json");
+      const defaultGroup = {
+        chat_id: 704,
+        name: "Default Group",
+        epoch: "epoch-existing-default",
+        after: 1,
+      };
+      fs.writeFileSync(
+        defaultPath,
+        JSON.stringify({ version: 2, targets: { group: defaultGroup }, group: defaultGroup })
+      );
+      try {
+        setEnv(baseUrl, { chatId: null });
+        delete process.env.DELTACHAT_BRIDGE_STATE;
+        delete process.env.PI_DC_BRIDGE_STATE;
+        process.env.HOME = home;
+        resetServer("epoch-existing-default", [
+          { seq: 2, msg_id: 2401, text: "existing group message", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "already-here", sessionName: "Already Here" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "existing group message"),
+          "existing-entry injection"
+        );
+        assert.equal(state.sessionCreations.length, 0, "existing group must be reused");
+        assert.equal(state.inboxQueries[0].chat_id, "703", ".default.json must not overwrite existing entry");
+        await fake.emit("session_shutdown", {});
+        const saved = readStateJson(stateFile);
+        assert.equal(saved.sessions["already-here"].group.chat_id, 703);
+        assert.ok(!("default" in saved.sessions), ".default.json must not import when current entry exists");
+        assert.ok(fs.existsSync(defaultPath), "unimported .default.json sibling is left in place");
+      } finally {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario L: state lock (stale recovery, bounded wait) and explicit
+    // DELTACHAT_BRIDGE_STATE v3 merge with no sibling scan
+    // ---------------------------------------------------------------------
+    {
+      // Stale lock by old mtime (live pid): recovered, state written v3,
+      // lock cleaned up, mode 0600, no token.
+      {
+        const sp = freshStatePath("lock-stale-mtime");
+        const lockPath = `${sp}.lock`;
+        fs.writeFileSync(lockPath, String(process.pid), { mode: 0o600 });
+        const old = new Date(Date.now() - 60000);
+        fs.utimesSync(lockPath, old, old);
+        setEnv(baseUrl, { statePath: sp });
+        resetServer("epoch-lock-stale-mtime", [
+          { seq: 1, msg_id: 2501, text: "stale mtime lock message", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "lock-stale-mtime" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "stale mtime lock message"),
+          "stale mtime lock injection"
+        );
+        await fake.emit("session_shutdown", {});
+        const saved = readStateJson(sp);
+        assert.equal(saved.version, 3);
+        assert.equal(saved.sessions["lock-stale-mtime"].targets[`chat_id:${CHAT_ID}`].after, 1);
+        assert.equal(fs.statSync(sp).mode & 0o777, 0o600);
+        assert.ok(!fs.readFileSync(sp, "utf8").includes(TOKEN));
+        assertNoLockOrTmpLeftovers(sp, "stale-mtime lock state");
+      }
+
+      // Stale lock by dead pid (fresh mtime): recovered the same way.
+      {
+        const sp = freshStatePath("lock-stale-pid");
+        const lockPath = `${sp}.lock`;
+        const child = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore" });
+        assert.ok(Number.isInteger(child.pid) && child.pid > 0, "spawnSync must report a pid");
+        fs.writeFileSync(lockPath, String(child.pid), { mode: 0o600 });
+        setEnv(baseUrl, { statePath: sp });
+        resetServer("epoch-lock-stale-pid", [
+          { seq: 1, msg_id: 2502, text: "stale pid lock message", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "lock-stale-pid" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "stale pid lock message"),
+          "stale pid lock injection"
+        );
+        await fake.emit("session_shutdown", {});
+        const saved = readStateJson(sp);
+        assert.equal(saved.version, 3);
+        assert.equal(saved.sessions["lock-stale-pid"].targets[`chat_id:${CHAT_ID}`].after, 1);
+        assertNoLockOrTmpLeftovers(sp, "stale-pid lock state");
+      }
+
+      // Bounded wait: a fresh lock owned by a live pid is not stolen; the
+      // load gives up after ~5s (path-only log), proceeds safely without
+      // removing the foreign lock, and provisioning of an undefined
+      // target keeps failing without polling. (Group mode with failing
+      // /sessions avoids any save, so only the load wait is exercised.)
+      {
+        const sp = freshStatePath("lock-bounded");
+        const lockPath = `${sp}.lock`;
+        fs.writeFileSync(lockPath, String(process.pid), { mode: 0o600 });
+        setEnv(baseUrl, { chatId: null, statePath: sp });
+        resetServer("epoch-lock-bounded", [
+          { seq: 1, msg_id: 2503, text: "must not inject under foreign lock", sender: "alice@example.org" },
+        ]);
+        state.failSessions = true;
+        const fake = createFakePi({ sessionId: "lock-bounded", sessionName: "Bounded" });
+        mod.default(fake.pi);
+        const before = stderrLines.length;
+        const startedAt = Date.now();
+        await fake.emit("session_start");
+        const elapsed = Date.now() - startedAt;
+        assert.ok(elapsed >= 4000, `bounded lock wait must wait (~5s), waited ${elapsed}ms`);
+        assert.ok(elapsed < 9000, `bounded lock wait must give up, waited ${elapsed}ms`);
+        await waitFor(
+          () => stderrLines.slice(before).some((l) => l.includes("create session group failed")),
+          "bounded lock provisioning failure"
+        );
+        assert.equal(state.inboxQueries.length, 0, "must not poll an undefined target");
+        assert.equal(fake.injections.length, 0);
+        await fake.emit("session_shutdown", {});
+        assert.ok(fs.existsSync(lockPath), "foreign lock must not be removed by a session that never acquired it");
+        assert.ok(fs.readFileSync(lockPath, "utf8").includes(String(process.pid)), "foreign lock content untouched");
+        state.failSessions = false;
+        deleteStateFile(sp);
+      }
+
+      // Explicit path: same v3 schema + shared merge across sessions,
+      // and NO sibling scan (a sibling next to an explicit file in a
+      // dedicated dir is neither imported nor deleted).
+      {
+        const dir = freshHomeDir("explicit");
+        const sp = path.join(dir, "my-state.json");
+        const siblingPath = path.join(dir, "deltachat-bridge-state.sibling-one.json");
+        const siblingGroup = {
+          chat_id: 705,
+          name: "Sibling Group",
+          epoch: "epoch-explicit-sibling",
+          after: 1,
+        };
+        fs.writeFileSync(
+          siblingPath,
+          JSON.stringify({ version: 2, targets: { group: siblingGroup }, group: siblingGroup })
+        );
+        const runExplicit = async (sessionId, epoch, label) => {
+          setEnv(baseUrl, { chatId: null, statePath: sp });
+          resetServer(epoch, [
+            { seq: 1, msg_id: 2601, text: `${label} hello`, sender: "alice@example.org" },
+          ]);
+          const fake = createFakePi({ sessionId, sessionName: label });
+          mod.default(fake.pi);
+          await fake.emit("session_start");
+          await waitFor(() => fake.injections.length === 1, `${label} explicit injection`);
+          const chatId = Number(state.inboxQueries[0].chat_id);
+          const creations = state.sessionCreations.length;
+          await fake.emit("session_shutdown", {});
+          return { chatId, creations };
+        };
+        const e1 = await runExplicit("exp-one", "epoch-explicit-1", "Exp One");
+        assert.equal(e1.creations, 1);
+        const e2 = await runExplicit("exp-two", "epoch-explicit-2", "Exp Two");
+        assert.equal(e2.creations, 1);
+        assert.notEqual(e1.chatId, e2.chatId);
+        const saved = readStateJson(sp);
+        assert.equal(saved.version, 3);
+        assert.equal(saved.sessions["exp-one"].group.chat_id, e1.chatId, "explicit merge must preserve exp-one");
+        assert.equal(saved.sessions["exp-two"].group.chat_id, e2.chatId);
+        assert.ok(!("sibling-one" in saved.sessions), "explicit path must not scan siblings");
+        assert.ok(fs.existsSync(siblingPath), "explicit path must not delete siblings");
+        assert.equal(fs.statSync(sp).mode & 0o777, 0o600);
+        assert.ok(!fs.readFileSync(sp, "utf8").includes(TOKEN));
+        assertNoLockOrTmpLeftovers(sp, "explicit state");
       }
     }
 

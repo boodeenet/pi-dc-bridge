@@ -100,14 +100,9 @@ const UNREGISTER_TIMEOUT_MS = 1000;
 const REGISTER_REFRESH_MS = 60000;
 const CONFIG_FILENAME = ".pi/agent/deltachat-bridge.json";
 const STATE_FILENAME = ".pi/agent/deltachat-bridge-state.json";
-const STATE_DIR = ".pi/agent";
 
-function defaultStatePath(sessionId: string): string {
-  return path.join(
-    os.homedir(),
-    STATE_DIR,
-    `deltachat-bridge-state.${sanitizeSessionIdComponent(sessionId)}.json`
-  );
+function defaultStatePath(): string {
+  return path.join(os.homedir(), STATE_FILENAME);
 }
 
 function explicitStateEnv(): string | undefined {
@@ -125,10 +120,14 @@ type SavedGroup = { chat_id: number; name?: string; epoch: string; after: number
 
 type LoadedState = { targets: Map<string, SavedCursor>; group?: SavedGroup };
 
+type SessionEntry = { targets: Record<string, SavedCursor>; group?: SavedGroup };
+
+type StateStore = { version: 3; sessions: Record<string, SessionEntry> };
+
 let stateTmpCounter = 0;
 
-function resolveStatePath(sessionId?: string): string {
-  return explicitStateEnv() || defaultStatePath(sessionId ?? DEFAULT_SESSION);
+function resolveStatePath(): string {
+  return explicitStateEnv() || defaultStatePath();
 }
 
 function targetKey(cfg: BridgeConfig): string {
@@ -168,12 +167,13 @@ function parseSavedGroup(value: unknown): SavedGroup | undefined {
   return { chat_id: chatId, name, epoch, after };
 }
 
-function loadState(statePath: string): LoadedState {
+function parseSessionEntry(
+  raw: unknown,
+  statePath?: string
+): LoadedState | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const file = raw as Record<string, unknown>;
   const result: LoadedState = { targets: new Map<string, SavedCursor>() };
-  const file = readLocalFile(statePath);
-  if (Object.keys(file).length === 0) return result;
-  if (file.version !== undefined && file.version !== 1 && file.version !== 2)
-    return result;
 
   // Top-level group (v2), falling back to a `group` target entry.
   const group = parseSavedGroup(file.group);
@@ -237,7 +237,7 @@ function loadState(statePath: string): LoadedState {
       result.group = { chat_id: g.chat_id, name: g.name, epoch: g.epoch, after: g.after };
     }
   }
-  if (sawInvalid) {
+  if (sawInvalid && statePath) {
     process.stderr.write(
       `[deltachat-bridge] ignoring invalid entries in state file: ${statePath}\n`
     );
@@ -245,21 +245,184 @@ function loadState(statePath: string): LoadedState {
   return result;
 }
 
-function saveState(
+function parseLegacyState(
+  file: Record<string, unknown>,
+  statePath?: string
+): LoadedState | undefined {
+  if (file.version !== undefined && file.version !== 1 && file.version !== 2)
+    return undefined;
+  return parseSessionEntry(file, statePath);
+}
+
+function loadedStateHasData(loaded: LoadedState): boolean {
+  return loaded.targets.size > 0 || loaded.group !== undefined;
+}
+
+function loadedStateToEntry(loaded: LoadedState): SessionEntry {
+  return {
+    targets: Object.fromEntries(loaded.targets.entries()),
+    ...(loaded.group ? { group: loaded.group } : {}),
+  };
+}
+
+function entryToLoadedState(entry: SessionEntry | undefined): LoadedState {
+  if (!entry) return { targets: new Map<string, SavedCursor>() };
+  return parseSessionEntry(entry) ?? { targets: new Map<string, SavedCursor>() };
+}
+
+function readStateJsonFile(statePath: string): Record<string, unknown> | null {
+  try {
+    if (!fs.existsSync(statePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    // Malformed/unreadable state is ignored safely; never log file content.
+    return null;
+  }
+}
+
+// Reads the on-disk file into a v3 store. A legacy v1/v2 (or unversioned)
+// file is converted into `store` under `legacySessionKey`; malformed or
+// unsupported files yield an empty store. The parsed legacy entry (when
+// the file was legacy) is also returned so callers can tell a conversion
+// happened.
+function readStateStore(
   statePath: string,
-  map: Map<string, SavedCursor>,
-  group?: SavedGroup
-): void {
+  legacySessionKey: string
+): { store: StateStore; legacy?: LoadedState } {
+  const store: StateStore = { version: 3, sessions: {} };
+  const file = readStateJsonFile(statePath);
+  if (file === null) return { store };
+  if (file.version === 3) {
+    const sessions = file.sessions;
+    if (sessions && typeof sessions === "object" && !Array.isArray(sessions)) {
+      for (const [key, rawEntry] of Object.entries(
+        sessions as Record<string, unknown>
+      )) {
+        const parsed = parseSessionEntry(rawEntry, statePath);
+        if (parsed) store.sessions[key] = loadedStateToEntry(parsed);
+      }
+    }
+    return { store };
+  }
+  const legacy = parseLegacyState(file, statePath);
+  if (legacy) {
+    if (loadedStateHasData(legacy)) {
+      store.sessions[legacySessionKey] = loadedStateToEntry(legacy);
+    }
+    return { store, legacy };
+  }
+  return { store };
+}
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    // Atomics.wait unavailable (should not happen in Node): spin briefly.
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // busy wait fallback
+    }
+  }
+}
+
+type StateLock = { fd: number; lockPath: string };
+
+function lockIsStale(lockPath: string): boolean {
+  try {
+    const stat = fs.statSync(lockPath);
+    if (Date.now() - stat.mtimeMs > 30000) return true;
+  } catch {
+    return true;
+  }
+  let pid: number | undefined;
+  try {
+    const raw = fs.readFileSync(lockPath, "utf8").trim();
+    const n = Number(raw);
+    if (Number.isInteger(n) && n > 0) pid = n;
+  } catch {
+    pid = undefined;
+  }
+  if (pid === undefined) return true;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    // ESRCH: no such process -> stale. EPERM: process exists but is
+    // owned by someone else -> alive. Anything else: treat as alive to
+    // avoid unlinking a lock we cannot prove is stale.
+    return code === "ESRCH";
+  }
+}
+
+function acquireStateLock(statePath: string): StateLock | null {
+  const lockPath = `${statePath}.lock`;
+  try {
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  } catch {
+    process.stderr.write(`[deltachat-bridge] failed to save state file: ${statePath}\n`);
+    return null;
+  }
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeSync(fd, String(process.pid));
+      } catch {
+        // Pid is advisory (staleness also checks mtime); keep the lock.
+      }
+      return { fd, lockPath };
+    } catch (error) {
+      const code = (error as { code?: unknown }).code;
+      if (code !== "EEXIST") {
+        process.stderr.write(`[deltachat-bridge] failed to save state file: ${statePath}\n`);
+        return null;
+      }
+    }
+    if (lockIsStale(lockPath)) {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // Another process may have removed/recreated it; retry the open.
+      }
+      continue;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      process.stderr.write(`[deltachat-bridge] failed to save state file: ${statePath}\n`);
+      return null;
+    }
+    sleepSync(Math.min(50, remaining));
+  }
+}
+
+function releaseStateLock(lock: StateLock | null): void {
+  if (!lock) return;
+  try {
+    fs.closeSync(lock.fd);
+  } catch {
+    // ignore cleanup errors
+  }
+  try {
+    fs.unlinkSync(lock.lockPath);
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+function writeStateV3(statePath: string, store: StateStore): boolean {
   let tmpPath: string | null = null;
   try {
     const dir = path.dirname(statePath);
     fs.mkdirSync(dir, { recursive: true });
     tmpPath = `${statePath}.tmp-${process.pid}-${++stateTmpCounter}`;
-    const payload = JSON.stringify({
-      version: 2,
-      targets: Object.fromEntries(map.entries()),
-      ...(group ? { group } : {}),
-    });
+    const payload = JSON.stringify({ version: 3, sessions: store.sessions });
     fs.writeFileSync(tmpPath, payload, { mode: 0o600 });
     try {
       fs.chmodSync(tmpPath, 0o600);
@@ -273,6 +436,7 @@ function saveState(
     } catch {
       // Best effort.
     }
+    return true;
   } catch {
     // Log the path only: exception text could contain file content.
     process.stderr.write(`[deltachat-bridge] failed to save state file: ${statePath}\n`);
@@ -283,6 +447,90 @@ function saveState(
         // ignore
       }
     }
+    return false;
+  }
+}
+
+function loadSessionState(statePath: string, sessionId: string): LoadedState {
+  const empty: LoadedState = { targets: new Map<string, SavedCursor>() };
+  const lock = acquireStateLock(statePath);
+  try {
+    const sessionKey = sanitizeSessionIdComponent(sessionId);
+    const { store, legacy } = readStateStore(statePath, sessionKey);
+    let dirty = false;
+    if (legacy && loadedStateHasData(legacy)) dirty = true;
+
+    // One-time import of legacy per-session sibling files, only for the
+    // default state path (never for an explicit DELTACHAT_BRIDGE_STATE).
+    const importedSiblingPaths: string[] = [];
+    if (!explicitStateEnv() && statePath === defaultStatePath()) {
+      const dir = path.dirname(statePath);
+      let names: string[] = [];
+      try {
+        names = fs.readdirSync(dir);
+      } catch {
+        names = [];
+      }
+      names.sort();
+      for (const name of names) {
+        const match = /^deltachat-bridge-state\.(.+)\.json$/.exec(name);
+        if (!match) continue;
+        if (name === path.basename(statePath)) continue;
+        if (name.endsWith(".migrated")) continue;
+        const component = match[1];
+        const siblingPath = path.join(dir, name);
+        if (siblingPath === statePath) continue;
+        const raw = readStateJsonFile(siblingPath);
+        if (raw === null) continue;
+        const parsed = parseLegacyState(raw);
+        if (!parsed || !loadedStateHasData(parsed)) continue;
+        const importKey =
+          component === DEFAULT_SESSION ? sessionKey : component;
+        if (Object.prototype.hasOwnProperty.call(store.sessions, importKey)) continue;
+        store.sessions[importKey] = loadedStateToEntry(parsed);
+        dirty = true;
+        importedSiblingPaths.push(siblingPath);
+      }
+    }
+
+    if (dirty) {
+      if (writeStateV3(statePath, store)) {
+        for (const siblingPath of importedSiblingPaths) {
+          try {
+            fs.unlinkSync(siblingPath);
+          } catch {
+            // Best effort: a later session may reimport, but never crash.
+          }
+        }
+      }
+    }
+    return entryToLoadedState(store.sessions[sessionKey]);
+  } catch {
+    return empty;
+  } finally {
+    releaseStateLock(lock);
+  }
+}
+
+function saveSessionState(
+  statePath: string,
+  sessionId: string,
+  targetsMap: Map<string, SavedCursor>,
+  group?: SavedGroup
+): void {
+  const lock = acquireStateLock(statePath);
+  try {
+    const sessionKey = sanitizeSessionIdComponent(sessionId);
+    const { store } = readStateStore(statePath, sessionKey);
+    store.sessions[sessionKey] = {
+      targets: Object.fromEntries(targetsMap.entries()),
+      ...(group ? { group } : {}),
+    };
+    writeStateV3(statePath, store);
+  } catch {
+    process.stderr.write(`[deltachat-bridge] failed to save state file: ${statePath}\n`);
+  } finally {
+    releaseStateLock(lock);
   }
 }
 
@@ -564,36 +812,8 @@ export default function (pi: ExtensionAPI) {
 
   const loadStateForConfig = (cfg: BridgeConfig): LoadedState => {
     void cfg;
-    const resolved = resolveStatePath(piSessionId);
-    const loaded = loadState(resolved);
-    // One-time legacy migration: when the resolved per-pi-session default
-    // file is missing and no explicit state path is set, adopt the old
-    // default state file (`deltachat-bridge-state.json`, v1 keys possibly
-    // with `|<session>` suffixes, normalized by loadState) or the previous
-    // named-session default (`deltachat-bridge-state.default.json`) into
-    // the resolved file so reloading does not lose the cursor. The adopted
-    // source is renamed to `<path>.migrated` (best effort) so later new pi
-    // sessions do not reimport it and instead get their own group.
-    if (!explicitStateEnv() && !fs.existsSync(resolved)) {
-      const candidates = [
-        path.join(os.homedir(), STATE_FILENAME),
-        path.join(os.homedir(), STATE_DIR, "deltachat-bridge-state.default.json"),
-      ];
-      for (const candidate of candidates) {
-        if (candidate === resolved || !fs.existsSync(candidate)) continue;
-        const legacy = loadState(candidate);
-        if (legacy.targets.size > 0 || legacy.group) {
-          saveState(resolved, legacy.targets, legacy.group);
-          try {
-            fs.renameSync(candidate, `${candidate}.migrated`);
-          } catch {
-            // Best effort: a later session may reimport, but never crash.
-          }
-          return legacy;
-        }
-      }
-    }
-    return loaded;
+    statePath = resolveStatePath();
+    return loadSessionState(statePath, piSessionId);
   };
   let stateTargetKey = "";
 
@@ -613,12 +833,12 @@ export default function (pi: ExtensionAPI) {
         chat_id: groupChatId,
         name: groupNameStored,
       });
-      saveState(statePath, savedByTarget, savedGroup);
+      saveSessionState(statePath, piSessionId, savedByTarget, savedGroup);
       return;
     }
     if (lastEpoch === null) return;
     savedByTarget.set(stateTargetKey, { epoch: lastEpoch, after });
-    saveState(statePath, savedByTarget, savedGroup);
+    saveSessionState(statePath, piSessionId, savedByTarget, savedGroup);
   };
 
   const persistGroupNow = (): void => {
@@ -635,7 +855,7 @@ export default function (pi: ExtensionAPI) {
       chat_id: groupChatId,
       name: groupNameStored,
     });
-    saveState(statePath, savedByTarget, savedGroup);
+    saveSessionState(statePath, piSessionId, savedByTarget, savedGroup);
   };
 
   const advanceCursor = (seq: number): void => {
@@ -972,7 +1192,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (config) {
-      statePath = resolveStatePath(piSessionId);
+      statePath = resolveStatePath();
       const loaded = loadStateForConfig(config);
       savedByTarget = loaded.targets;
       savedGroup = loaded.group;
@@ -1018,12 +1238,12 @@ export default function (pi: ExtensionAPI) {
   };
 
   const stopPolling = (): void => {
-    // Flush the current cursor before stopping (best effort; saveState
+    // Flush the current cursor before stopping (best effort; saveSessionState
     // already logs path-only on failure and never throws).
     try {
       persistCursor();
     } catch {
-      // persistCursor/saveState are best-effort by design.
+      // persistCursor/saveSessionState are best-effort by design.
     }
     stopped = true;
     if (timer) {

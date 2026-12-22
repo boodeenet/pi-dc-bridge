@@ -9,6 +9,19 @@ deployment.
 
 ## Active milestone
 
+### Consolidate extension state into one locked file (2026-12-21)
+
+Acceptance criteria:
+
+- Replace per-pi-session default state files with one `~/.pi/agent/deltachat-bridge-state.json` (and the same schema for explicit `DELTACHAT_BRIDGE_STATE`), schema v3 `{version:3,sessions:{<sanitized-session-id>:{targets,group}}}`; reload/resume with the same pi session id still reuses its group/cursor and a new pi session id still gets a new group.
+- Guard read-modify-write with a lock file (stale-lock recovery, bounded wait, path-only failure logs) so concurrent pi sessions merge only their own session entry instead of clobbering; atomic temp+rename mode `0600`, no token, lock/tmp cleaned up.
+- Migrate legacy state: old shared v1/v2 `deltachat-bridge-state.json` converts in place to v3 for the current session; existing `deltachat-bridge-state.<component>.json` sibling files (including `.default.json`) import into the sessions map and are removed after a successful v3 write; malformed/unsupported files are ignored safely.
+- Extension smoke tests cover v3 roundtrip, multi-session merge/no clobber, legacy shared and per-session/`.default.json` migration with cleanup, lock cleanup, mode `0600`/no token; README and control API docs updated.
+
+Out of scope:
+
+- Age-based deletion of inactive session entries inside the single state file.
+
 ### Idempotent Linux install script (2026-12-21)
 
 Acceptance criteria:
