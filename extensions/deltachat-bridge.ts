@@ -156,11 +156,18 @@ type SavedGroup = { chat_id: number; name?: string; epoch: string; after: number
 type LoadedState = {
   targets: Map<string, SavedCursor>;
   group?: SavedGroup;
+  updated_at?: number;
   // Internal: set when any entry had an unsupported/invalid shape.
   hadInvalidEntries?: boolean;
 };
 
-type SessionEntry = { targets: Map<string, SavedCursor>; group?: SavedGroup };
+type SessionEntry = {
+  targets: Map<string, SavedCursor>;
+  group?: SavedGroup;
+  updated_at?: number;
+};
+
+const STATE_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 // Sessions are held in a Map (never a plain object) so keys such as
 // `__proto__` are ordinary entries and cannot pollute prototypes.
@@ -217,6 +224,12 @@ function parseSessionEntry(
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const file = raw as Record<string, unknown>;
   const result: LoadedState = { targets: new Map<string, SavedCursor>() };
+
+  // Optional per-session last-saved timestamp (schema v3). Missing or
+  // invalid values are treated as absent (never an invalid entry and
+  // never a blocked file); no token field is ever read.
+  const updatedAt = parseNonNegativeInt(file.updated_at);
+  if (updatedAt !== undefined) result.updated_at = updatedAt;
 
   // Top-level group (v2), falling back to a `group` target entry.
   const group = parseSavedGroup(file.group);
@@ -313,6 +326,7 @@ function loadedStateToEntry(loaded: LoadedState): SessionEntry {
   return {
     targets: new Map(loaded.targets.entries()),
     ...(loaded.group ? { group: { ...loaded.group } } : {}),
+    ...(loaded.updated_at !== undefined ? { updated_at: loaded.updated_at } : {}),
   };
 }
 
@@ -321,6 +335,7 @@ function entryToLoadedState(entry: SessionEntry | undefined): LoadedState {
   return {
     targets: new Map(entry.targets.entries()),
     ...(entry.group ? { group: { ...entry.group } } : {}),
+    ...(entry.updated_at !== undefined ? { updated_at: entry.updated_at } : {}),
   };
 }
 
@@ -597,6 +612,7 @@ function serializeStateStore(store: StateStore): string {
     const record: Record<string, unknown> = Object.create(null);
     record["targets"] = targets;
     if (entry.group) record["group"] = entry.group;
+    if (typeof entry.updated_at === "number") record["updated_at"] = entry.updated_at;
     sessions[sessionKey] = record;
   }
   return JSON.stringify({ version: 3, sessions });
@@ -790,6 +806,41 @@ function loadSessionState(statePath: string, sessionId: string): LoadedState {
       if (handledSiblingPaths.length > 0) needWrite = true;
     }
 
+    // Prune stale non-current session entries (post-migration, under
+    // the lock): missing/invalid `updated_at` or older than 7 days.
+    // The current session is exempt and stamped with now; an absent
+    // current entry is never created at load.
+    {
+      const now = Date.now();
+      for (const key of [...store.sessions.keys()]) {
+        if (key === sessionKey) continue;
+        const entry = store.sessions.get(key);
+        const updatedAt = entry?.updated_at;
+        if (
+          typeof updatedAt !== "number" ||
+          !Number.isFinite(updatedAt) ||
+          !Number.isInteger(updatedAt) ||
+          updatedAt < 0
+        ) {
+          store.sessions.delete(key);
+          needWrite = true;
+        } else if (updatedAt > now) {
+          // Clock skew: clamp future timestamps to now so they can
+          // still expire instead of living forever.
+          entry!.updated_at = now;
+          needWrite = true;
+        } else if (now - updatedAt > STATE_SESSION_TTL_MS) {
+          store.sessions.delete(key);
+          needWrite = true;
+        }
+      }
+      const currentEntry = store.sessions.get(sessionKey);
+      if (currentEntry && currentEntry.updated_at !== now) {
+        currentEntry.updated_at = now;
+        needWrite = true;
+      }
+    }
+
     if (needWrite) {
       if (writeStateV3(statePath, store)) {
         for (const siblingPath of handledSiblingPaths) {
@@ -836,6 +887,7 @@ function saveSessionState(
     store.sessions.set(sessionKey, {
       targets: new Map(targetsMap.entries()),
       ...(group ? { group: { ...group } } : {}),
+      updated_at: Date.now(),
     });
     writeStateV3(statePath, store);
   } catch {
@@ -1294,6 +1346,25 @@ export default function (pi: ExtensionAPI) {
   const hasStoredGroup = (): boolean =>
     groupChatId !== undefined || (savedGroup !== undefined && savedGroup.chat_id > 0);
 
+  // Bridge pruned this provisioned group: forget the dead group and
+  // cursor (persisted), reset poll state, and stop polling the dead
+  // id. Lazy mode then idles until the next notification provisions
+  // a fresh group via ensureGroup. Explicit targets are unaffected.
+  const clearPrunedGroup = (cfg: BridgeConfig, gen: number): void => {
+    if (!isCurrentGeneration(gen) || stopped) return;
+    if (!isGroupMode(cfg)) return;
+    groupChatId = undefined;
+    groupNameStored = undefined;
+    savedGroup = undefined;
+    savedByTarget.delete("group");
+    lastEpoch = null;
+    after = 0;
+    lastRegisterAt = null;
+    lastPollError = null;
+    lastProvisionError = null;
+    saveSessionState(statePath, piSessionId, savedByTarget, undefined);
+  };
+
   const resolveGroupName = (cfg: BridgeConfig): string => {
     const configured = clampGroupName(cfg.groupName);
     if (configured) return configured;
@@ -1457,6 +1528,14 @@ export default function (pi: ExtensionAPI) {
       }
       lastRegisterAt = Date.now();
       lastRegisterError = null;
+      // Refresh updated_at on successful registration (at most once
+      // per REGISTER_REFRESH_MS, via the throttle above) so a long-lived
+      // idle session that never saves is not pruned by another
+      // session's session_start. Only stamp when there is stored
+      // state worth keeping.
+      if (savedGroup !== undefined || savedByTarget.size > 0) {
+        saveSessionState(statePath, piSessionId, savedByTarget, savedGroup);
+      }
     } catch (error) {
       if (!isCurrentGeneration(gen) || stopped) return;
       const detail = failureDetail(error, cfg.token);
@@ -1531,6 +1610,10 @@ export default function (pi: ExtensionAPI) {
       for (let attempt = 0; attempt < 2; attempt++) {
         response = await fetchInbox(cfg, after);
         if (!isCurrent()) return;
+        if (isGroupMode(cfg) && response && response.pruned === true) {
+          clearPrunedGroup(cfg, gen);
+          return;
+        }
         const epoch = response && typeof response.epoch === "string" ? response.epoch : "";
         if (!epoch) {
           throw new Error("inbox response missing epoch");

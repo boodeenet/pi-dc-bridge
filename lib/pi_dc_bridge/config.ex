@@ -35,6 +35,7 @@ defmodule PiDcBridge.Config do
             log_max_no_bytes: 5 * 1024 * 1024,
             log_max_no_files: 5,
             ack_enabled: true,
+            group_ttl_ms: 604_800_000,
             commands: @all_commands,
             chats: %{},
             external_chat_ids: [],
@@ -126,6 +127,7 @@ defmodule PiDcBridge.Config do
             5
           ]),
         ack_enabled: get.("ack_enabled", "ack", "ACK_ENABLED", true),
+        group_ttl_ms: get.("group_ttl_ms", "group-ttl-ms", "GROUP_TTL_MS", 604_800_000),
         commands:
           first_present_including_empty([
             Map.get(flags, "commands"),
@@ -549,6 +551,7 @@ defmodule PiDcBridge.Config do
          {:ok, max_attachment} <- parse_int(cfg.max_attachment_bytes, "max attachment bytes"),
          {:ok, log_max_no_bytes} <- parse_int(cfg.log_max_no_bytes, "log max no bytes"),
          {:ok, log_max_no_files} <- parse_int(cfg.log_max_no_files, "log max no files"),
+         {:ok, group_ttl_ms} <- parse_int(cfg.group_ttl_ms, "group ttl"),
          {:ok, port} <- parse_int(cfg.send_control_port, "send control port"),
          {:ok, metrics_port} <- parse_int(cfg.metrics_port, "metrics port"),
          {:ok, metrics_bind} <- normalize_bind(cfg.metrics_bind, "metrics bind"),
@@ -578,6 +581,9 @@ defmodule PiDcBridge.Config do
         log_max_no_files < 0 ->
           {:error, "invalid log max no files: must not be negative"}
 
+        group_ttl_ms < 0 ->
+          {:error, "invalid group ttl: must not be negative"}
+
         port < 0 or port > 65535 ->
           {:error, "invalid send control port: #{port} is outside 0..65535"}
 
@@ -596,6 +602,7 @@ defmodule PiDcBridge.Config do
                max_attachment_bytes: max_attachment,
                log_max_no_bytes: log_max_no_bytes,
                log_max_no_files: log_max_no_files,
+               group_ttl_ms: group_ttl_ms,
                send_control_port: port,
                metrics_port: metrics_port,
                metrics_bind: metrics_bind,

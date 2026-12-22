@@ -202,6 +202,37 @@ defmodule PiDcBridge.InboxTest do
     refute Inbox.registered_external?(inbox3, 15, nil)
   end
 
+  test "drop_chat deletes queue and chat-id registration, persists, idempotent", ctx do
+    path = Path.join(ctx.tmp, "drop-chat.json")
+    inbox = start_inbox(storage_path: path, persist_interval_ms: 0)
+
+    assert :ok = Inbox.register(inbox, {:chat_id, 15})
+    assert :ok = Inbox.register(inbox, {:chat_id, 16})
+    assert :ok = Inbox.register(inbox, {:address, "alice@example.org"})
+    assert {:ok, _} = Inbox.push(inbox, 15, %{msg_id: 1, text: "drop me", sender: "a@x"})
+    assert {:ok, _} = Inbox.push(inbox, 16, %{msg_id: 2, text: "keep me", sender: "b@x"})
+
+    assert :ok = Inbox.drop_chat(inbox, 15)
+    assert Inbox.fetch(inbox, 15, 0).messages == []
+    refute Inbox.registered_external?(inbox, 15, nil)
+    # unrelated chats/addresses untouched
+    assert Inbox.registered_external?(inbox, 16, nil)
+    assert Inbox.registered_external?(inbox, nil, "alice@example.org")
+    assert [%{text: "keep me"}] = Inbox.fetch(inbox, 16, 0).messages
+    # persisted immediately
+    decoded = path |> File.read!() |> Json.decode()
+    refute Map.has_key?(decoded["chat_ids"], "15")
+    assert Map.has_key?(decoded["chat_ids"], "16")
+    assert File.stat!(path).mode |> Bitwise.band(0o777) == 0o600
+
+    # idempotent for unknown / invalid ids
+    assert :ok = Inbox.drop_chat(inbox, 15)
+    assert :ok = Inbox.drop_chat(inbox, 99_999)
+    assert :ok = Inbox.drop_chat(inbox, 0)
+    assert :ok = Inbox.drop_chat(inbox, -1)
+    assert Inbox.registered_external?(inbox, 16, nil)
+  end
+
   test "two inbox instances have different epochs" do
     a = start_inbox()
     b = start_inbox()

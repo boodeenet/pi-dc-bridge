@@ -57,6 +57,15 @@ defmodule PiDcBridge.Inbox do
   @spec epoch(GenServer.server()) :: String.t()
   def epoch(server \\ __MODULE__), do: GenServer.call(server, :epoch)
 
+  @spec drop_chat(GenServer.server(), integer()) :: :ok
+  def drop_chat(server \\ __MODULE__, chat_id) do
+    try do
+      GenServer.call(server, {:drop_chat, chat_id})
+    catch
+      _kind, _reason -> :ok
+    end
+  end
+
   @spec register(
           GenServer.server(),
           {:chat_id, integer()} | {:address, String.t()}
@@ -255,6 +264,24 @@ defmodule PiDcBridge.Inbox do
 
   def handle_call({:unregister, _target}, _from, state) do
     {:reply, {:error, :invalid_target}, state}
+  end
+
+  def handle_call({:drop_chat, chat_id}, _from, state)
+      when is_integer(chat_id) and chat_id > 0 do
+    now = now_ms()
+
+    state = %{
+      state
+      | chats: Map.delete(state.chats, chat_id),
+        external_chat_ids: state.external_chat_ids |> prune_expired(now) |> Map.delete(chat_id),
+        external_addresses: prune_expired(state.external_addresses, now)
+    }
+
+    {:reply, :ok, maybe_persist(state, now, true)}
+  end
+
+  def handle_call({:drop_chat, _chat_id}, _from, state) do
+    {:reply, :ok, state}
   end
 
   def handle_call({:registered_external?, chat_id, address}, _from, state) do

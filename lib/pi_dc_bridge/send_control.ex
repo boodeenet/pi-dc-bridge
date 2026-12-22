@@ -10,7 +10,7 @@ defmodule PiDcBridge.SendControl do
   use GenServer
   require Logger
 
-  alias PiDcBridge.{Config, DCClient, Inbox, Json, Telemetry}
+  alias PiDcBridge.{Config, DCClient, Inbox, Json, ProvisionedGroups, Telemetry}
 
   @max_request_bytes 64 * 1024
 
@@ -29,15 +29,27 @@ defmodule PiDcBridge.SendControl do
     config = Keyword.fetch!(opts, :config)
     dc = Keyword.get(opts, :dc, DCClient)
     inbox = Keyword.get(opts, :inbox, Inbox)
+    # No tracker by default (tests may omit it); production wiring in
+    # Application passes ProvisionedGroups explicitly. A non-nil but
+    # unreachable tracker is surfaced by track_group/2 instead of
+    # silently leaking an untracked group.
+    provisioned_groups = Keyword.get(opts, :provisioned_groups)
 
-    state = %{config: config, dc: dc, inbox: inbox, lsock: nil, port: nil}
+    state = %{
+      config: config,
+      dc: dc,
+      inbox: inbox,
+      provisioned_groups: provisioned_groups,
+      lsock: nil,
+      port: nil
+    }
 
     if config.send_control_port <= 0 do
       {:ok, state}
     else
       case listen(config) do
         {:ok, lsock, port} ->
-          spawn_link(fn -> accept_loop(lsock, dc, config, inbox) end)
+          spawn_link(fn -> accept_loop(lsock, dc, config, inbox, provisioned_groups) end)
           {:ok, %{state | lsock: lsock, port: port}}
 
         {:error, reason} ->
@@ -93,27 +105,27 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp accept_loop(lsock, dc, config, inbox) do
+  defp accept_loop(lsock, dc, config, inbox, pg) do
     case :gen_tcp.accept(lsock) do
       {:ok, sock} ->
-        spawn(fn -> handle_connection(sock, dc, config, inbox) end)
-        accept_loop(lsock, dc, config, inbox)
+        spawn(fn -> handle_connection(sock, dc, config, inbox, pg) end)
+        accept_loop(lsock, dc, config, inbox, pg)
 
       {:error, :closed} ->
         :ok
 
       {:error, _reason} ->
-        accept_loop(lsock, dc, config, inbox)
+        accept_loop(lsock, dc, config, inbox, pg)
     end
   end
 
   # HTTP ----------------------------------------------------------------------
 
-  defp handle_connection(sock, dc, config, inbox) do
+  defp handle_connection(sock, dc, config, inbox, pg) do
     try do
       case read_request(sock) do
         {:ok, method, path, headers, body} ->
-          {status, response} = dispatch(method, path, headers, body, dc, config, inbox)
+          {status, response} = dispatch(method, path, headers, body, dc, config, inbox, pg)
           send_response(sock, status, response)
 
         {:error, status, message} ->
@@ -226,45 +238,55 @@ defmodule PiDcBridge.SendControl do
 
   # Dispatch ------------------------------------------------------------------
 
-  defp dispatch("GET", "/health", _headers, _body, _dc, _config, _inbox) do
+  defp dispatch("GET", "/health", _headers, _body, _dc, _config, _inbox, _pg) do
     {200, %{"ok" => true}}
   end
 
-  defp dispatch("GET", "/inbox", headers, _body, dc, config, inbox) do
-    handle_inbox_query("", headers, dc, config, inbox)
+  defp dispatch("GET", "/inbox", headers, _body, dc, config, inbox, pg) do
+    handle_inbox_query("", headers, dc, config, inbox, pg)
   end
 
-  defp dispatch("GET", "/inbox?" <> query, headers, _body, dc, config, inbox) do
-    handle_inbox_query(query, headers, dc, config, inbox)
+  defp dispatch("GET", "/inbox?" <> query, headers, _body, dc, config, inbox, pg) do
+    handle_inbox_query(query, headers, dc, config, inbox, pg)
   end
 
-  defp dispatch("POST", "/inbox/register", headers, body, _dc, config, inbox) do
+  defp dispatch("POST", "/inbox/register", headers, body, _dc, config, inbox, pg) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
          {:ok, target} <- parse_register_target(payload),
          :ok <- register_external(inbox, target) do
+      case target do
+        {:chat_id, chat_id} -> touch_group(pg, chat_id)
+        _ -> :ok
+      end
+
       {200, target_response(target)}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
     end
   end
 
-  defp dispatch("POST", "/inbox/unregister", headers, body, _dc, config, inbox) do
+  defp dispatch("POST", "/inbox/unregister", headers, body, _dc, config, inbox, pg) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
          {:ok, target} <- parse_register_target(payload),
          :ok <- unregister_external(inbox, target) do
+      case target do
+        {:chat_id, chat_id} -> touch_group(pg, chat_id)
+        _ -> :ok
+      end
+
       {200, target_response(target)}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
     end
   end
 
-  defp dispatch("POST", "/sessions", headers, body, dc, config, inbox) do
+  defp dispatch("POST", "/sessions", headers, body, dc, config, inbox, pg) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
          {:ok, name} <- parse_group_name(payload),
-         {:ok, chat_id, join_qr} <- create_group_session(dc, config, inbox, name) do
+         {:ok, chat_id, join_qr} <- create_group_session(dc, config, inbox, pg, name) do
       response = %{"ok" => true, "chat_id" => chat_id, "name" => name}
       response = if join_qr, do: Map.put(response, "join_qr", join_qr), else: response
       {200, response}
@@ -273,13 +295,14 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp dispatch("POST", "/send", headers, body, dc, config, _inbox) do
+  defp dispatch("POST", "/send", headers, body, dc, config, _inbox, pg) do
     with :ok <- authorize(headers, config),
          {:ok, payload} <- decode_payload(body),
          {:ok, text, file_info} <- validate_send(payload, config),
          text = truncate_send_text(text, config),
          {:ok, chat_id} <- resolve_target(payload, dc, config),
          {:ok, msg_id} <- send_message(dc, chat_id, text, file_info, config) do
+      touch_group(pg, chat_id)
       response = %{"ok" => true, "chat_id" => chat_id, "message_id" => msg_id}
 
       response =
@@ -297,16 +320,27 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp dispatch(_method, _path, _headers, _body, _dc, _config, _inbox) do
+  defp dispatch(_method, _path, _headers, _body, _dc, _config, _inbox, _pg) do
     {404, %{"ok" => false, "error" => "not found"}}
   end
 
-  defp handle_inbox_query(query, headers, dc, config, inbox) do
+  defp handle_inbox_query(query, headers, dc, config, inbox, pg) do
     with :ok <- authorize(headers, config),
          {:ok, params} <- parse_query(query),
          {:ok, target} <- parse_inbox_target(params),
          {:ok, after_seq} <- parse_after_param(params),
-         {:ok, response} <- fetch_inbox(inbox, dc, target, after_seq) do
+         {:ok, response} <- fetch_inbox(inbox, dc, target, after_seq, pg) do
+      response =
+        case target do
+          {:chat_id, chat_id} ->
+            if pruned_chat?(pg, chat_id),
+              do: Map.put(response, "pruned", true),
+              else: response
+
+          _ ->
+            response
+        end
+
       {200, response}
     else
       {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
@@ -433,7 +467,7 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp create_group_session(dc, config, inbox, name) do
+  defp create_group_session(dc, config, inbox, pg, name) do
     addresses = Config.allowlisted_addresses(config)
 
     if addresses == [] do
@@ -443,7 +477,27 @@ defmodule PiDcBridge.SendControl do
            {:ok, contact_ids} <- resolve_addable_contacts(dc, account_id, addresses) do
         case create_group(dc, account_id, name) do
           {:ok, chat_id} ->
-            provision_group(dc, inbox, account_id, chat_id, contact_ids, name)
+            # Track only after provisioning succeeds: tracking earlier
+            # would let the TTL sweeper delete the group mid-provisioning
+            # (and a failed provision must leave no tracking entry).
+            case provision_group(dc, inbox, pg, account_id, chat_id, contact_ids, name) do
+              {:ok, _chat_id, _join_qr} = ok ->
+                case track_group(pg, chat_id) do
+                  :ok ->
+                    ok
+
+                  {:error, _status, _message} = error ->
+                    Logger.warning(
+                      "could not track provisioned group chat_id=#{chat_id}; cleaning up"
+                    )
+
+                    cleanup_created_group(dc, inbox, pg, account_id, chat_id, true)
+                    error
+                end
+
+              {:error, _status, _message} = error ->
+                error
+            end
 
           {:error, _status, _message} = error ->
             error
@@ -457,7 +511,7 @@ defmodule PiDcBridge.SendControl do
   # Any failure after the group exists triggers best-effort cleanup of the
   # created group before the 500 is returned, so no orphaned group (or TTL
   # inbox registration for it) is left behind.
-  defp provision_group(dc, inbox, account_id, chat_id, contact_ids, name) do
+  defp provision_group(dc, inbox, pg, account_id, chat_id, contact_ids, name) do
     {result, registered?} =
       try do
         provision_group_steps(dc, inbox, account_id, chat_id, contact_ids, name)
@@ -472,7 +526,7 @@ defmodule PiDcBridge.SendControl do
         ok
 
       {:error, _status, _message} = error ->
-        cleanup_created_group(dc, inbox, account_id, chat_id, registered?)
+        cleanup_created_group(dc, inbox, pg, account_id, chat_id, registered?)
         error
     end
   end
@@ -491,7 +545,9 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp cleanup_created_group(dc, inbox, account_id, chat_id, registered?) do
+  defp cleanup_created_group(dc, inbox, pg, account_id, chat_id, registered?) do
+    remove_group(pg, chat_id)
+
     if registered? do
       try do
         Inbox.unregister(inbox, {:chat_id, chat_id})
@@ -624,6 +680,55 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
+  # ProvisionedGroups helpers: safe no-ops when no tracker is running
+  # (existing tests start SendControl without one).
+  defp track_group(nil, _chat_id), do: :ok
+
+  defp track_group(pg, chat_id) do
+    case ProvisionedGroups.track_checked(pg, chat_id) do
+      :ok -> :ok
+      {:error, :unavailable} -> {:error, 500, "provisioned group tracking unavailable"}
+    end
+  rescue
+    _ -> {:error, 500, "provisioned group tracking unavailable"}
+  end
+
+  defp touch_group(nil, _chat_id), do: :ok
+
+  defp touch_group(pg, chat_id) do
+    try do
+      ProvisionedGroups.touch(pg, chat_id)
+    rescue
+      _ -> :ok
+    catch
+      _kind, _reason -> :ok
+    end
+  end
+
+  defp remove_group(nil, _chat_id), do: :ok
+
+  defp remove_group(pg, chat_id) do
+    try do
+      ProvisionedGroups.remove(pg, chat_id)
+    rescue
+      _ -> :ok
+    catch
+      _kind, _reason -> :ok
+    end
+  end
+
+  defp pruned_chat?(nil, _chat_id), do: false
+
+  defp pruned_chat?(pg, chat_id) do
+    try do
+      ProvisionedGroups.pruned?(pg, chat_id) == true
+    rescue
+      _ -> false
+    catch
+      _kind, _reason -> false
+    end
+  end
+
   defp parse_after_param(params) do
     case Map.get(params, "after") do
       nil ->
@@ -637,15 +742,17 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp fetch_inbox(inbox, _dc, {:chat_id, chat_id}, after_seq) do
+  defp fetch_inbox(inbox, _dc, {:chat_id, chat_id}, after_seq, pg) do
     try do
-      {:ok, Inbox.fetch(inbox, chat_id, after_seq)}
+      response = Inbox.fetch(inbox, chat_id, after_seq)
+      touch_group(pg, chat_id)
+      {:ok, response}
     catch
       _kind, _reason -> {:error, 500, "inbox unavailable"}
     end
   end
 
-  defp fetch_inbox(inbox, dc, {:address, address}, after_seq) do
+  defp fetch_inbox(inbox, dc, {:address, address}, after_seq, pg) do
     # Existing-only resolution: polling by address must never create a chat
     # (only /send may). Before any contact/chat exists for the address we
     # return a null chat_id with an empty page so clients can keep polling.
@@ -658,7 +765,7 @@ defmodule PiDcBridge.SendControl do
         end
 
       chat_id ->
-        fetch_inbox(inbox, dc, {:chat_id, chat_id}, after_seq)
+        fetch_inbox(inbox, dc, {:chat_id, chat_id}, after_seq, pg)
     end
   end
 

@@ -71,6 +71,8 @@ curl -sS -H 'content-type: application/json' \
   for file sends; `400` for malformed requests/files; `401` for bad auth;
   `403` for non-allowlisted targets; `404` for unknown contact addresses;
   `413` for oversized files; `500` for Delta Chat send failures.
+- A successful send to a tracked provisioned group (see `POST /sessions`)
+  refreshes that chat id's last-activity timestamp.
 - Sends are logged with chat id, message id and character count (plus
   `filename`/`bytes`), never with the token, message body, or file contents.
 - Telemetry: `[:pi_dc_bridge, :send, :outbound]` with measurements
@@ -126,8 +128,29 @@ Request: a JSON object with an optional `name`.
   failure in these steps returns `500` (a QR-generation failure alone does
   not, see below). On any failure *after* the group was created, the bridge
   best-effort cleans up the created group before returning the `500`: it
-  unregisters the inbox if registration had succeeded and deletes the group
-  (`delete_chat`), so no orphaned group or TTL registration is left behind.
+  unregisters the inbox if registration had succeeded, deletes the group
+  (`delete_chat`), and removes any provisioned-group tracking entry (no entry or tombstone left), so no orphaned group, TTL
+  registration, or tracking entry is left behind.
+- Tracking eligibility: only a group created here is tracked for inactive
+  pruning. After provisioning succeeds (and before responding) the bridge records
+  the chat id with its last-activity time in
+  `<data_dir>/provisioned_groups.json` (mode `0600`, no secrets; format
+  `{"version":1,"groups":{"<chat_id>":<last_activity_ms>},"pruned":{"<chat_id>":<pruned_at_ms>}}`).
+  Human-created groups, allowlist-matched chats, and any chat id never
+  provisioned via `POST /sessions` are never eligible. Entries survive a
+  bridge restart; malformed or expired store content is ignored safely on
+  load (expired entries are retained so the first sweep deletes and
+  tombstones them rather than leaking across downtime; tombstones older
+  than `max(group_ttl_ms, 7 days)` are dropped). `group_ttl_ms` (`--group-ttl-ms` / `GROUP_TTL_MS`, default
+  `604800000` = 7 days, `0` disables) bounds inactivity: a periodic sweeper
+  (interval at most 1 hour, at most a quarter of the TTL with a 1 second floor) prunes tracked
+  entries idle longer than the TTL by calling `delete_chat`, dropping the
+  inbox queue/registration, removing the tracking entry, recording a
+  `pruned` tombstone, and logging one token-free line. Transient delete
+  failures keep the entry for retry on a later sweep with throttled
+  token-free warnings. Activity (`GET /inbox?chat_id=`,
+  `POST /inbox/register`, `POST /inbox/unregister`, `POST /send` for the
+  tracked id) refreshes last activity.
 - If no contact could be added *and* no SecureJoin code could be generated,
   there is nobody to invite and no invite path, so the request returns
   `500` with `{"ok":false,"error":"group invite unavailable"}`. If at
@@ -139,7 +162,9 @@ Request: a JSON object with an optional `name`.
   bot a 1:1 message first (that makes them a key-contact in modern core),
   after which a newly provisioned group can add them directly. The caller
   (the pi extension) is responsible for remembering the returned `chat_id`;
-  the bridge does not delete groups when a pi session ends. The extension
+  the bridge does not delete groups when a pi session ends (the TTL sweeper
+  above is the only automatic deletion, and only for tracked groups idle
+  longer than `group_ttl_ms`). The extension
   surfaces a creation-time `join_qr` on stderr and via `ctx.ui.notify`
   (when available) with the group name/chat id, never with the token.
 
@@ -167,7 +192,9 @@ curl -sS -H 'content-type: application/json' \
   (trimmed/lowercased email-style address). A legacy `session` key is
   ignored and never echoed.
 - Success returns `200` with `{"ok":true,"chat_id":43}` or
-  `{"ok":true,"address":"alice@example.org"}`.
+  `{"ok":true,"address":"alice@example.org"}`. For a `chat_id` target that
+  is a tracked provisioned group, a successful register also refreshes its
+  last-activity timestamp; address targets do not touch any tracked group.
 - Missing or ambiguous targets, invalid values, and malformed JSON return
   `400`; wrong/missing token returns `401`; unavailable inbox returns `500`.
 - Registrations have a 5 minute TTL, reset on every successful register call.
@@ -201,7 +228,9 @@ curl -sS -H 'content-type: application/json' \
 - Body and response shape are the same as `POST /inbox/register`.
   Unregistering a target that is not registered is idempotent and returns `200`.
 - Persisted state is updated immediately; invalid/missing targets return `400`,
-  wrong/missing token `401`, unavailable inbox `500`.
+  wrong/missing token `401`, unavailable inbox `500`. For a `chat_id` target
+  that is a tracked provisioned group, a successful unregister also refreshes
+  its last-activity timestamp (address targets do not).
 
 ### `GET /inbox?chat_id=<id>&after=<seq>` or `GET /inbox?address=<addr>&after=<seq>`
 
@@ -265,6 +294,14 @@ Response (`200`) shape:
 
 Behavior:
 
+- Optional `"pruned": true` is present only on the `chat_id` form when
+  that chat id was previously tracked as a provisioned group and has since
+  been pruned by the TTL sweeper (a `pruned` tombstone in
+  `<data_dir>/provisioned_groups.json`). Active tracked ids,
+  never-registered ids, and the `address` form omit the key entirely, so
+  existing response shapes are unchanged. A successful `chat_id` fetch (or
+  an address fetch resolving to an existing chat id) refreshes a tracked
+  group's last activity; an unresolved address never touches.
 - Each pushed message gets a globally monotonically increasing `seq`
   (across chats); `after` returns only messages with `seq > after` from the
   requested chat's queue, in order.
@@ -463,6 +500,17 @@ and treated as disabled (-> eager).
   `POST /sessions` unregisters the late-arriving group and writes no state
   for the stopped session. Tradeoff: a session that never notifies has no
   group and therefore cannot receive Delta Chat messages.
+- Pruned groups (group mode only): when a poll response carries
+  `"pruned": true`, the extension clears that session's stored group and
+  `group` cursor (persisted, so the dead id is removed from state), resets
+  its epoch/cursor/register state, and returns without injecting that
+  response's messages or logging a poll error. In lazy mode the poll loop
+  then idles with zero bridge requests until the next `shouldNotify`-passing
+  notification silently provisions a fresh group via `POST /sessions` (no
+  user prompt; `join_qr` surfacing is the existing creation-time semantics)
+  and sends to the new chat id. In eager mode the next poll tick provisions
+  a fresh group through the existing `ensureGroup` path. Explicit
+  address/chat-id targets ignore `pruned` entirely.
 - After a successful poll the extension calls `POST /inbox/register` for the
   mapped target when no successful registration happened in the last 60
   seconds, and re-registers immediately after an epoch change. On
@@ -481,8 +529,19 @@ and treated as disabled (-> eager).
 - The extension persists the per-target inbox `epoch`/`after` cursor (and, in
   group mode, the group chat id/name with that cursor) to one local state file
   (`DELTACHAT_BRIDGE_STATE` / `PI_DC_BRIDGE_STATE`, default
-  `~/.pi/agent/deltachat-bridge-state.json`). Schema v3:
-  `{"version":3,"sessions":{"<session-key>":{"targets":{"address:<addr>":{epoch,after},"chat_id:<id>":{epoch,after},"group":{epoch,after,chat_id,name}},"group":{chat_id,name,epoch,after}}}}`
+  `~/.pi/agent/deltachat-bridge-state.json`). Schema v3 (each session entry
+also carries an optional `updated_at` ms timestamp, refreshed on every
+save; a missing/invalid `updated_at` is treated as absent and never makes
+the file blocked, and no token field is ever read or written):
+  `{"version":3,"sessions":{"<session-key>":{"targets":{"address:<addr>":{epoch,after},"chat_id:<id>":{epoch,after},"group":{epoch,after,chat_id,name}},"group":{chat_id,name,epoch,after},"updated_at":<ms>}}}`
+  At `session_start`, under the state lock and after `inspectMainState` and
+  sibling/legacy migration, non-current entries with missing/invalid
+  `updated_at` or older than 7 days are removed (including legacy
+  no-timestamp entries such as subagent keys and imported non-current
+  siblings on the first pass); the current session entry is exempt from
+  age/validity pruning and is stamped with the current time when present
+  (an absent current entry is not created at load). Blocked/malformed files
+  and lock timeouts keep the existing no-pruning/no-write behavior.
   (a session entry's `group` is present only in group mode), where the key is
   derived from `sessionManager.getSessionId()`: the raw trimmed id unchanged
   when already safe (`[A-Za-z0-9._-]`, no leading dots, at most 64 chars, so
@@ -595,7 +654,11 @@ with one log line per outage, group auto-provisioning (auth, resolved group
 name, poll/register/send by returned chat id), lazy group provisioning
 (config parsing/precedence, idle poll with no group requests, first-notify
 provision/persist/send, failure dedupe/retry, shutdown/reload races,
-stored-group reuse), group reuse on reload with
+stored-group reuse), pruned-group signal handling (lazy clear/idle/silent
+re-provision, eager fresh provisioning, explicit chat-id/address targets
+unaffected), state `updated_at` pruning (stamp on save/load, recent kept,
+old/missing/invalid non-current removed, current exempt, lock timeout
+untouched, invalid timestamp not blocking), group reuse on reload with
 the same pi session id, a new group for a new pi session id,
 explicit targets never calling `POST /sessions`, invalid explicit targets
 disabling polling without group provisioning, creation-time `join_qr`

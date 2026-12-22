@@ -103,6 +103,7 @@ and logs.
 | `--log-max-no-bytes` | `LOG_MAX_NO_BYTES` | `log_max_no_bytes` | `5242880` | Positive integer size in bytes at which file logging rotates (aliases: `--log-max-bytes` / `LOG_MAX_BYTES` / `log_max_bytes`); applies only when file logging via `LOG_FILE` is enabled |
 | `--log-max-no-files` | `LOG_MAX_NO_FILES` | `log_max_no_files` | `5` | Number of rotated archives kept (aliases: `--log-max-files` / `LOG_MAX_FILES` / `log_max_files`); `0` keeps none; `bridge.log.0` is newest |
 | `--ack` / `--no-ack` | `ACK_ENABLED` | `ack_enabled` | `true` | Replies `Queued.` for queued messages |
+| `--group-ttl-ms` | `GROUP_TTL_MS` | `group_ttl_ms` | `604800000` | Inactivity TTL (ms) for groups provisioned via `POST /sessions`; `0` disables pruning. The sweeper interval is at most 1 hour and at most a quarter of the TTL, with a 1 second floor for very small TTLs. Tracked groups are persisted in `<data_dir>/provisioned_groups.json` (mode `0600`, no secrets) |
 | `--config` | `PI_DC_CONFIG` | | | JSON config file path |
 | | | `commands` | all built-ins | Global command allowlist: `/cd`, `/pwd`, `/abort`, `/stop`, `/mode`, `/new`, `/model`, `/status`, `/help` |
 | | | `chats` | `{}` | Per-chat routing map keyed by numeric chat id or sender address; values may set `cwd`, `mode`, `commands` |
@@ -134,6 +135,7 @@ Example `config.json` (keep it mode `0600`; it may contain the password):
   "log_level": "info",
   "log_max_no_bytes": 5242880,
   "log_max_no_files": 5,
+  "group_ttl_ms": 604800000,
   "commands": ["/cd", "/pwd", "/abort", "/stop", "/mode", "/new", "/model", "/status", "/help"],
   "external_chat_ids": [43],
   "external_chat_addresses": ["alice@example.org"],
@@ -151,7 +153,10 @@ parse as an IP address). `log_max_no_bytes` and `log_max_no_files` must be
 integers, with bytes `> 0` and files `>= 0`; there is no `infinity` option, so
 file logging always rotates. Rotation only takes effect when `LOG_FILE` (or
 the prod default `bridge.log`) enables file logging, and worst-case disk use
-is `(log_max_no_files + 1) × log_max_no_bytes`. `commands` may be a list or a comma/newline string; each token is
+is `(log_max_no_files + 1) × log_max_no_bytes`. `group_ttl_ms` must be a
+non-negative integer (`0` disables inactive-group pruning); non-integer or
+negative values are rejected with an `invalid group ttl` message like other
+config validation. `commands` may be a list or a comma/newline string; each token is
 lowercased, must start with `/`, must be a built-in command, and the list must
 be non-empty. `chats` must be an object keyed by a numeric chat id or an
 address (trimmed/lowercased); each value may only set `cwd` (an existing
@@ -176,7 +181,28 @@ legacy v2 session-nested and pre-session integer formats migrate on load to
 the maximum unexpired expiry), so unexpired registrations survive a bridge
 restart. Static `external_chat_ids` /
 `external_chat_addresses` remain the fallback for the first start before the
-extension has ever registered, or after a registration has expired. On first
+extension has ever registered, or after a registration has expired. Groups
+the bridge provisions through `POST /sessions` (and only those) are tracked in
+`<data_dir>/provisioned_groups.json` (mode `0600`, no secrets; format
+`{"version":1,"groups":{"<chat_id>":<last_activity_ms>},"pruned":{"<chat_id>":<pruned_at_ms>}}`):
+entries survive a bridge restart, malformed/expired store content is ignored
+safely, and a failed-provisioning rollback removes the tracking entry (no
+entry or tombstone left). Human-created groups, allowlist-matched chats, and
+any chat id never provisioned via `POST /sessions` are never tracked or
+pruned. Activity on `GET /inbox?chat_id=`, `POST /inbox/register`,
+`POST /inbox/unregister`, and `POST /send` for a tracked chat id refreshes
+its last-activity timestamp (persisted throttled, and on graceful stop via
+`terminate/2`). Entries whose TTL elapsed while the bridge was down are
+retained on load so the first sweep deletes and tombstones them. A
+periodic sweeper (interval at most 1 hour, at most a quarter of
+`group_ttl_ms` with a 1 second floor; disabled when it is `0`) deletes tracked groups idle longer
+than the TTL via `delete_chat`, drops their inbox queue/registration, removes
+the tracking entry, records a `pruned` tombstone, and logs one token-free
+line. Transient delete failures keep the entry for retry on a later sweep
+with throttled token-free warnings. Pruned tombstones let `GET /inbox` for
+that chat id return an added `"pruned": true` (see below). Tombstones are
+retained for at most `max(group_ttl_ms, 7 days)` and then dropped, so the
+`pruned` map does not grow forever. On first
 run the bridge creates an account, calls
 `add_or_update_transport`, optionally imports a backup, and calls `start_io`.
 The account id is persisted in `data_dir/account.id` (`0600`) and reused on
@@ -339,7 +365,10 @@ sessions. It uses `send_control_token` when configured and returns the chat's
 epoch plus fields `seq`, `msg_id`, `text`, `sender` for each message. The
 address form resolves to the sender's existing chat only — it never creates
 a chat — and returns `200` with `"chat_id": null` and no messages until that
-chat exists. See [docs/control-api.md](docs/control-api.md).
+chat exists. See [docs/control-api.md](docs/control-api.md). For a previously tracked but
+pruned chat id, the `chat_id` form additionally returns `"pruned": true`
+(active, never-registered, and address-form responses are unchanged, with no
+`pruned` key).
 
 With an optional file (absolute, readable, regular file within
 `max_attachment_bytes`; `text` optional when a file is given):
@@ -439,7 +468,15 @@ generated, `POST /sessions` returns `500` `group invite unavailable`.
 If provisioning fails after the group was created (add-contact, invite
 unavailable, welcome, or registration failure), the bridge best-effort
 deletes the created group (`delete_chat`, plus inbox unregister if it had
-been registered) before returning the `500`, so no orphaned group remains.
+been registered and removal of its provisioned-group tracking entry) before
+returning the `500`, so no orphaned group remains. When the bridge later
+prunes an inactive tracked group, the extension detects `"pruned": true` on
+its next poll (group mode only), clears that session's stored group and
+cursor, and stops polling the dead id without error spam. In lazy mode it
+then idles until the next `shouldNotify`-passing notification, which silently
+provisions a fresh group (no user prompt) and sends to the new chat id; in
+eager mode the next poll tick provisions a fresh group. Explicit
+address/chat-id targets ignore the signal and are unaffected.
 Lazy group provisioning is the default in group mode and is configured via `DELTACHAT_BRIDGE_LAZY_GROUP`/
 `PI_DC_BRIDGE_LAZY_GROUP` or the file keys `lazy_group`/`lazyGroup` (truthy
 values `1`/`true`/`yes`/`on`, case-insensitive and trimmed; env wins over
@@ -487,8 +524,17 @@ inbox `epoch` changes after a bridge restart. The per-target (or auto-group) epo
 group `chat_id`/`name` in group mode — is persisted to one atomic mode-`0600`
 state file (default `~/.pi/agent/deltachat-bridge-state.json`; override with
 `DELTACHAT_BRIDGE_STATE` / `PI_DC_BRIDGE_STATE`, never containing the token).
-The schema is v3:
-`{"version":3,"sessions":{"<session-key>":{"targets":{"address:<addr>":{epoch,after},"chat_id:<id>":{epoch,after},"group":{epoch,after,chat_id,name}},"group":{chat_id,name,epoch,after}}}}`,
+The schema is v3, and each session entry carries an optional `updated_at`
+(ms) timestamp refreshed on every save:
+`{"version":3,"sessions":{"<session-key>":{"targets":{"address:<addr>":{epoch,after},"chat_id:<id>":{epoch,after},"group":{epoch,after,chat_id,name}},"group":{chat_id,name,epoch,after},"updated_at":<ms>}}}`,
+At `session_start`, under the existing state lock and after migration,
+non-current session entries with missing/invalid `updated_at` or older than
+7 days are removed (including legacy no-timestamp entries such as subagent
+keys and imported non-current siblings on the first pass); the current
+session entry is exempt (never deleted for age, never created if absent at
+load) and is stamped with the current time. A missing/invalid `updated_at`
+never makes a v3 file blocked, malformed files keep their existing
+preservation behavior, and a lock timeout performs no pruning or write,
 keyed by the pi session id (`sessionManager.getSessionId()`): the raw trimmed
 id is used unchanged when it is already safe (`[A-Za-z0-9._-]`, no leading
 dots, at most 64 chars, so UUIDs are untouched); otherwise the key is the
@@ -573,6 +619,10 @@ in-flight provisioning), group auto-provision/reuse, TUI-only activation
 `tui`/missing/blank/non-string mode active, active→inert races),
 lazy-by-default group provisioning with explicit eager
 opt-out (idle poll, first-notify provision, failure retry, shutdown race, reuse),
+pruned-group clearing with lazy idle/silent re-provision and eager fresh
+provisioning (explicit targets unaffected), and state `updated_at`
+stamp/pruning (recent kept, old/missing/invalid non-current removed, current
+exempt and restamped, lock-timeout untouched),
 group-name precedence,
 the single v3 state file with multi-session merge, `__proto__` and
 colliding-key handling, malformed-main preservation, explicit-custom-path
@@ -641,4 +691,7 @@ The suite uses fake Delta Chat JSON-RPC and fake pi JSONL servers in
 pi events and commands, per-chat isolation/queueing/steering/crash restart,
 progress edits, telemetry, metrics, the send control endpoint, external chat
 routing and inbox retention/ordering/epoch/auth/errors, plus the isolated
-extension smoke test when `node` is available.
+extension smoke test when `node` is available. Bridge tests also cover
+group-TTL config, the provisioned-groups tracking store/sweeper/inbox
+cleanup/retry, and SendControl tracking, rollback, activity touches, and
+the `pruned` inbox signal.

@@ -1,7 +1,7 @@
 defmodule PiDcBridge.SendControlTest do
   use ExUnit.Case, async: false
 
-  alias PiDcBridge.{Inbox, Json, SendControl, Telemetry, TestHelpers}
+  alias PiDcBridge.{Inbox, Json, ProvisionedGroups, SendControl, Telemetry, TestHelpers}
 
   setup do
     tmp = TestHelpers.tmp_dir("send-control")
@@ -110,6 +110,61 @@ defmodule PiDcBridge.SendControlTest do
     %{cfg: cfg, dc: dc, control: control, port: port, inbox: inbox}
   end
 
+  defp start_control_with_pg(ctx, overrides \\ %{}) do
+    port = TestHelpers.free_port()
+    {:ok, inbox} = Inbox.start_link(name: nil)
+    on_exit(fn -> TestHelpers.stop_if_alive(inbox) end)
+
+    {:ok, clock_agent} = Agent.start_link(fn -> 1_000 end)
+    on_exit(fn -> TestHelpers.stop_if_alive(clock_agent) end)
+    clock = fn -> Agent.get(clock_agent, & &1) end
+
+    env_overrides =
+      Map.merge(
+        %{
+          "SEND_CONTROL_PORT" => to_string(port),
+          "DC_ALLOWLIST" => "alice@example.org"
+        },
+        overrides
+      )
+
+    cfg = TestHelpers.make_config(ctx.tmp, env_overrides)
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+
+    {:ok, pg} =
+      ProvisionedGroups.start_link(
+        name: nil,
+        storage_path: Path.join(ctx.tmp, "pg-send-control.json"),
+        ttl_ms: 1_000,
+        dc: dc,
+        inbox: inbox,
+        clock: clock,
+        persist_interval_ms: 0
+      )
+
+    on_exit(fn -> TestHelpers.stop_if_alive(pg) end)
+
+    {:ok, control} =
+      SendControl.start_link(config: cfg, dc: dc, inbox: inbox, provisioned_groups: pg, name: nil)
+
+    on_exit(fn ->
+      TestHelpers.stop_if_alive(control)
+      TestHelpers.stop_if_alive(dc)
+    end)
+
+    %{
+      cfg: cfg,
+      dc: dc,
+      control: control,
+      port: port,
+      inbox: inbox,
+      pg: pg,
+      clock_agent: clock_agent
+    }
+  end
+
+  defp set_pg_clock(s, value), do: Agent.update(s.clock_agent, fn _ -> value end)
+
   defp post_sessions(port, payload, headers \\ []) do
     body = if is_binary(payload), do: payload, else: Json.encode!(payload)
     {status, response_body} = TestHelpers.http_request(port, "POST", "/sessions", body, headers)
@@ -193,7 +248,10 @@ defmodule PiDcBridge.SendControlTest do
 
     for chat_id <- [23, 24, 25, 26] do
       {status, response} = post_send(s.port, %{"chat_id" => chat_id, "text" => "denied type"})
-      assert status == 403, "expected 403 for chat #{chat_id}, got #{status}: #{inspect(response)}"
+
+      assert status == 403,
+             "expected 403 for chat #{chat_id}, got #{status}: #{inspect(response)}"
+
       assert response["ok"] == false
     end
 
@@ -730,5 +788,149 @@ defmodule PiDcBridge.SendControlTest do
     {status, response} = post_sessions(s.port, %{"name" => "boom"})
     assert status == 500
     assert response["ok"] == false
+  end
+
+  test "POST /sessions tracks only the created chat id", ctx do
+    s = start_control_with_pg(ctx, %{"DC_ALLOWLIST" => "alice@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "tracked group"})
+    assert status == 200, inspect(response)
+    chat_id = response["chat_id"]
+    assert ProvisionedGroups.tracked?(s.pg, chat_id)
+    assert ProvisionedGroups.last_activity(s.pg, chat_id) == 1_000
+    # Preloaded / human / allowlist chats are never tracked.
+    for other <- [10, 20, 21, 40] do
+      refute ProvisionedGroups.tracked?(s.pg, other)
+    end
+
+    decoded = Path.join(ctx.tmp, "pg-send-control.json") |> File.read!() |> Json.decode()
+    assert decoded["groups"] == %{to_string(chat_id) => 1_000}
+  end
+
+  test "POST /sessions failed provisioning rollback removes tracking entry", ctx do
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "send_msg"})
+    s = start_control_with_pg(ctx, %{"DC_ALLOWLIST" => "alice@example.org"})
+    {status, response} = post_sessions(s.port, %{"name" => "rollback group"})
+    assert status == 500, inspect(response)
+    chat_id = first_logged_chat_id(ctx, "get_chat_securejoin_qr_code")
+    assert Enum.map(dc_entries(ctx, "delete_chat"), & &1["params"]) == [[1, chat_id]]
+    refute ProvisionedGroups.tracked?(s.pg, chat_id)
+    refute ProvisionedGroups.pruned?(s.pg, chat_id)
+
+    decoded = Path.join(ctx.tmp, "pg-send-control.json") |> File.read!() |> Json.decode()
+    refute Map.has_key?(decoded["groups"], to_string(chat_id))
+    refute Map.has_key?(decoded["pruned"], to_string(chat_id))
+  end
+
+  test "activity touches from inbox/register/unregister/send update only tracked ids", ctx do
+    s = start_control_with_pg(ctx)
+    assert :ok = ProvisionedGroups.track(s.pg, 10)
+    assert ProvisionedGroups.last_activity(s.pg, 10) == 1_000
+
+    # GET /inbox?chat_id=
+    set_pg_clock(s, 2_000)
+    {status, _} = TestHelpers.http_request(s.port, "GET", "/inbox?chat_id=10&after=0")
+    assert status == 200
+    assert ProvisionedGroups.last_activity(s.pg, 10) == 2_000
+
+    # GET /inbox?address= resolving to tracked chat 10 also touches
+    set_pg_clock(s, 2_500)
+    encoded = URI.encode_query(%{"address" => "alice@example.org"})
+    {status, body} = TestHelpers.http_request(s.port, "GET", "/inbox?#{encoded}&after=0")
+    assert status == 200
+    assert Json.decode(body)["chat_id"] == 10
+    assert ProvisionedGroups.last_activity(s.pg, 10) == 2_500
+
+    # POST /inbox/register
+    set_pg_clock(s, 3_000)
+
+    {status, _} =
+      TestHelpers.http_request(
+        s.port,
+        "POST",
+        "/inbox/register",
+        Json.encode!(%{"chat_id" => 10})
+      )
+
+    assert status == 200
+    assert ProvisionedGroups.last_activity(s.pg, 10) == 3_000
+
+    # POST /inbox/unregister
+    set_pg_clock(s, 4_000)
+
+    {status, _} =
+      TestHelpers.http_request(
+        s.port,
+        "POST",
+        "/inbox/unregister",
+        Json.encode!(%{"chat_id" => 10})
+      )
+
+    assert status == 200
+    assert ProvisionedGroups.last_activity(s.pg, 10) == 4_000
+
+    # POST /send (chat_id form)
+    set_pg_clock(s, 5_000)
+    {status, _} = post_send(s.port, %{"chat_id" => 10, "text" => "touch via send"})
+    assert status == 200
+    assert ProvisionedGroups.last_activity(s.pg, 10) == 5_000
+
+    # POST /send (address form resolves to 10)
+    set_pg_clock(s, 5_500)
+    {status, _} = post_send(s.port, %{"address" => "alice@example.org", "text" => "touch addr"})
+    assert status == 200
+    assert ProvisionedGroups.last_activity(s.pg, 10) == 5_500
+
+    # Untracked id stays untracked through every endpoint.
+    set_pg_clock(s, 9_999)
+    {status, _} = TestHelpers.http_request(s.port, "GET", "/inbox?chat_id=999&after=0")
+    assert status == 200
+
+    {status, _} =
+      TestHelpers.http_request(
+        s.port,
+        "POST",
+        "/inbox/register",
+        Json.encode!(%{"chat_id" => 999})
+      )
+
+    assert status == 200
+    refute ProvisionedGroups.tracked?(s.pg, 999)
+    assert ProvisionedGroups.last_activity(s.pg, 999) == nil
+  end
+
+  test "GET /inbox pruned signal only for pruned chat_id form", ctx do
+    s = start_control_with_pg(ctx)
+
+    # Prune a tracked id via the sweeper (fake DC delete_chat succeeds).
+    assert :ok = ProvisionedGroups.track(s.pg, 8_888)
+    set_pg_clock(s, 10_000)
+    assert %{pruned: [8_888], failed: []} = ProvisionedGroups.sweep_now(s.pg)
+    # Track 10 only now so it is active (and its fake-DC chat untouched).
+    assert :ok = ProvisionedGroups.track(s.pg, 10)
+    assert ProvisionedGroups.pruned?(s.pg, 8_888)
+
+    {status, body} = TestHelpers.http_request(s.port, "GET", "/inbox?chat_id=8888&after=0")
+    assert status == 200
+    decoded = Json.decode(body)
+    assert decoded["pruned"] == true
+    assert decoded["chat_id"] == 8_888
+    assert decoded["messages"] == []
+
+    # Active tracked id: no pruned key.
+    {status, body} = TestHelpers.http_request(s.port, "GET", "/inbox?chat_id=10&after=0")
+    assert status == 200
+    refute Map.has_key?(Json.decode(body), "pruned")
+
+    # Never-registered id: no pruned key.
+    {status, body} = TestHelpers.http_request(s.port, "GET", "/inbox?chat_id=424242&after=0")
+    assert status == 200
+    refute Map.has_key?(Json.decode(body), "pruned")
+
+    # Address form: no pruned key even though it resolves to a chat.
+    encoded = URI.encode_query(%{"address" => "alice@example.org"})
+    {status, body} = TestHelpers.http_request(s.port, "GET", "/inbox?#{encoded}&after=0")
+    assert status == 200
+    assert Json.decode(body)["chat_id"] == 10
+    refute Map.has_key?(Json.decode(body), "pruned")
   end
 end
