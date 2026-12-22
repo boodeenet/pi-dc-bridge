@@ -481,7 +481,7 @@ defmodule PiDcBridge.Config do
   defp normalize_file_config(_), do: %{}
 
   defp put_alias(map, key, value) do
-    if Map.get(map, key) in [nil, ""] and value not in [nil, ""] do
+    if blank?(Map.get(map, key)) and not blank?(value) do
       Map.put(map, key, value)
     else
       map
@@ -526,8 +526,15 @@ defmodule PiDcBridge.Config do
     error -> {:error, Exception.message(error)}
   end
 
+  # Whitespace-only strings count as absent and fall through to the next
+  # source. Non-binaries (false, 0, lists, ...) are never blank, so e.g. a
+  # file `"ack_enabled" => false` or `"pi_args" => [...]` is preserved.
+  defp blank?(value) when is_nil(value), do: true
+  defp blank?(value) when is_binary(value), do: String.trim(value) == ""
+  defp blank?(_value), do: false
+
   defp first_present(values) do
-    Enum.find(values, &(&1 not in [nil, ""]))
+    Enum.find(values, &(not blank?(&1)))
   end
 
   defp first_present_including_empty(values), do: Enum.find(values, &(not is_nil(&1)))
