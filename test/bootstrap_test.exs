@@ -35,7 +35,7 @@ defmodule PiDcBridge.BootstrapTest do
 
     assert [%{"params" => [1, "alice@example.org", nil]}] = calls(log, "create_contact")
     assert [%{"params" => [1, 10]}] = calls(log, "create_chat_by_contact_id")
-    assert [%{"params" => [1, 1010, true, false]}] = calls(log, "get_message_ids")
+    assert [%{"params" => [1, 1010, false, false]}] = calls(log, "get_message_ids")
 
     assert [%{"params" => [1, 1010, %{"text" => text}]}] = calls(log, "send_msg")
     assert text =~ "pi-dc-bridge"
@@ -80,6 +80,52 @@ defmodule PiDcBridge.BootstrapTest do
 
     assert calls(log, "create_contact") == []
     assert [%{"params" => [1, 42]}] = calls(log, "create_chat_by_contact_id")
+    assert [%{"params" => [1, 1042, %{"text" => text}]}] = calls(log, "send_msg")
+    assert text =~ "pi-dc-bridge"
+  end
+
+  test "ignores Delta Chat info messages when checking for user messages", %{
+    tmp: tmp,
+    log: log
+  } do
+    preload = Path.join(tmp, "info-only-chat.json")
+
+    File.write!(
+      preload,
+      PiDcBridge.Json.encode!(%{
+        "contacts" => [
+          %{
+            "id" => 42,
+            "address" => "alice@example.org",
+            "name" => "Alice",
+            "isKeyContact" => false
+          }
+        ],
+        "chat_contacts" => %{"1042" => [1, 42]},
+        "messages" => [
+          %{
+            "id" => 15,
+            "chatId" => 1042,
+            "fromId" => 1,
+            "text" => "Messages are end-to-end encrypted.",
+            "isInfo" => true
+          }
+        ]
+      })
+    )
+
+    TestHelpers.put_env(%{"FAKE_DC_PRELOAD" => preload})
+    cfg = TestHelpers.make_config(tmp)
+    {:ok, dc} = TestHelpers.start_dc(cfg)
+    on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
+    assert DCClient.account_id(dc) == 1
+
+    assert Bootstrap.run(cfg, dc) == :ok
+
+    assert calls(log, "create_contact") == []
+    assert calls(log, "create_chat_by_contact_id") == []
+    assert [%{"params" => [1, 1042, false, false]}] = calls(log, "get_message_ids")
+    assert [%{"params" => [1, 15]}] = calls(log, "get_message")
     assert [%{"params" => [1, 1042, %{"text" => text}]}] = calls(log, "send_msg")
     assert text =~ "pi-dc-bridge"
   end
