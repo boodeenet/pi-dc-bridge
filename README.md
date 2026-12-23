@@ -105,18 +105,22 @@ Check that it is up:
 curl -sS http://127.0.0.1:4567/health
 ```
 
+Every start logs the account contact SecureJoin QR, for example
+`deltachat account contact securejoin qr=delta://join/...`. Open or scan that
+invite once in Delta Chat to exchange keys and create a verified 1:1 chat with
+the bot. Delta Chat refuses to send to contacts that have no key yet, so this
+invite is required for the first contact.
+
 Send a Delta Chat message to `bridge@example.org` from an allowlisted address.
 The bridge replies in the same chat. A message is accepted when its sender
 address **or** its chat id is on the allowlist; messages matching neither
 are ignored.
 
-On startup the bridge also sends one short greeting to each email address in
-the allowlist whose 1:1 chat has no user messages yet. Delta Chat info notices
-such as the encryption banner do not count as messages. That gives a new
-bridge a way to start the conversation without waiting for the contact to
-message first or scanning a QR code. Existing chats are not messaged again,
-numeric chat ids are skipped, and a failed greeting is logged and retried on
-the next start.
+On startup the bridge also attempts one short greeting to each email address
+in the allowlist whose 1:1 chat has no user messages yet, skipping Delta Chat
+info notices such as the encryption banner. The greeting only succeeds for
+contacts that already have a key; contacts without a key log a warning until
+the SecureJoin invite is accepted. Numeric chat ids are skipped.
 
 Keep the starting directory stable. `deltachat-rpc-server` stores its account
 database in `accounts/` relative to the process current directory;

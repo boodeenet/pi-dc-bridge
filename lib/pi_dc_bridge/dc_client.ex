@@ -194,6 +194,7 @@ defmodule PiDcBridge.DCClient do
     try do
       {account_id, state} = setup_account(state)
       state = %{state | account_id: account_id}
+      state = log_account_contact_qr(state, account_id)
       state = start_poll(state)
       Logger.info("deltachat rpc server ready account_id=#{account_id}")
       {:noreply, state}
@@ -381,14 +382,6 @@ defmodule PiDcBridge.DCClient do
 
     state = select_and_start(state, account_id)
     write_account_id(account_file, account_id)
-
-    state =
-      if present?(config.account_qr) do
-        log_account_contact_qr(state, account_id)
-      else
-        state
-      end
-
     {account_id, state}
   end
 
