@@ -3,8 +3,8 @@
 # Runtime image for pi-dc-bridge with deltachat-rpc-server and pi (plus Node).
 # Build with: podman build -t pi-dc-bridge .
 
-ARG ELIXIR_IMAGE=hexpm/elixir:1.19.5-erlang-28.5.0.1-debian-bookworm-20261123-slim
-ARG NODE_IMAGE=node:24.24-bookworm-slim
+ARG ELIXIR_IMAGE=docker.io/hexpm/elixir:1.19.5-erlang-28.5.0.1-debian-bookworm-20261123-slim
+ARG NODE_IMAGE=docker.io/library/node:24.24-bookworm-slim
 
 FROM ${ELIXIR_IMAGE} AS build
 

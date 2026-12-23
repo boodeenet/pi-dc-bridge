@@ -14,6 +14,8 @@ defmodule PiDcBridge.ContainerfileTest do
 
     assert content =~ "AS build"
     assert content =~ ~S(FROM ${NODE_IMAGE} AS runtime)
+    assert content =~ "ARG ELIXIR_IMAGE=docker.io/hexpm/elixir:"
+    assert content =~ "ARG NODE_IMAGE=docker.io/library/node:"
     assert content =~ "COPY mix.exs ./"
     assert content =~ "COPY config ./config"
     assert content =~ "COPY lib ./lib"
