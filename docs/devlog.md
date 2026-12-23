@@ -134,6 +134,7 @@ Out of scope:
 
 ### 2026-12-23
 
+- README rework: Quick start now explains the three account-linking paths (new address/password account, unencrypted backup, DCACCOUNT:/DCLOGIN: QR) and absorbs Chatmail details; removed validation and Legacy Node sections, renamed the pi extension section with TUI-only activation wording, and preserved test-asserted deployment strings.
 - Container image: added multi-stage `Containerfile` and `.containerignore` (Debian runtime with release, `deltachat-rpc-server`, Node, `pi`, console logging, state volume, control port env), README Podman build/run section, and static Containerfile/README tests.
 - Containerfile base images are fully qualified (`docker.io/...`) so hosts without unqualified-search registries can build; regression test added.
 
