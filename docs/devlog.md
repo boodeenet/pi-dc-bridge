@@ -134,6 +134,7 @@ Out of scope:
 
 ### 2026-12-23
 
+- Allowlist startup bootstrap: `PiDcBridge.Bootstrap` runs once as a temporary supervised child after `DCClient` and sends a fixed first 1:1 message to each allowlisted email address whose DM chat has no messages (creating contact/chat via `create_contact`/`create_chat_by_contact_id`, checking `get_message_ids`); skips numeric chat ids, is idempotent across restarts, logs token-free per-address failures without crashing, and needs no extra config. Fake DC RPCs, `test/bootstrap_test.exs`, and README updated.
 - Fix chatmail QR provisioning against deltachat-rpc-server v2.73.0: read the configured address from `list_transports` (the JSON-RPC `get_config` key `configured_addr` is not exposed and fails with rpc_error -1) and delete a failed new account with `remove_account` (not `delete_account`); fake DC server and regression tests updated, including cleanup-failure logging.
 - README rework: Quick start now explains the three account-linking paths (new address/password account, unencrypted backup, DCACCOUNT:/DCLOGIN: QR) and absorbs Chatmail details; removed validation and Legacy Node sections, renamed the pi extension section with TUI-only activation wording, and preserved test-asserted deployment strings.
 - Container image: added multi-stage `Containerfile` and `.containerignore` (Debian runtime with release, `deltachat-rpc-server`, Node, `pi`, console logging, state volume, control port env), README Podman build/run section, and static Containerfile/README tests.
