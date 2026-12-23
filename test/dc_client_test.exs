@@ -121,6 +121,27 @@ defmodule PiDcBridge.DCClientTest do
     assert add_accounts == 1
     start_ios = Enum.count(entries, &(&1["method"] == "start_io"))
     assert start_ios == 2
+
+    contact_qr_calls =
+      Enum.count(entries, fn entry ->
+        entry["method"] == "get_chat_securejoin_qr_code" and entry["params"] == [1, nil]
+      end)
+
+    assert contact_qr_calls == 2
+  end
+
+  test "logs contact securejoin QR for password-created account", %{tmp: tmp} do
+    cfg = TestHelpers.make_config(tmp)
+
+    captured =
+      capture_log([level: :info], fn ->
+        {:ok, dc} = TestHelpers.start_dc(cfg)
+        on_exit(fn -> TestHelpers.stop_if_alive(dc) end)
+        assert DCClient.account_id(dc) == 1
+      end)
+
+    assert captured =~ "deltachat account contact securejoin qr=delta://join/account"
+    refute captured =~ "supersecret"
   end
 
   test "imports backup when backup is configured", %{tmp: tmp, log: log} do
@@ -584,7 +605,10 @@ defmodule PiDcBridge.DCClientTest do
     refute Enum.any?(TestHelpers.log_entries(log), &(&1["method"] == "remove_account"))
   end
 
-  test "password and backup both set provision in order without QR RPCs", %{tmp: tmp, log: log} do
+  test "password and backup both set provision in order without QR transport RPCs", %{
+    tmp: tmp,
+    log: log
+  } do
     backup = Path.join(tmp, "both.backup")
     File.write!(backup, "not a real backup")
 
