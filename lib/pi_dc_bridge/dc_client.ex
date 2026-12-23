@@ -132,7 +132,7 @@ defmodule PiDcBridge.DCClient do
         client \\ __MODULE__,
         account_id,
         chat_id,
-        info_only \\ true,
+        info_only \\ false,
         add_daymarker \\ false
       ) do
     call(client, "get_message_ids", [account_id, chat_id, info_only, add_daymarker])

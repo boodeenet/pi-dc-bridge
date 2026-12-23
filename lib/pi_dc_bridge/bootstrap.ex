@@ -73,11 +73,26 @@ defmodule PiDcBridge.Bootstrap do
   defp bootstrap_address(dc, account_id, address) do
     with {:ok, contact_id} <- contact_id(dc, account_id, address),
          {:ok, chat_id} <- chat_id(dc, account_id, contact_id, address) do
-      case DCClient.get_message_ids(dc, account_id, chat_id) do
-        {:ok, []} -> send_first_message(dc, account_id, chat_id, address)
-        {:ok, [_ | _]} -> :ok
-        _ -> fail(address, "get_message_ids")
+      case chat_has_user_messages?(dc, account_id, chat_id) do
+        {:ok, false} -> send_first_message(dc, account_id, chat_id, address)
+        {:ok, true} -> :ok
+        {:error, step} -> fail(address, step)
       end
+    end
+  end
+
+  defp chat_has_user_messages?(dc, account_id, chat_id) do
+    with {:ok, ids} when is_list(ids) <-
+           DCClient.get_message_ids(dc, account_id, chat_id, false, false) do
+      Enum.reduce_while(ids, {:ok, false}, fn message_id, _acc ->
+        case DCClient.get_message(dc, account_id, message_id) do
+          {:ok, %{"isInfo" => true}} -> {:cont, {:ok, false}}
+          {:ok, %{}} -> {:halt, {:ok, true}}
+          _ -> {:halt, {:error, "get_message"}}
+        end
+      end)
+    else
+      _ -> {:error, "get_message_ids"}
     end
   end
 
