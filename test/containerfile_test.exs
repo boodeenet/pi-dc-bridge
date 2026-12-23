@@ -1,0 +1,71 @@
+defmodule PiDcBridge.ContainerfileTest do
+  use ExUnit.Case, async: false
+
+  @containerfile Path.expand("../Containerfile", __DIR__)
+  @containerignore Path.expand("../.containerignore", __DIR__)
+  @readme Path.expand("../README.md", __DIR__)
+
+  test "Containerfile is a pinned multi-stage release image" do
+    assert File.exists?(@containerfile)
+    content = File.read!(@containerfile)
+
+    refute content =~ "djinn"
+    refute content =~ "/home/"
+
+    assert content =~ "AS build"
+    assert content =~ ~S(FROM ${NODE_IMAGE} AS runtime)
+    assert content =~ "COPY mix.exs ./"
+    assert content =~ "COPY config ./config"
+    assert content =~ "COPY lib ./lib"
+    assert content =~ "COPY rel ./rel"
+    assert content =~ "mix release pi_dc_bridge --overwrite"
+
+    assert content =~ "apt-get install -y --no-install-recommends"
+    assert content =~ "chatmail/core/releases/download"
+    assert content =~ "deltachat-rpc-server-${DC_ARCH}-linux"
+    assert content =~ "@earendil-works/pi-coding-agent@${PI_VERSION}"
+
+    for needle <- [
+          "HOME=/root",
+          "PI_DC_CONFIG=/etc/pi_dc_bridge/config.json",
+          "LOG_FILE=\"\"",
+          "RELEASE_DISTRIBUTION=none",
+          "SEND_CONTROL_BIND=0.0.0.0",
+          "WORKDIR /var/lib/pi_dc_bridge",
+          ~S(VOLUME ["/var/lib/pi_dc_bridge"]),
+          "EXPOSE 4567",
+          ~S(ENTRYPOINT ["/opt/pi_dc_bridge/bin/pi_dc_bridge"]),
+          ~S(CMD ["start"])
+        ] do
+      assert content =~ needle, "Containerfile is missing #{inspect(needle)}"
+    end
+  end
+
+  test ".containerignore excludes secrets, local state and build output" do
+    assert File.exists?(@containerignore)
+
+    patterns =
+      @containerignore
+      |> File.read!()
+      |> String.split("\n")
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#")))
+
+    for pattern <- ["/.git", "/_build", "/accounts", "/data", "/config.json", "/erl_crash.dump"] do
+      assert pattern in patterns, ".containerignore is missing #{pattern}"
+    end
+  end
+
+  test "README documents the Podman build and run commands" do
+    readme = File.read!(@readme)
+
+    assert readme =~ "### Container image (Podman)"
+    assert readme =~ "podman build -t pi-dc-bridge ."
+    assert readme =~ "podman run"
+    assert readme =~ "/etc/pi_dc_bridge/config.json"
+    assert readme =~ "/var/lib/pi_dc_bridge"
+    assert readme =~ "pi-dc-bridge-state:/var/lib/pi_dc_bridge"
+    assert readme =~ "127.0.0.1:4567:4567"
+    assert readme =~ "/workspace"
+  end
+end
