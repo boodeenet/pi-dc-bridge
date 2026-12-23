@@ -135,6 +135,7 @@ Out of scope:
 ### 2026-12-23
 
 - Container image: added multi-stage `Containerfile` and `.containerignore` (Debian runtime with release, `deltachat-rpc-server`, Node, `pi`, console logging, state volume, control port env), README Podman build/run section, and static Containerfile/README tests.
+- Containerfile base images are fully qualified (`docker.io/...`) so hosts without unqualified-search registries can build; regression test added.
 
 ### 2026-12-22
 
