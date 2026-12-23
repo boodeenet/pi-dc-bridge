@@ -13,6 +13,7 @@ defmodule PiDcBridge.SendControl do
   alias PiDcBridge.{Config, DCClient, Inbox, Json, ProvisionedGroups, Telemetry}
 
   @max_request_bytes 64 * 1024
+  @max_drain_bytes 1024 * 1024
 
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name)
@@ -49,6 +50,7 @@ defmodule PiDcBridge.SendControl do
     else
       case listen(config) do
         {:ok, lsock, port} ->
+          maybe_warn_no_token_non_loopback(config, port)
           spawn_link(fn -> accept_loop(lsock, dc, config, inbox, provisioned_groups) end)
           {:ok, %{state | lsock: lsock, port: port}}
 
@@ -105,6 +107,44 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
+  # A token-free control listener on a non-loopback address is reachable
+  # by anyone who can reach the port; warn once at startup (authorization
+  # behavior itself is unchanged).
+  defp maybe_warn_no_token_non_loopback(config, port) when is_integer(port) and port > 0 do
+    bind = Map.get(config, :send_control_bind, "127.0.0.1") || "127.0.0.1"
+    token = Map.get(config, :send_control_token)
+
+    if not loopback_bind?(bind) and token_blank?(token) do
+      Logger.warning(
+        "send control listening on non-loopback address #{bind}:#{port} without a send_control_token; anyone who can reach it can use the control API"
+      )
+    end
+
+    :ok
+  end
+
+  defp maybe_warn_no_token_non_loopback(_config, _port), do: :ok
+
+  # Match authorize/2 exactly: only nil and "" mean unauthenticated, so a
+  # whitespace-only (or otherwise non-empty) token in a manually built
+  # config must not trigger a warning claiming there is no token.
+  defp token_blank?(nil), do: true
+  defp token_blank?(""), do: true
+  defp token_blank?(_token), do: false
+
+  defp loopback_bind?(bind) when is_binary(bind) do
+    case :inet.parse_address(String.to_charlist(bind)) do
+      {:ok, {127, _a, _b, _c}} -> true
+      {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
+      {:ok, {0, 0, 0, 0, 0, 65535, hi, _lo}} -> Bitwise.band(hi, 0xFF00) == 0x7F00
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  defp loopback_bind?(_bind), do: false
+
   defp accept_loop(lsock, dc, config, inbox, pg) do
     case :gen_tcp.accept(lsock) do
       {:ok, sock} ->
@@ -139,7 +179,36 @@ defmodule PiDcBridge.SendControl do
           _, _ -> :ok
         end
     after
-      :gen_tcp.close(sock)
+      try do
+        drain_pending_request(sock)
+      rescue
+        _ -> :ok
+      catch
+        _, _ -> :ok
+      end
+
+      try do
+        :gen_tcp.close(sock)
+      rescue
+        _ -> :ok
+      catch
+        _, _ -> :ok
+      end
+    end
+  end
+
+  # Drain any pending request bytes (bounded) before close so closing
+  # does not RST before the response is delivered. A short recv timeout
+  # (rather than 0) keeps draining while a client is still sending.
+  # This runs on every path, including error responses (400/413/415/etc.).
+  defp drain_pending_request(sock), do: drain_pending_request(sock, @max_drain_bytes)
+
+  defp drain_pending_request(_sock, remaining) when remaining <= 0, do: :ok
+
+  defp drain_pending_request(sock, remaining) do
+    case :gen_tcp.recv(sock, 0, 10) do
+      {:ok, data} -> drain_pending_request(sock, remaining - byte_size(data))
+      {:error, _reason} -> :ok
     end
   end
 

@@ -14,7 +14,9 @@ When `send_control_token` is set, every route except `GET /health` requires one 
 
 Missing or wrong credentials return `401` with
 `{"ok": false, "error": "unauthorized"}`. The token is never logged or
-returned in responses.
+returned in responses. Binding a non-loopback address without a
+`send_control_token` logs a startup warning (anyone who can reach the
+port can use the control API).
 
 All `POST` routes (`/inbox/register`, `/inbox/unregister`, `/sessions`,
 `/send`) additionally require `content-type: application/json`

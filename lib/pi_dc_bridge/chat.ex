@@ -481,7 +481,7 @@ defmodule PiDcBridge.Chat do
   end
 
   defp handle_model(rest, state) do
-    args = String.split(rest || "", ~r/\s+/, trim: true)
+    args = String.split(rest, ~r/\s+/, trim: true)
 
     case args do
       [] ->
@@ -619,27 +619,33 @@ defmodule PiDcBridge.Chat do
   defp session_line(_key, nil), do: nil
   defp session_line(key, value), do: "#{key}: #{value}"
 
-  defp apply_model(%{model: nil} = state), do: state
-
   defp apply_model(state) do
-    if state.pi && Process.alive?(state.pi) do
-      provider = state.model["provider"] || state.model[:provider]
+    pi = Map.get(state, :pi)
 
-      model_id =
-        state.model["id"] || state.model[:id] || state.model["modelId"] || state.model[:modelId]
+    if is_pid(pi) and Process.alive?(pi) do
+      model = Map.get(state, :model)
 
-      if provider && model_id do
-        case safe_request(fn -> PiClient.set_model(state.pi, provider, model_id) end) do
-          {:ok, _} ->
-            :ok
+      if is_map(model) do
+        provider = model["provider"] || model[:provider]
 
-          {:error, error} ->
-            Logger.warning(
-              "could not reapply model chat_id=#{state.chat_id} model=#{provider}/#{model_id}: #{inspect(error)}"
-            )
+        model_id =
+          model["id"] || model[:id] || model["modelId"] || model[:modelId]
 
-          other ->
-            Logger.warning("could not reapply model chat_id=#{state.chat_id}: #{inspect(other)}")
+        if provider && model_id do
+          case safe_request(fn -> PiClient.set_model(pi, provider, model_id) end) do
+            {:ok, _} ->
+              :ok
+
+            {:error, error} ->
+              Logger.warning(
+                "could not reapply model chat_id=#{state.chat_id} model=#{provider}/#{model_id}: #{inspect(error)}"
+              )
+
+            other ->
+              Logger.warning(
+                "could not reapply model chat_id=#{state.chat_id}: #{inspect(other)}"
+              )
+          end
         end
       end
     end

@@ -55,6 +55,10 @@ pi_dc_bridge_start()
 	fi
 
 	cookie="$(cat "${pi_dc_bridge_cookie_file}")"
+	if [ -L "${pi_dc_bridge_log}" ]; then
+		warn "${pi_dc_bridge_log} must not be a symlink"
+		return 1
+	fi
 	mkdir -p "$(dirname "${pi_dc_bridge_log}")"
 	touch "${pi_dc_bridge_log}"
 	chown "${pi_dc_bridge_user}" "${pi_dc_bridge_log}" 2>/dev/null || true
@@ -78,7 +82,7 @@ pi_dc_bridge_start()
 		esac
 	fi
 
-	${command} -p "${pidfile}" -u "${pi_dc_bridge_user}" \
+	${command} -o "${pi_dc_bridge_log}" -p "${pidfile}" -u "${pi_dc_bridge_user}" \
 		env \
 		RELEASE_COOKIE="${cookie}" \
 		RELEASE_NODE="${RELEASE_NODE:-pi_dc_bridge@127.0.0.1}" \
@@ -188,8 +192,10 @@ pi_dc_bridge_stop()
 	cd "${pi_dc_bridge_dir}" || return 1
 
 	if [ -n "${cookie}" ]; then
-		if RELEASE_COOKIE="${cookie}" \
+		if env \
+			RELEASE_COOKIE="${cookie}" \
 			RELEASE_NODE="${RELEASE_NODE:-pi_dc_bridge@127.0.0.1}" \
+			${pi_dc_bridge_env} \
 			"${pi_dc_bridge_dir}/bin/pi_dc_bridge" stop; then
 			rpc_ok=1
 		fi

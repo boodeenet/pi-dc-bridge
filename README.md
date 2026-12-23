@@ -30,6 +30,7 @@ groups of their own.
 - [Metrics](#metrics)
 - [Release and deployment](#release-and-deployment)
 - [Development](#development)
+  - [Dialyzer](#dialyzer)
   - [Tests](#tests)
   - [Introspection and telemetry](#introspection-and-telemetry)
 
@@ -469,8 +470,10 @@ The release lives in `/opt/pi_dc_bridge`; `/var/lib/pi_dc_bridge` is the
 working directory, so Delta Chat `accounts/` and bridge `data/` are stored
 there. The image reads `/etc/pi_dc_bridge/config.json` (an empty `{}` by
 default, so environment-only configuration also works), logs to the container
-console (`LOG_FILE` is empty), and sets `SEND_CONTROL_BIND=0.0.0.0` so a
-published port reaches the control API. The image runs as root inside the
+console (`LOG_FILE` is empty). The control API stays loopback-bound by
+default (the image does not set `SEND_CONTROL_BIND=0.0.0.0`); to publish
+it, pass `-e SEND_CONTROL_BIND=0.0.0.0` and `-e SEND_CONTROL_TOKEN=...` at
+run time. The image runs as root inside the
 container; with rootless Podman that maps to your host user, keeping bind
 mounts usable.
 
@@ -480,6 +483,8 @@ volume:
 ```sh
 podman run --rm -it --name pi-dc-bridge \
   -p 127.0.0.1:4567:4567 \
+  -e SEND_CONTROL_BIND=0.0.0.0 \
+  -e SEND_CONTROL_TOKEN=change-me \
   -v "$HOME/pi-dc-bridge-config.json:/etc/pi_dc_bridge/config.json:ro" \
   -v "$HOME/.pi:/root/.pi" \
   -v "$PWD:/workspace" \
@@ -488,9 +493,10 @@ podman run --rm -it --name pi-dc-bridge \
 ```
 
 Point `default_cwd` at `/workspace` in the config (or pass
-`-e DEFAULT_CWD=/workspace`) and publish the control port to localhost only;
-set `send_control_token` when the API is not strictly local. Then check
-health and logs:
+`-e DEFAULT_CWD=/workspace`) and publish the control port to localhost only
+(`127.0.0.1:4567:4567`); set `SEND_CONTROL_TOKEN` (or `send_control_token`
+in the config) whenever the control API is exposed, even to localhost.
+Then check health and logs:
 
 ```sh
 curl -sS http://127.0.0.1:4567/health
@@ -504,6 +510,26 @@ override the bundled versions: `DC_VERSION` (default `v2.73.0`), `DC_ARCH`
 `NODE_IMAGE`.
 
 ## Development
+
+### Dialyzer
+
+```sh
+mix dialyzer
+```
+
+This compiles the project, builds a cached Dialyzer PLT under
+`_build/dialyzer/` (named with the Elixir and OTP/ERTS versions, so a toolchain
+upgrade picks a fresh PLT) on first use, and then analyses the compiled
+beams. Warnings are printed in full and `mix dialyzer` exits nonzero if
+Dialyzer reports any. To rebuild the PLT from scratch, pass
+`--rebuild-plt` after the `--` separator:
+
+```sh
+mix dialyzer -- --rebuild-plt
+```
+
+No Hex dependencies are needed (`scripts/dialyzer.sh` drives the `dialyzer`
+CLI directly). `mix dialyzer -- --help` shows the script usage.
 
 ### Tests
 

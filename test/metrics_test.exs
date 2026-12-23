@@ -182,6 +182,38 @@ defmodule PiDcBridge.MetricsTest do
     assert Process.alive?(self())
   end
 
+  test "oversized request without header terminator returns 413", ctx do
+    %{port: port, pid: pid} = start_metrics(ctx)
+
+    {:ok, sock} =
+      :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, packet: :raw, active: false], 2_000)
+
+    response =
+      try do
+        oversized = "GET /metrics HTTP/1.1\r\n" <> String.duplicate("x", 70_000)
+        :ok = :gen_tcp.send(sock, oversized)
+
+        read_all = fn read_all, acc ->
+          case :gen_tcp.recv(sock, 0, 2_000) do
+            {:ok, data} -> read_all.(read_all, acc <> data)
+            {:error, _} -> acc
+          end
+        end
+
+        read_all.(read_all, "")
+      after
+        :gen_tcp.close(sock)
+      end
+
+    assert response =~ "HTTP/1.1 413 Payload Too Large"
+    [_headers, body] = String.split(response, "\r\n\r\n", parts: 2)
+    assert body == "request too large\n"
+    _ = :sys.get_state(pid)
+
+    {status, _headers, _body} = scrape(port)
+    assert status == 200
+  end
+
   test "garbage/partial HTTP request does not kill accept loop", ctx do
     %{port: port, pid: pid} = start_metrics(ctx)
 

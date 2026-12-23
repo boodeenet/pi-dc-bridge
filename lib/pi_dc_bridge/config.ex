@@ -179,9 +179,6 @@ defmodule PiDcBridge.Config do
          {:ok, decoded} <- decode_json(binary) do
       {:ok, decoded}
     else
-      {:error, %File.Error{} = error} ->
-        {:error, "bad path: config file cannot be read: #{path} (#{Exception.message(error)})"}
-
       {:error, reason} when is_atom(reason) ->
         {:error, "bad path: config file cannot be read: #{path} (#{reason})"}
 
@@ -192,7 +189,7 @@ defmodule PiDcBridge.Config do
 
   @spec write_file(String.t(), t() | map()) :: :ok | {:error, String.t()}
   def write_file(path, %__MODULE__{} = cfg) do
-    cfg |> Map.from_struct() |> write_file(path)
+    write_file(path, Map.from_struct(cfg))
   end
 
   def write_file(path, map) when is_binary(path) and is_map(map) do
@@ -202,28 +199,98 @@ defmodule PiDcBridge.Config do
     with :ok <- File.mkdir_p(dir) do
       tmp = "#{path}.tmp.#{System.unique_integer([:positive])}"
 
-      try do
-        # Create with 0600 before writing anything so the secret never has a
-        # window with looser permissions.
-        {:ok, fd} = File.open(tmp, [:write, :binary, :exclusive])
-        File.chmod(tmp, 0o600)
+      case atomic_write_config(tmp, path, map) do
+        :ok ->
+          :ok
 
-        :ok =
-          IO.binwrite(fd, Json.encode!(map) <> "\n")
-          |> then(fn _ -> :ok end)
-
-        :ok = File.close(fd)
-        :ok = File.chmod(tmp, 0o600)
-        :ok = File.rename(tmp, path)
-        :ok
-      rescue
-        error ->
-          File.rm(tmp)
-          {:error, "bad path: cannot write config file: #{path} (#{Exception.message(error)})"}
+        {:error, reason, remove_note} ->
+          {:error, "bad path: cannot write config file: #{path} (#{reason})" <> remove_note}
       end
     else
       {:error, reason} -> {:error, "bad path: cannot create config directory: #{dir} (#{reason})"}
     end
+  end
+
+  # The temp file is created exclusively, then chmod'ed to 0600
+  # immediately before any content is written, so the secret never has a
+  # window with looser permissions after that chmod. Every step is checked
+  # and the fd is closed on all paths. The temp file is removed here, only
+  # on paths after this process successfully created it, so a failed open
+  # (e.g. :eexist from another process's temp file) never deletes that file.
+  # Returns {:error, reason, remove_note} where remove_note is "" unless
+  # removing a temp file this process created actually failed.
+  defp atomic_write_config(tmp, path, map) do
+    case encode_config(map) do
+      {:error, reason} ->
+        {:error, reason, ""}
+
+      {:ok, encoded} ->
+        case File.open(tmp, [:write, :binary, :exclusive]) do
+          {:ok, fd} ->
+            # Each phase converts unexpected raises to
+            # {:error, Exception.message(error)}; the fd is closed exactly
+            # once below even when the write phase raises. Write errors
+            # take precedence over close errors, as before, and error
+            # paths still clean up the temp file via remove_tmp_note/1.
+            write_result =
+              try do
+                with :ok <- File.chmod(tmp, 0o600),
+                     :ok <- IO.binwrite(fd, encoded) do
+                  :ok
+                end
+              rescue
+                error -> {:error, Exception.message(error)}
+              end
+
+            close_result =
+              try do
+                File.close(fd)
+              rescue
+                error -> {:error, Exception.message(error)}
+              end
+
+            result =
+              cond do
+                write_result != :ok ->
+                  write_result
+
+                close_result != :ok ->
+                  close_result
+
+                true ->
+                  try do
+                    with :ok <- File.chmod(tmp, 0o600),
+                         :ok <- File.rename(tmp, path) do
+                      :ok
+                    end
+                  rescue
+                    error -> {:error, Exception.message(error)}
+                  end
+              end
+
+            case result do
+              :ok -> :ok
+              {:error, reason} -> {:error, reason, remove_tmp_note(tmp)}
+            end
+
+          {:error, reason} ->
+            {:error, reason, ""}
+        end
+    end
+  end
+
+  defp remove_tmp_note(tmp) do
+    case File.rm(tmp) do
+      :ok -> ""
+      {:error, :enoent} -> ""
+      {:error, rm_reason} -> " (could not remove temporary file #{tmp}: #{rm_reason})"
+    end
+  end
+
+  defp encode_config(map) do
+    {:ok, Json.encode!(map) <> "\n"}
+  rescue
+    error -> {:error, Exception.message(error)}
   end
 
   @spec redact(t() | map()) :: map()
@@ -231,18 +298,47 @@ defmodule PiDcBridge.Config do
 
   def redact(map) when is_map(map) do
     map
-    |> Map.put(:password, if(map[:password] in [nil, ""], do: nil, else: "***"))
-    |> Map.put(
-      :send_control_token,
-      if(map[:send_control_token] in [nil, ""], do: nil, else: "***")
-    )
-    |> Map.put(:account_qr, if(map[:account_qr] in [nil, ""], do: nil, else: "***"))
+    |> redact_secret(:password)
+    |> redact_secret(:send_control_token)
+    |> redact_secret(:account_qr)
+  end
+
+  # Redact whichever key form (atom or string) is present; never add the
+  # other form to a map.
+  defp redact_secret(map, key) do
+    map
+    |> redact_secret_key(key)
+    |> redact_secret_key(Atom.to_string(key))
+  end
+
+  defp redact_secret_key(map, key) do
+    if Map.has_key?(map, key) do
+      Map.update!(map, key, fn value ->
+        if value in [nil, ""], do: nil, else: "***"
+      end)
+    else
+      map
+    end
   end
 
   @spec log_level(t()) :: atom()
-  def log_level(%__MODULE__{log_level: level}) do
-    level |> to_string() |> String.downcase() |> String.to_atom()
+  def log_level(%__MODULE__{log_level: level}) when is_binary(level) do
+    case level |> String.trim() |> String.downcase() do
+      "debug" -> :debug
+      "info" -> :info
+      "notice" -> :notice
+      "warning" -> :warning
+      "error" -> :error
+      "critical" -> :critical
+      _ -> :info
+    end
   end
+
+  def log_level(%__MODULE__{log_level: level})
+      when level in [:debug, :info, :notice, :warning, :error, :critical],
+      do: level
+
+  def log_level(%__MODULE__{}), do: :info
 
   @spec logger_handler_config(t(), String.t()) :: map()
   def logger_handler_config(%__MODULE__{} = cfg, log_file) do
@@ -486,8 +582,6 @@ defmodule PiDcBridge.Config do
     |> put_legacy_pi_args()
   end
 
-  defp normalize_file_config(_), do: %{}
-
   defp put_alias(map, key, value) do
     if blank?(Map.get(map, key)) and not blank?(value) do
       Map.put(map, key, value)
@@ -510,8 +604,8 @@ defmodule PiDcBridge.Config do
   end
 
   defp legacy_pi_args(value) when is_list(value) do
-    args = Enum.map(value, &to_string/1)
-    if "--mode" in args, do: args, else: ["--mode", "rpc" | args]
+    # Pass elements through unvalidated; parse_pi_args/1 rejects non-binaries.
+    if "--mode" in value, do: value, else: ["--mode", "rpc" | value]
   end
 
   defp legacy_pi_args(value) when is_binary(value) do
@@ -519,7 +613,12 @@ defmodule PiDcBridge.Config do
     if "--mode" in args, do: args, else: ["--mode", "rpc" | args]
   end
 
-  defp legacy_pi_args(_), do: ["--mode", "rpc"]
+  defp legacy_pi_args(nil), do: ["--mode", "rpc"]
+
+  # Malformed scalars (numbers, booleans, maps, ...) pass through so
+  # parse_pi_args/1 rejects them with `invalid pi_args` instead of
+  # silently defaulting.
+  defp legacy_pi_args(value), do: value
 
   defp load_file_config(nil), do: {:ok, %{}}
   defp load_file_config(""), do: {:ok, %{}}
@@ -566,6 +665,17 @@ defmodule PiDcBridge.Config do
     # Normalize account_qr first so validate_addr/validate_account_qr/
     # validate_credentials only ever see nil or a trimmed binary.
     with {:ok, account_qr} <- parse_account_qr(cfg.account_qr),
+         {:ok, addr} <- parse_nullable_string(cfg.addr, "addr"),
+         {:ok, password} <- parse_nullable_string(cfg.password, "password"),
+         {:ok, backup} <- parse_nullable_string(cfg.backup, "backup"),
+         {:ok, send_control_token} <-
+           parse_nullable_string(cfg.send_control_token, "send control token"),
+         {:ok, data_dir} <- parse_required_string(cfg.data_dir, "data dir"),
+         {:ok, dc_server} <- parse_required_string(cfg.dc_server, "dc server"),
+         {:ok, pi_bin} <- parse_required_string(cfg.pi_bin, "pi bin"),
+         {:ok, default_cwd} <- parse_required_string(cfg.default_cwd, "default cwd"),
+         {:ok, steer_mode} <- parse_required_string(cfg.steer_mode, "steer mode"),
+         {:ok, log_level} <- parse_required_string(cfg.log_level, "log level"),
          {:ok, allowlist} <- parse_allowlist(cfg.allowlist),
          {:ok, pi_args} <- parse_pi_args(cfg.pi_args),
          {:ok, debounce} <- parse_int(cfg.progress_debounce_ms, "progress debounce"),
@@ -617,7 +727,11 @@ defmodule PiDcBridge.Config do
           {:ok,
            %{
              cfg
-             | account_qr: account_qr,
+             | addr: addr,
+               password: password,
+               backup: backup,
+               send_control_token: send_control_token,
+               account_qr: account_qr,
                allowlist: allowlist,
                pi_args: pi_args,
                progress_debounce_ms: debounce,
@@ -636,10 +750,12 @@ defmodule PiDcBridge.Config do
                chats: chats,
                external_chat_ids: external_chat_ids,
                external_chat_addresses: external_chat_addresses,
-               data_dir: Path.expand(to_string(cfg.data_dir)),
-               default_cwd: Path.expand(to_string(cfg.default_cwd)),
-               steer_mode: cfg.steer_mode |> to_string() |> String.downcase(),
-               log_level: cfg.log_level |> to_string() |> String.downcase()
+               data_dir: Path.expand(data_dir),
+               dc_server: dc_server,
+               pi_bin: pi_bin,
+               default_cwd: Path.expand(default_cwd),
+               steer_mode: steer_mode |> String.downcase(),
+               log_level: log_level |> String.downcase()
            }}
       end
     end
@@ -656,15 +772,29 @@ defmodule PiDcBridge.Config do
 
   defp parse_account_qr(_), do: {:error, "invalid account_qr: expected a string"}
 
-  defp parse_allowlist(value) when is_list(value) do
-    items =
-      value
-      |> Enum.flat_map(fn item -> String.split(to_string(item), [",", "\n"]) end)
-      |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.uniq()
+  defp parse_nullable_string(value, _label) when is_nil(value) or is_binary(value),
+    do: {:ok, value}
 
-    {:ok, items}
+  defp parse_nullable_string(_value, label),
+    do: {:error, "invalid #{label}: expected a string"}
+
+  defp parse_required_string(value, _label) when is_binary(value), do: {:ok, value}
+
+  defp parse_required_string(_value, label),
+    do: {:error, "invalid #{label}: expected a string"}
+
+  defp parse_allowlist(value) when is_list(value) do
+    case allowlist_items(value) do
+      {:ok, items} ->
+        {:ok,
+         items
+         |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
+         |> Enum.reject(&(&1 == ""))
+         |> Enum.uniq()}
+
+      {:error, _message} = error ->
+        error
+    end
   end
 
   defp parse_allowlist(nil), do: {:ok, []}
@@ -678,12 +808,48 @@ defmodule PiDcBridge.Config do
      |> Enum.uniq()}
   end
 
-  defp parse_pi_args(value) when is_list(value), do: {:ok, Enum.map(value, &to_string/1)}
+  defp parse_allowlist(value) do
+    {:error, "invalid allowlist: #{inspect(value)} is not a string or a list"}
+  end
+
+  defp allowlist_items(values) do
+    # Accumulate reversed chunks (prepend is O(1)) and reverse once at
+    # the end, preserving order without quadratic list concatenation.
+    result =
+      Enum.reduce_while(values, {:ok, []}, fn
+        item, {:ok, acc} when is_binary(item) ->
+          {:cont, {:ok, [String.split(item, [",", "\n"]) | acc]}}
+
+        item, {:ok, acc} when is_integer(item) ->
+          {:cont, {:ok, [[Integer.to_string(item)] | acc]}}
+
+        item, _acc ->
+          {:halt, {:error, "invalid allowlist: #{inspect(item)} is not a string"}}
+      end)
+
+    case result do
+      {:ok, chunks} -> {:ok, chunks |> Enum.reverse() |> Enum.concat()}
+      {:error, _message} = error -> error
+    end
+  end
+
+  defp parse_pi_args(value) when is_list(value) do
+    if Enum.all?(value, &is_binary/1) do
+      {:ok, value}
+    else
+      {:error, "invalid pi_args: expected a list of strings"}
+    end
+  end
+
   defp parse_pi_args(nil), do: {:ok, []}
 
   defp parse_pi_args(value) when is_binary(value) do
     # Shell-like split that keeps quoted arguments together.
     {:ok, split_args(value)}
+  end
+
+  defp parse_pi_args(_value) do
+    {:error, "invalid pi_args: expected a string or a list of strings"}
   end
 
   defp split_args(value) do
@@ -741,18 +907,27 @@ defmodule PiDcBridge.Config do
   end
 
   defp command_tokens_for_parse(value) when is_list(value) do
-    Enum.flat_map(value, fn item -> command_tokens_for_parse(to_string(item)) end)
+    Enum.flat_map(value, fn item -> command_tokens_for_parse(item) end)
   end
+
+  # Tokens for a commands value, or nil when any list element is not a
+  # binary (so callers can return their existing invalid-command error).
+  defp command_parse_tokens(value) when is_binary(value), do: command_tokens_for_parse(value)
+
+  defp command_parse_tokens(value) when is_list(value) do
+    if Enum.all?(value, &is_binary/1) do
+      command_tokens_for_parse(value)
+    else
+      nil
+    end
+  end
+
+  defp command_parse_tokens(_value), do: nil
 
   defp parse_commands(nil), do: {:ok, @all_commands}
 
   defp parse_commands(value) do
-    tokens =
-      cond do
-        is_binary(value) -> command_tokens_for_parse(value)
-        is_list(value) -> command_tokens_for_parse(value)
-        true -> nil
-      end
+    tokens = command_parse_tokens(value)
 
     cond do
       is_nil(tokens) ->
@@ -845,21 +1020,24 @@ defmodule PiDcBridge.Config do
 
   defp parse_chat_cwd(_key, nil), do: {:ok, nil}
 
-  defp parse_chat_cwd(key, value) do
-    raw = to_string(value)
-    path = Path.expand(raw)
+  defp parse_chat_cwd(key, value) when is_binary(value) do
+    path = Path.expand(value)
 
-    if String.trim(raw) != "" and File.dir?(path) do
+    if String.trim(value) != "" and File.dir?(path) do
       {:ok, path}
     else
       {:error, "bad path: chat #{key} cwd is not a directory: #{path}"}
     end
   end
 
+  defp parse_chat_cwd(key, _value) do
+    {:error, "invalid chat #{key} cwd: expected a string"}
+  end
+
   defp parse_chat_mode(_key, nil), do: {:ok, nil}
 
-  defp parse_chat_mode(key, value) do
-    mode = value |> to_string() |> String.trim() |> String.downcase()
+  defp parse_chat_mode(key, value) when is_binary(value) do
+    mode = value |> String.trim() |> String.downcase()
 
     if mode in @steer_modes do
       {:ok, mode}
@@ -867,6 +1045,10 @@ defmodule PiDcBridge.Config do
       {:error,
        "invalid chat #{key} mode: #{inspect(mode)} (expected one of #{Enum.join(@steer_modes, ", ")})"}
     end
+  end
+
+  defp parse_chat_mode(key, _value) do
+    {:error, "invalid chat #{key} mode: expected a string"}
   end
 
   defp parse_external_chat_ids(nil), do: {:ok, []}
@@ -1003,12 +1185,7 @@ defmodule PiDcBridge.Config do
   defp parse_chat_commands(_key, nil, _global), do: {:ok, nil}
 
   defp parse_chat_commands(key, value, global) do
-    tokens =
-      cond do
-        is_binary(value) -> command_tokens_for_parse(value)
-        is_list(value) -> command_tokens_for_parse(value)
-        true -> nil
-      end
+    tokens = command_parse_tokens(value)
 
     cond do
       is_nil(tokens) ->

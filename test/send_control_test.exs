@@ -402,6 +402,35 @@ defmodule PiDcBridge.SendControlTest do
     assert status == 401
   end
 
+  test "warns on token-free non-loopback bind, but not with a token or on loopback", ctx do
+    log =
+      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        start_control(ctx, %{"SEND_CONTROL_BIND" => "0.0.0.0"})
+      end)
+
+    assert log =~ "non-loopback"
+    assert log =~ "send_control_token"
+    assert log =~ "0.0.0.0"
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        start_control(ctx, %{
+          "SEND_CONTROL_BIND" => "0.0.0.0",
+          "SEND_CONTROL_TOKEN" => "sekret-token"
+        })
+      end)
+
+    refute log =~ "non-loopback"
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        start_control(ctx, %{"SEND_CONTROL_BIND" => "127.0.0.1"})
+      end)
+
+    refute log =~ "non-loopback"
+    refute log =~ "send_control_token"
+  end
+
   test "numeric allowlist entry permits that chat id directly", ctx do
     s = start_control(ctx, %{"DC_ALLOWLIST" => "20"})
 
@@ -564,6 +593,29 @@ defmodule PiDcBridge.SendControlTest do
         body
 
     assert raw_status(raw_http(s.port, request)) == 200
+  end
+
+  test "oversized header request without terminator returns 413 and closes socket", ctx do
+    s = start_control(ctx)
+
+    # No \r\n\r\n terminator and well over the 64 KiB header cap: the
+    # server must still deliver its 413 response (not RST-discard it
+    # behind unread request bytes) and then close the socket, which
+    # is what lets raw_read_all terminate.
+    request =
+      "POST /send HTTP/1.1\r\nhost: 127.0.0.1\r\n" <>
+        "content-type: application/json\r\n" <>
+        "x-pad: " <> String.duplicate("x", 70_000)
+
+    response = raw_http(s.port, request)
+    assert raw_status(response) == 413
+    assert response =~ "request too large"
+    assert response =~ "application/json"
+
+    # The listener must still serve afterwards.
+    {status, body} = TestHelpers.http_request(s.port, "GET", "/health", "", [])
+    assert status == 200
+    assert Json.decode(body)["ok"] == true
   end
 
   test "file send with and without text succeeds", ctx do

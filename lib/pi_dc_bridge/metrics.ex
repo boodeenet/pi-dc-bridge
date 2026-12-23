@@ -15,6 +15,7 @@ defmodule PiDcBridge.Metrics do
   alias PiDcBridge.Telemetry
 
   @max_request_bytes 64 * 1024
+  @max_drain_bytes 1024 * 1024
 
   # {key, help text} in stable render order. Keys are atoms; names are
   # rendered via Atom.to_string/1.
@@ -117,7 +118,7 @@ defmodule PiDcBridge.Metrics do
 
     if state[:tid] do
       try do
-        if :ets.info(state.tid) != false, do: :ets.delete(state.tid)
+        if :ets.info(state.tid) != :undefined, do: :ets.delete(state.tid)
       rescue
         _ -> :ok
       catch
@@ -301,8 +302,8 @@ defmodule PiDcBridge.Metrics do
           {status, content_type, body} = dispatch(method, path, pid)
           send_response(sock, status, content_type, body)
 
-        {:error, _status, message} ->
-          send_response(sock, 400, "text/plain; charset=utf-8", message <> "\n")
+        {:error, status, message} ->
+          send_response(sock, status, "text/plain; charset=utf-8", message <> "\n")
       end
     rescue
       _ ->
@@ -320,12 +321,35 @@ defmodule PiDcBridge.Metrics do
         end
     after
       try do
+        drain_pending_request(sock)
+      rescue
+        _ -> :ok
+      catch
+        _, _ -> :ok
+      end
+
+      try do
         :gen_tcp.close(sock)
       rescue
         _ -> :ok
       catch
         _, _ -> :ok
       end
+    end
+  end
+
+  # Drain any pending request bytes (bounded) before close so closing
+  # does not RST before the response is delivered. A short recv timeout
+  # (rather than 0) keeps draining while a client is still sending.
+  # This runs on every path, including error responses (400/413/415/etc.).
+  defp drain_pending_request(sock), do: drain_pending_request(sock, @max_drain_bytes)
+
+  defp drain_pending_request(_sock, remaining) when remaining <= 0, do: :ok
+
+  defp drain_pending_request(sock, remaining) do
+    case :gen_tcp.recv(sock, 0, 10) do
+      {:ok, data} -> drain_pending_request(sock, remaining - byte_size(data))
+      {:error, _reason} -> :ok
     end
   end
 
@@ -396,10 +420,13 @@ defmodule PiDcBridge.Metrics do
     :ok
   end
 
-  defp reason_phrase(200), do: "OK"
-  defp reason_phrase(400), do: "Bad Request"
-  defp reason_phrase(404), do: "Not Found"
-  defp reason_phrase(413), do: "Payload Too Large"
-  defp reason_phrase(500), do: "Internal Server Error"
-  defp reason_phrase(_), do: "Error"
+  @reason_phrases %{
+    200 => "OK",
+    400 => "Bad Request",
+    404 => "Not Found",
+    413 => "Payload Too Large",
+    500 => "Internal Server Error"
+  }
+
+  defp reason_phrase(status), do: Map.get(@reason_phrases, status, "Error")
 end
