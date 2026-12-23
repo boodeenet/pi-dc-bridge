@@ -40,6 +40,15 @@ defmodule PiDcBridge.InstallScriptTest do
     assert content =~ "--no-start"
     assert content =~ "--help"
 
+    # Symlinked log path is refused in preflight, before any mutation.
+    assert content =~ ~s(if [ -L "${pi_dc_bridge_log}" ]; then)
+    assert content =~ "error: log path must not be a symlink:"
+    assert content =~ "exit 1"
+
+    symlink_pos = :binary.match(content, ~s([ -L "${pi_dc_bridge_log}" ])) |> elem(0)
+    pw_pos = :binary.match(content, "pw useradd") |> elem(0)
+    assert symlink_pos < pw_pos
+
     # Release validation before anything is changed.
     assert content =~ ~s([ ! -f "${release_dir}/bin/pi_dc_bridge" ])
     assert content =~ ~s([ ! -f "${release_dir}/etc/rc.d/pi_dc_bridge" ])
@@ -67,6 +76,18 @@ defmodule PiDcBridge.InstallScriptTest do
     assert content =~ ~s(if [ ! -f "${pi_dc_bridge_cookie_file}" ])
     assert content =~ ~s(openssl rand -hex 32 > "${pi_dc_bridge_cookie_file}")
     assert content =~ "chmod 600"
+
+    # Release COOKIE copied with the release is tightened to 0600.
+    assert content =~ ~s([ -f "${pi_dc_bridge_dir}/releases/COOKIE" ])
+    assert content =~ ~s(chmod 600 "${pi_dc_bridge_dir}/releases/COOKIE")
+
+    cp_pos =
+      :binary.match(content, ~s(cp -a "${release_dir}/." "${pi_dc_bridge_dir}/")) |> elem(0)
+
+    cookie_pos =
+      :binary.match(content, ~s(chmod 600 "${pi_dc_bridge_dir}/releases/COOKIE")) |> elem(0)
+
+    assert cookie_pos > cp_pos
 
     # Ownership/permissions on service-owned paths only.
     assert content =~ ~s(chown -R "${pi_dc_bridge_user}" "${pi_dc_bridge_dir}")

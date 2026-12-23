@@ -26,14 +26,14 @@ ARG PI_VERSION=1.11.0
 ARG DEBIAN_FRONTEND=noninteractive
 
 # Empty LOG_FILE keeps logs on the container console instead of writing
-# bridge.log; SEND_CONTROL_BIND lets a published port reach the control API;
+# bridge.log; the control API stays loopback-bound by default, so to publish
+# it set SEND_CONTROL_BIND (e.g. 0.0.0.0) and SEND_CONTROL_TOKEN at run time;
 # distribution is disabled so the release needs no cookie or epmd.
 ENV LANG=C.UTF-8 \
     HOME=/root \
     PI_DC_CONFIG=/etc/pi_dc_bridge/config.json \
     LOG_FILE="" \
-    RELEASE_DISTRIBUTION=none \
-    SEND_CONTROL_BIND=0.0.0.0
+    RELEASE_DISTRIBUTION=none
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -58,7 +58,8 @@ COPY --from=build /src/_build/prod/rel/pi_dc_bridge /opt/pi_dc_bridge
 
 RUN install -d -m 0700 /etc/pi_dc_bridge /var/lib/pi_dc_bridge \
     && printf '{}\n' > /etc/pi_dc_bridge/config.json \
-    && chmod 0600 /etc/pi_dc_bridge/config.json
+    && chmod 0600 /etc/pi_dc_bridge/config.json \
+    && if [ -f /opt/pi_dc_bridge/releases/COOKIE ]; then chmod 0600 /opt/pi_dc_bridge/releases/COOKIE; fi
 
 WORKDIR /var/lib/pi_dc_bridge
 VOLUME ["/var/lib/pi_dc_bridge"]

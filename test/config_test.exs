@@ -1749,6 +1749,204 @@ defmodule PiDcBridge.ConfigTest do
     assert cfg.send_control_port == 4568
   end
 
+  test "malformed JSON values return token-free errors instead of crashing", %{tmp: tmp} do
+    work = TestHelpers.work_dir(tmp)
+    config_path = Path.join(tmp, "malformed.json")
+
+    base_file = %{
+      "addr" => "bridge@example.org",
+      "password" => "x",
+      "allowlist" => "alice@example.org",
+      "default_cwd" => work,
+      "data_dir" => Path.join(tmp, "data"),
+      "dc_server" => TestHelpers.fake_dc_path(),
+      "pi_bin" => TestHelpers.fake_pi_path()
+    }
+
+    drop_keys = [
+      "DC_ADDR",
+      "DC_PASSWORD",
+      "DC_BACKUP",
+      "DC_ACCOUNT_QR",
+      "DC_ALLOWLIST",
+      "DATA_DIR",
+      "DC_SERVER",
+      "PI_BIN",
+      "PI_ARGS",
+      "DEFAULT_CWD",
+      "STEER_MODE",
+      "LOG_LEVEL",
+      "SEND_CONTROL_TOKEN"
+    ]
+
+    env =
+      TestHelpers.base_env(tmp)
+      |> Map.drop(drop_keys)
+      |> Map.put("PI_DC_CONFIG", config_path)
+
+    cases = [
+      {%{"allowlist" => 123}, "invalid allowlist"},
+      {%{"allowlist" => %{"a" => 1}}, "invalid allowlist"},
+      {%{"allowlist" => ["alice@example.org", %{"a" => 1}]}, "invalid allowlist"},
+      {%{"allowlist" => [true]}, "invalid allowlist"},
+      {%{"allowlist" => [nil]}, "invalid allowlist"},
+      {%{"allowlist" => [1.5]}, "invalid allowlist"},
+      {%{"allowlist" => [["alice@example.org"]]}, "invalid allowlist"},
+      {%{"pi_args" => 123}, "invalid pi_args"},
+      {%{"pi_args" => %{"a" => 1}}, "invalid pi_args"},
+      {%{"pi_args" => ["--mode", 123]}, "invalid pi_args"},
+      {%{"pi_args" => ["--mode", %{"a" => 1}]}, "invalid pi_args"},
+      {%{"piArgs" => ["--model", 123]}, "invalid pi_args"},
+      {%{"piArgs" => 123}, "invalid pi_args"},
+      {%{"piArgs" => true}, "invalid pi_args"},
+      {%{"piArgs" => %{"a" => 1}}, "invalid pi_args"},
+      {%{"addr" => 123}, "invalid addr: expected a string"},
+      {%{"addr" => %{"a" => 1}}, "invalid addr: expected a string"},
+      {%{"password" => 123}, "invalid password: expected a string"},
+      {%{"password" => true}, "invalid password: expected a string"},
+      {%{"backup" => 123}, "invalid backup: expected a string"},
+      {%{"backup" => ["x"]}, "invalid backup: expected a string"},
+      {%{"send_control_token" => 123}, "invalid send control token: expected a string"},
+      {%{"send_control_token" => %{"a" => 1}}, "invalid send control token: expected a string"},
+      {%{"commands" => ["/help", 123]}, "invalid command:"},
+      {%{"commands" => ["/help", %{"a" => 1}]}, "invalid command:"},
+      {%{"commands" => ["/help", ["/pwd"]]}, "invalid command:"},
+      {%{"commands" => ["/help", 1.5]}, "invalid command:"},
+      {%{"chats" => %{"42" => %{"cwd" => 123}}}, "invalid chat 42 cwd"},
+      {%{"chats" => %{"42" => %{"cwd" => %{"a" => 1}}}}, "invalid chat 42 cwd"},
+      {%{"chats" => %{"42" => %{"mode" => 123}}}, "invalid chat 42 mode"},
+      {%{"chats" => %{"42" => %{"mode" => ["steer"]}}}, "invalid chat 42 mode"},
+      {%{"chats" => %{"42" => %{"commands" => [123]}}}, "invalid chat 42 command:"},
+      {%{"chats" => %{"42" => %{"commands" => 123}}}, "invalid chat 42 command:"},
+      {%{"data_dir" => 123}, "invalid data dir: expected a string"},
+      {%{"data_dir" => %{"a" => 1}}, "invalid data dir: expected a string"},
+      {%{"default_cwd" => 123}, "invalid default cwd: expected a string"},
+      {%{"default_cwd" => %{"a" => 1}}, "invalid default cwd: expected a string"},
+      {%{"steer_mode" => ["steer"]}, "invalid steer mode: expected a string"},
+      {%{"steer_mode" => 123}, "invalid steer mode: expected a string"},
+      {%{"log_level" => 123}, "invalid log level: expected a string"},
+      {%{"log_level" => true}, "invalid log level: expected a string"},
+      {%{"dc_server" => true}, "invalid dc server: expected a string"},
+      {%{"dc_server" => 123}, "invalid dc server: expected a string"},
+      {%{"pi_bin" => 1.5}, "invalid pi bin: expected a string"},
+      {%{"pi_bin" => %{"a" => 1}}, "invalid pi bin: expected a string"}
+    ]
+
+    for {extra, needle} <- cases do
+      assert :ok = Config.write_file(config_path, Map.merge(base_file, extra))
+
+      assert {:error, msg} = Config.load([], env),
+             "expected error for #{inspect(extra)}"
+
+      assert msg =~ needle,
+             "for #{inspect(extra)}: expected #{inspect(needle)} in #{inspect(msg)}"
+    end
+
+    # Integer allowlist elements are chat ids and remain valid.
+    assert :ok =
+             Config.write_file(
+               config_path,
+               Map.merge(base_file, %{"allowlist" => ["alice@example.org", 42]})
+             )
+
+    assert {:ok, cfg} = Config.load([], env)
+    assert cfg.allowlist == ["alice@example.org", "42"]
+  end
+
+  test "write_file with %Config{} writes valid JSON 0600; directory target errors and leaves no temp",
+       %{tmp: tmp} do
+    assert {:ok, cfg} = Config.load([], TestHelpers.base_env(tmp))
+    path = Path.join(tmp, "struct-config.json")
+    assert :ok = Config.write_file(path, cfg)
+    assert File.stat!(path).mode |> Bitwise.band(0o777) == 0o600
+    decoded = path |> File.read!() |> PiDcBridge.Json.decode()
+    assert decoded["addr"] == "bridge@example.org"
+    assert decoded["password"] == "supersecret"
+    assert decoded["steer_mode"] == "steer"
+
+    dir_target = Path.join(tmp, "target-dir")
+    File.mkdir_p!(dir_target)
+
+    assert {:error, msg} =
+             Config.write_file(dir_target, %{"addr" => "bridge@example.org"})
+
+    assert msg =~ "bad path: cannot write config file:"
+    refute msg =~ "could not remove temporary file"
+    assert File.dir?(dir_target)
+    assert Path.wildcard(Path.join(tmp, "*.tmp.*")) == []
+    assert Path.wildcard(Path.join(dir_target, "*.tmp.*")) == []
+  end
+
+  test "write_file encode failure creates no temp file and emits no removal note", %{tmp: tmp} do
+    path = Path.join(tmp, "unencodable.json")
+
+    assert {:error, msg} = Config.write_file(path, %{"value" => self()})
+    assert msg =~ "bad path: cannot write config file:"
+    refute msg =~ "could not remove temporary file"
+    refute File.exists?(path)
+    assert Path.wildcard(Path.join(tmp, "*.tmp.*")) == []
+  end
+
+  test "Config.redact redacts string-keyed and atom-keyed maps without adding keys" do
+    string_map = %{
+      "password" => "pw-sentinel-secret",
+      "send_control_token" => "tok-sentinel-secret",
+      "account_qr" => "qr-sentinel-secret",
+      "addr" => "bridge@example.org"
+    }
+
+    redacted = Config.redact(string_map)
+    assert redacted["password"] == "***"
+    assert redacted["send_control_token"] == "***"
+    assert redacted["account_qr"] == "***"
+    assert redacted["addr"] == "bridge@example.org"
+    refute Map.has_key?(redacted, :password)
+    refute Map.has_key?(redacted, :send_control_token)
+    refute Map.has_key?(redacted, :account_qr)
+    assert Enum.sort(Map.keys(redacted)) == Enum.sort(Map.keys(string_map))
+    refute inspect(redacted) =~ "pw-sentinel-secret"
+    refute inspect(redacted) =~ "tok-sentinel-secret"
+    refute inspect(redacted) =~ "qr-sentinel-secret"
+
+    assert Config.redact(%{"password" => "", "send_control_token" => nil}) == %{
+             "password" => nil,
+             "send_control_token" => nil
+           }
+
+    assert Config.redact(%{password: "pw-sentinel-secret"}) == %{password: "***"}
+
+    struct_redacted =
+      Config.redact(%Config{
+        password: "pw-sentinel-secret",
+        send_control_token: "tok-sentinel-secret",
+        account_qr: "qr-sentinel-secret"
+      })
+
+    assert struct_redacted.password == "***"
+    assert struct_redacted.send_control_token == "***"
+    assert struct_redacted.account_qr == "***"
+  end
+
+  test "Config.log_level maps validated strings explicitly with safe fallback" do
+    for {level, expected} <- [
+          {"debug", :debug},
+          {"info", :info},
+          {"notice", :notice},
+          {"warning", :warning},
+          {"error", :error},
+          {"critical", :critical},
+          {"WARNING", :warning}
+        ] do
+      assert Config.log_level(%Config{log_level: level}) == expected,
+             "for #{inspect(level)}"
+    end
+
+    assert Config.log_level(%Config{log_level: "bogus"}) == :info
+    assert Config.log_level(%Config{log_level: nil}) == :info
+    assert Config.log_level(%Config{log_level: :warning}) == :warning
+    assert Config.log_level(%Config{log_level: :something_else}) == :info
+  end
+
   test "allowlisted_addresses from loaded config excludes numeric entries" do
     # Loaded config allowlist is already normalized; helper must still filter.
     cfg = %Config{allowlist: ["alice@example.org", "42"]}

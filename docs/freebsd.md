@@ -31,7 +31,9 @@ Run from the repository root. The script, run as root, installs/updates the
 release and rc.d script, creates the service user/directories/log file and
 `sysrc` variables, installs `config.json` and a random cookie (`0600`) only
 if they are missing — existing config, cookie, `accounts/` and `data/` are
-never overwritten — and starts the service unless `--no-start` is given.
+never overwritten — tightens the release's own `releases/COOKIE` file (when
+present in the copied release) to `0600`, and starts the service unless
+`--no-start` is given.
 `--release` defaults to `_build/prod/rel/pi_dc_bridge` and `--config` to
 `./config.json`. The rc.d variables below can be overridden in the
 environment of the script, e.g.
@@ -72,9 +74,18 @@ the install/home), not a missing repo binary.
 
 ## The rc.d script
 
+A symlinked log path is refused: the installer rejects it in preflight
+and the rc.d `start` warns and returns 1 if `pi_dc_bridge_log` is a
+symlink, before touching it.
+
 The rc.d script runs `bin/pi_dc_bridge start` in the foreground under
-`daemon(8)`, exports `RELEASE_COOKIE` from the cookie file, and sets
-`PI_DC_CONFIG` and `LOG_FILE` so Logger writes `bridge.log`. It changes
+`daemon(8)` (with `-o "${pi_dc_bridge_log}"`, so startup errors before Logger
+is configured are appended to `bridge.log` instead of being lost), exports
+`RELEASE_COOKIE` from the cookie file, and sets
+`PI_DC_CONFIG` and `LOG_FILE` so Logger writes `bridge.log`. `pi_dc_bridge_env`
+is also applied to the `stop` RPC invocation (alongside `RELEASE_COOKIE` and
+`RELEASE_NODE`), so a custom `RELEASE_NODE` set via `pi_dc_bridge_env`
+resolves the same node on stop as on start. It changes
 directory to `pi_dc_bridge_dir`; `deltachat-rpc-server` stores its account
 database in `accounts/` under that directory, so keep it stable.
 
@@ -84,10 +95,14 @@ owned/writable by the service user). Rotation is size-based and bounded by
 `log_max_no_bytes`/`log_max_no_files` from the bridge config (defaults
 `5242880` bytes / `5` archives), or `LOG_MAX_NO_BYTES`/`LOG_MAX_NO_FILES` via
 `pi_dc_bridge_env`. `pi_dc_bridge_log` still only selects the log path; there
-is no new rc.d variable for rotation.
+is no new rc.d variable for rotation. `daemon(8)`'s `-o` descriptor is opened
+at service start and Logger performs the actual size-based rotation; after a
+rotation, any late raw `daemon` stdout/stderr follows the renamed archive,
+while `-o` exists to capture early startup errors before Logger attaches.
 
 Run `service pi_dc_bridge start|stop|restart` as root. `stop` first asks the
-VM to exit gracefully (`bin/pi_dc_bridge stop`), then waits — polling every
+VM to exit gracefully (`bin/pi_dc_bridge stop`, with `pi_dc_bridge_env`
+applied as on start), then waits — polling every
 0.2s for up to `pi_dc_bridge_stop_timeout` seconds (default 15) — for the pid
 to actually die and the pidfile to be cleared before returning, so `restart`
 no longer races `daemon(8)`'s pidfile lock ("process already running") or the

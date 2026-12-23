@@ -160,7 +160,15 @@ defmodule PiDcBridge.TestHelpers do
 
   def write_incoming(dir, payload) do
     File.mkdir_p!(dir)
-    name = "event-#{System.unique_integer([:positive, :monotonic])}.json"
+
+    # Zero-padding to 20 digits preserves lexicographic order for
+    # monotonic unique integer values (practical bound).
+    seq =
+      System.unique_integer([:positive, :monotonic])
+      |> Integer.to_string()
+      |> String.pad_leading(20, "0")
+
+    name = "event-#{seq}.json"
     path = Path.join(dir, name)
     tmp = path <> ".tmp"
     data = :json.encode(payload) |> IO.iodata_to_binary()

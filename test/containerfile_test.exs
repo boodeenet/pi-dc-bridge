@@ -22,6 +22,17 @@ defmodule PiDcBridge.ContainerfileTest do
     assert content =~ "COPY rel ./rel"
     assert content =~ "mix release pi_dc_bridge --overwrite"
 
+    # Release COOKIE copied into the image is tightened to 0600 in the
+    # RUN block after COPY (only when it exists).
+    assert content =~ "COPY --from=build /src/_build/prod/rel/pi_dc_bridge /opt/pi_dc_bridge"
+
+    assert content =~
+             "if [ -f /opt/pi_dc_bridge/releases/COOKIE ]; then chmod 0600 /opt/pi_dc_bridge/releases/COOKIE; fi"
+
+    copy_pos = :binary.match(content, "COPY --from=build") |> elem(0)
+    cookie_pos = :binary.match(content, "chmod 0600 /opt/pi_dc_bridge/releases/COOKIE") |> elem(0)
+    assert cookie_pos > copy_pos
+
     assert content =~ "apt-get install -y --no-install-recommends"
     assert content =~ "chatmail/core/releases/download"
     assert content =~ "deltachat-rpc-server-${DC_ARCH}-linux"
@@ -32,7 +43,6 @@ defmodule PiDcBridge.ContainerfileTest do
           "PI_DC_CONFIG=/etc/pi_dc_bridge/config.json",
           "LOG_FILE=\"\"",
           "RELEASE_DISTRIBUTION=none",
-          "SEND_CONTROL_BIND=0.0.0.0",
           "WORKDIR /var/lib/pi_dc_bridge",
           ~S(VOLUME ["/var/lib/pi_dc_bridge"]),
           "EXPOSE 4567",
@@ -41,6 +51,11 @@ defmodule PiDcBridge.ContainerfileTest do
         ] do
       assert content =~ needle, "Containerfile is missing #{inspect(needle)}"
     end
+
+    # Control API must stay loopback-bound by default in the image.
+    refute content =~ "SEND_CONTROL_BIND=0.0.0.0"
+    assert content =~ "SEND_CONTROL_BIND"
+    assert content =~ "SEND_CONTROL_TOKEN"
   end
 
   test ".containerignore excludes secrets, local state and build output" do
@@ -69,5 +84,10 @@ defmodule PiDcBridge.ContainerfileTest do
     assert readme =~ "pi-dc-bridge-state:/var/lib/pi_dc_bridge"
     assert readme =~ "127.0.0.1:4567:4567"
     assert readme =~ "/workspace"
+    assert readme =~ "-e SEND_CONTROL_BIND=0.0.0.0"
+    assert readme =~ "-e SEND_CONTROL_TOKEN="
+    assert readme =~ "does not set `SEND_CONTROL_BIND=0.0.0.0`"
+    assert readme =~ "whenever the control API is exposed"
+    assert readme =~ "SEND_CONTROL_TOKEN"
   end
 end

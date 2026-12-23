@@ -101,6 +101,10 @@ while [ $# -gt 0 ]; do
 done
 
 # Validate before changing anything.
+if [ -L "${pi_dc_bridge_log}" ]; then
+	echo "error: log path must not be a symlink: ${pi_dc_bridge_log}" >&2
+	exit 1
+fi
 if [ ! -f "${release_dir}/bin/pi_dc_bridge" ]; then
 	echo "error: release not found: ${release_dir}/bin/pi_dc_bridge" >&2
 	echo "error: build it first: MIX_ENV=prod mix release pi_dc_bridge --overwrite" >&2
@@ -153,6 +157,9 @@ chmod 600 "${pi_dc_bridge_log}"
 # Release copy (updates binaries; does not delete accounts/ or data/).
 cp -a "${release_dir}/." "${pi_dc_bridge_dir}/"
 mkdir -p "${pi_dc_bridge_dir}/accounts" "${pi_dc_bridge_dir}/data"
+if [ -f "${pi_dc_bridge_dir}/releases/COOKIE" ]; then
+	chmod 600 "${pi_dc_bridge_dir}/releases/COOKIE"
+fi
 
 # rc.d script.
 install -m 755 "${pi_dc_bridge_dir}/etc/rc.d/pi_dc_bridge" /usr/local/etc/rc.d/pi_dc_bridge

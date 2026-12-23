@@ -33,12 +33,20 @@ if [ -n "$token" ]; then
   esac
 fi
 
-# JSON-escape the text (backslash, quote, tab, CR, newline) with awk.
+# JSON-escape the text (backslash, quote, and all control chars
+# U+0000..U+001F) with awk. NUL cannot occur in a shell argument.
 # A trailing newline is appended before piping so awk's record split
 # preserves the text's own trailing newlines exactly when records are
 # rejoined with literal \n sequences.
 escaped_text=$(
   printf '%s\n' "$text" | awk '
+    BEGIN {
+      for (k = 1; k < 32; k++) ctrl[sprintf("%c", k)] = sprintf("\\u%04x", k)
+      ctrl[sprintf("%c", 8)] = "\\b"
+      ctrl["\t"] = "\\t"
+      ctrl[sprintf("%c", 12)] = "\\f"
+      ctrl["\r"] = "\\r"
+    }
     {
       line = $0
       out = ""
@@ -46,8 +54,7 @@ escaped_text=$(
         c = substr(line, i, 1)
         if (c == "\\") out = out "\\\\"
         else if (c == "\"") out = out "\\\""
-        else if (c == "\t") out = out "\\t"
-        else if (c == "\r") out = out "\\r"
+        else if (c in ctrl) out = out ctrl[c]
         else out = out c
       }
       if (NR > 1) printf "\\n"

@@ -89,8 +89,17 @@ defmodule PiDcBridge.ProvisionedGroups do
 
   defp log_unavailable(request, chat_id) do
     Logger.warning(
-      "provisioned groups tracker unavailable request=#{request} chat_id=#{inspect(chat_id)}"
+      "provisioned groups tracker unavailable request=#{format_request_label(request)} chat_id=#{inspect(chat_id)}"
     )
+  end
+
+  # Atoms/binaries render as before; any other term (e.g. the first
+  # element of an unexpected request tuple) is inspected so logging a
+  # failure can never raise Protocol.UndefinedError.
+  defp format_request_label(label) do
+    "#{label}"
+  rescue
+    _ -> inspect(label)
   end
 
   defp safe_call(server, _request, default) when is_nil(server), do: default
@@ -101,10 +110,10 @@ defmodule PiDcBridge.ProvisionedGroups do
     catch
       _kind, _reason ->
         {label, chat_id} =
-          case request do
-            {name, arg} -> {name, arg}
-            name when is_atom(name) -> {name, nil}
-            _ -> {:unknown, nil}
+          if is_tuple(request) and tuple_size(request) == 2 do
+            {elem(request, 0), elem(request, 1)}
+          else
+            {request, nil}
           end
 
         log_unavailable(label, chat_id)

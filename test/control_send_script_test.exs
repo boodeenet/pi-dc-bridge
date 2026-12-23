@@ -57,7 +57,10 @@ defmodule PiDcBridge.ControlSendScriptTest do
   end
 
   test "sends JSON content-type, bearer token, url, and round-trippable escaped body", ctx do
-    tricky = "quote \" backslash \\ newline\ntab\tcr\rend"
+    tricky =
+      "quote \" backslash \\ newline\ntab\tcr\rend backspace\b formfeed\f" <>
+        <<0x01, 0x0B, 0x1F>>
+
     {output, status} = run_script(ctx, ["4567", "42", tricky], "tok-123")
     assert status == 0, output
 

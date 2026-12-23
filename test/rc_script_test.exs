@@ -34,6 +34,20 @@ defmodule PiDcBridge.RcScriptTest do
     assert stop =~ "pi_dc_bridge_wait_stopped"
     assert stop =~ "rpc_ok"
 
+    # Stop RPC applies the same env (incl. custom RELEASE_NODE) as start.
+    assert stop =~ ~s(${pi_dc_bridge_env})
+    assert stop =~ "RELEASE_NODE"
+    assert stop =~ "RELEASE_COOKIE"
+    assert start =~ ~s(${pi_dc_bridge_env})
+
+    # Early stdout/stderr goes to the log via daemon(8) -o.
+    assert start =~ ~s(-o "${pi_dc_bridge_log}")
+
+    # A symlinked log path is refused before mkdir/touch/chown of the log.
+    assert start =~ ~s(if [ -L "${pi_dc_bridge_log}" ]; then)
+    assert start =~ "must not be a symlink"
+    assert start =~ "return 1"
+
     # Wait polls the captured pid in bounded 0.2s steps, then TERM, then KILL.
     assert wait =~ ~s(kill -0 "${pid}")
     assert wait =~ "sleep 0.2"
@@ -48,13 +62,15 @@ defmodule PiDcBridge.RcScriptTest do
     umask_pos = :binary.match(start, "umask 077") |> elem(0)
     mkdir_pos = :binary.match(start, "mkdir -p") |> elem(0)
     assert umask_pos < mkdir_pos
+    symlink_pos = :binary.match(start, ~s([ -L "${pi_dc_bridge_log}" ])) |> elem(0)
+    assert symlink_pos < mkdir_pos
 
     # Start cleans a stale/invalid pidfile before daemon(8), but a live pid
     # is a hard stop, never removed.
     assert start =~ ~s(rm -f "${pidfile}")
     assert start =~ "already running as pid"
     rm_pos = :binary.match(start, ~s(rm -f "${pidfile}")) |> elem(0)
-    daemon_pos = :binary.match(start, ~s(${command} -p)) |> elem(0)
+    daemon_pos = :binary.match(start, ~s(-p "${pidfile}")) |> elem(0)
     assert rm_pos < daemon_pos
   end
 
