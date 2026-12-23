@@ -363,7 +363,7 @@ defmodule PiDcBridge.DCClientTest do
     expected_order = [
       "add_account",
       "add_transport_from_qr",
-      "get_config",
+      "list_transports",
       "select_account",
       "start_io",
       "get_chat_securejoin_qr_code"
@@ -374,7 +374,7 @@ defmodule PiDcBridge.DCClientTest do
     assert indices == Enum.sort(indices)
 
     assert Enum.find(entries, &(&1["method"] == "add_transport_from_qr"))["params"] == [1, qr]
-    assert Enum.find(entries, &(&1["method"] == "get_config"))["params"] == [1, "configured_addr"]
+    assert Enum.find(entries, &(&1["method"] == "list_transports"))["params"] == [1]
     assert Enum.find(entries, &(&1["method"] == "select_account"))["params"] == [1]
     assert Enum.find(entries, &(&1["method"] == "start_io"))["params"] == [1]
 
@@ -459,21 +459,21 @@ defmodule PiDcBridge.DCClientTest do
     refute File.exists?(Path.join(cfg.data_dir, "account.id"))
 
     TestHelpers.wait_for_log(log, fn entries ->
-      Enum.any?(entries, &(&1["method"] == "delete_account"))
+      Enum.any?(entries, &(&1["method"] == "remove_account"))
     end)
 
     entries = TestHelpers.log_entries(log)
-    delete = Enum.find(entries, &(&1["method"] == "delete_account"))
-    assert delete["params"] == [1]
+    remove = Enum.find(entries, &(&1["method"] == "remove_account"))
+    assert remove["params"] == [1]
     transport_idx = Enum.find_index(entries, &(&1["method"] == "add_transport_from_qr"))
-    delete_idx = Enum.find_index(entries, &(&1["method"] == "delete_account"))
-    assert delete_idx > transport_idx
+    remove_idx = Enum.find_index(entries, &(&1["method"] == "remove_account"))
+    assert remove_idx > transport_idx
   end
 
-  test "delete_account cleanup failure preserves the original setup error token-free",
+  test "remove_account cleanup failure preserves the original setup error token-free",
        %{tmp: tmp} do
     TestHelpers.put_env(%{
-      "FAKE_DC_FAIL_METHODS" => "add_transport_from_qr,delete_account"
+      "FAKE_DC_FAIL_METHODS" => "add_transport_from_qr,remove_account"
     })
 
     cfg =
@@ -497,15 +497,15 @@ defmodule PiDcBridge.DCClientTest do
     assert_received {:cleanup_message, message}
     assert message =~ "add_transport_from_qr"
     refute message =~ "qr-secret-token"
-    refute message =~ "delete_account"
+    refute message =~ "remove_account"
     refute captured =~ "qr-secret-token"
-    assert captured =~ "deltachat setup cleanup delete_account failed"
+    assert captured =~ "deltachat setup cleanup remove_account failed"
     refute File.exists?(Path.join(cfg.data_dir, "account.id"))
   end
 
-  test "get_config failure after add_transport_from_qr fails setup token-free and deletes the new account",
+  test "list_transports failure after add_transport_from_qr fails setup token-free and removes the new account",
        %{tmp: tmp, log: log} do
-    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "get_config"})
+    TestHelpers.put_env(%{"FAKE_DC_FAIL_METHODS" => "list_transports"})
 
     cfg =
       TestHelpers.make_config(tmp, %{
@@ -524,7 +524,7 @@ defmodule PiDcBridge.DCClientTest do
 
     assert_received {:qr_dc_pid, pid}
     assert_receive {:EXIT, ^pid, {:dc_setup_failed, message}}, 3_000
-    assert message =~ "get_config"
+    assert message =~ "list_transports"
     refute message =~ "qr-secret-token"
     refute captured =~ "qr-secret-token"
     refute File.exists?(Path.join(cfg.data_dir, "account.id"))
@@ -532,9 +532,9 @@ defmodule PiDcBridge.DCClientTest do
     entries = TestHelpers.log_entries(log)
     methods = Enum.map(entries, & &1["method"])
     assert "add_transport_from_qr" in methods
-    assert "delete_account" in methods
+    assert "remove_account" in methods
 
-    assert Enum.find_index(methods, &(&1 == "delete_account")) >
+    assert Enum.find_index(methods, &(&1 == "remove_account")) >
              Enum.find_index(methods, &(&1 == "add_transport_from_qr"))
   end
 
@@ -547,7 +547,10 @@ defmodule PiDcBridge.DCClientTest do
     File.write!(
       preload,
       PiDcBridge.Json.encode!(%{
-        "config" => %{"configured_addr" => "qr-bridge@example.org", "contact_qr" => ""}
+        "config" => %{"contact_qr" => ""},
+        "transports" => %{
+          "1" => [%{"addr" => "qr-bridge@example.org", "password" => "fake-password"}]
+        }
       })
     )
 
@@ -578,7 +581,7 @@ defmodule PiDcBridge.DCClientTest do
 
     assert captured =~ "deltachat account contact securejoin qr unavailable"
     refute captured =~ "qr-secret-token"
-    refute Enum.any?(TestHelpers.log_entries(log), &(&1["method"] == "delete_account"))
+    refute Enum.any?(TestHelpers.log_entries(log), &(&1["method"] == "remove_account"))
   end
 
   test "password and backup both set provision in order without QR RPCs", %{tmp: tmp, log: log} do
@@ -617,7 +620,7 @@ defmodule PiDcBridge.DCClientTest do
             "select_account",
             "start_io",
             "add_transport_from_qr",
-            "get_config"
+            "list_transports"
           ])
       )
 
@@ -661,7 +664,7 @@ defmodule PiDcBridge.DCClientTest do
 
     entries = TestHelpers.log_entries(log)
     assert Enum.count(entries, &(&1["method"] == "add_account")) == 1
-    assert Enum.count(entries, &(&1["method"] == "delete_account")) == 0
+    assert Enum.count(entries, &(&1["method"] == "remove_account")) == 0
     refute captured =~ "supersecret"
   end
 
@@ -685,7 +688,7 @@ defmodule PiDcBridge.DCClientTest do
     refute File.exists?(Path.join(cfg.data_dir, "account.id"))
 
     TestHelpers.wait_for_log(log, fn entries ->
-      Enum.any?(entries, &(&1["method"] == "delete_account"))
+      Enum.any?(entries, &(&1["method"] == "remove_account"))
     end)
   end
 
@@ -695,9 +698,9 @@ defmodule PiDcBridge.DCClientTest do
     File.write!(
       preload,
       PiDcBridge.Json.encode!(%{
-        "config" => %{
-          "configured_addr" => "qr-bridge@example.org",
-          "contact_qr" => "delta://join/contact-qr"
+        "config" => %{"contact_qr" => "delta://join/contact-qr"},
+        "transports" => %{
+          "1" => [%{"addr" => "qr-bridge@example.org", "password" => "fake-password"}]
         }
       })
     )
