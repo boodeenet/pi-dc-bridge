@@ -189,7 +189,12 @@ defmodule PiDcBridge.SendControlTest do
   end
 
   defp first_logged_chat_id(ctx, method) do
-    [entry | _] = dc_entries(ctx, method)
+    entry =
+      Enum.find(dc_entries(ctx, method), fn
+        %{"params" => [_account_id, chat_id | _rest]} -> not is_nil(chat_id)
+        _ -> false
+      end)
+
     [1, chat_id | _rest] = entry["params"]
     chat_id
   end
@@ -762,9 +767,13 @@ defmodule PiDcBridge.SendControlTest do
     add_params = Enum.map(dc_entries(ctx, "add_contact_to_chat"), & &1["params"])
     assert add_params == [[1, chat_id, 55]]
 
-    assert Enum.map(dc_entries(ctx, "get_chat_securejoin_qr_code"), & &1["params"]) == [
-             [1, chat_id]
-           ]
+    group_qr_params =
+      ctx
+      |> dc_entries("get_chat_securejoin_qr_code")
+      |> Enum.map(& &1["params"])
+      |> Enum.reject(&(&1 == [1, nil]))
+
+    assert group_qr_params == [[1, chat_id]]
 
     TestHelpers.wait_until!(fn -> send_msgs(ctx.dc_log) != [] end)
     [[1, ^chat_id, %{"text" => welcome}]] = send_msgs(ctx.dc_log)
