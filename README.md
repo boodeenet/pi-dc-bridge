@@ -116,11 +116,6 @@ The bridge replies in the same chat. A message is accepted when its sender
 address **or** its chat id is on the allowlist; messages matching neither
 are ignored.
 
-On startup the bridge also attempts one short greeting to each email address
-in the allowlist whose 1:1 chat has no user messages yet, skipping Delta Chat
-info notices such as the encryption banner. The greeting only succeeds for
-contacts that already have a key; contacts without a key log a warning until
-the SecureJoin invite is accepted. Numeric chat ids are skipped.
 
 Keep the starting directory stable. `deltachat-rpc-server` stores its account
 database in `accounts/` relative to the process current directory;

@@ -18,8 +18,6 @@ defmodule PiDcBridge.Application do
             metrics_children(cfg) ++
             [
               {PiDcBridge.DCClient, config: cfg, name: PiDcBridge.DCClient},
-              {PiDcBridge.Bootstrap,
-               config: cfg, dc: PiDcBridge.DCClient, name: PiDcBridge.Bootstrap},
               {PiDcBridge.Router, config: cfg, dc: PiDcBridge.DCClient, name: PiDcBridge.Router},
               {PiDcBridge.ProvisionedGroups,
                config: cfg,
