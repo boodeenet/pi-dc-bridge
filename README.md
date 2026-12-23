@@ -110,6 +110,13 @@ The bridge replies in the same chat. A message is accepted when its sender
 address **or** its chat id is on the allowlist; messages matching neither
 are ignored.
 
+On startup the bridge also sends one short greeting to each email address in
+the allowlist whose 1:1 chat has no messages yet. That gives a new bridge a
+way to start the conversation without waiting for the contact to message
+first or scanning a QR code. Existing chats are not messaged again, numeric
+chat ids are skipped, and a failed greeting is logged and retried on the
+next start.
+
 Keep the starting directory stable. `deltachat-rpc-server` stores its account
 database in `accounts/` relative to the process current directory;
 `data_dir` only stores `account.id` and other bridge state. `accounts/` is

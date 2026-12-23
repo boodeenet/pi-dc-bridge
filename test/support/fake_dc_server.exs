@@ -347,6 +347,40 @@ defmodule FakeDcServer do
     state
   end
 
+  defp handle_method("create_contact", [_account_id, email, name], id, state) do
+    existing =
+      Enum.find_value(state.contacts, fn {contact_id, contact} ->
+        if String.downcase(contact["address"] || "") == String.downcase(email), do: contact_id
+      end)
+
+    case existing do
+      contact_id when is_integer(contact_id) ->
+        reply(id, :result, contact_id)
+        state
+
+      _ ->
+        contact_id = state.next_contact
+        contact_name = if is_binary(name), do: name, else: ""
+
+        contact = %{
+          "id" => contact_id,
+          "address" => email,
+          "name" => contact_name,
+          "displayName" => contact_name,
+          "isKeyContact" => false
+        }
+
+        state = %{
+          state
+          | next_contact: contact_id + 1,
+            contacts: Map.put(state.contacts, contact_id, contact)
+        }
+
+        reply(id, :result, contact_id)
+        state
+    end
+  end
+
   defp handle_method("get_chat_id_by_contact_id", [_account_id, contact_id], id, state) do
     found =
       Enum.find_value(state.chat_contacts, fn {chat_id, contacts} ->
@@ -462,6 +496,23 @@ defmodule FakeDcServer do
             state
         end
     end
+  end
+
+  defp handle_method(
+         "get_message_ids",
+         [_account_id, chat_id, _info_only, _add_daymarker],
+         id,
+         state
+       ) do
+    ids =
+      state.messages
+      |> Map.values()
+      |> Enum.filter(&(&1["chatId"] == chat_id))
+      |> Enum.map(& &1["id"])
+      |> Enum.sort()
+
+    reply(id, :result, ids)
+    state
   end
 
   defp handle_method("send_msg", [_account_id, chat_id, data], id, state) do
