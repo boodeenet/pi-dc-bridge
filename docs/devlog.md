@@ -132,6 +132,10 @@ Out of scope:
 
 ## Done
 
+### 2026-12-23
+
+- Container image: added multi-stage `Containerfile` and `.containerignore` (Debian runtime with release, `deltachat-rpc-server`, Node, `pi`, console logging, state volume, control port env), README Podman build/run section, and static Containerfile/README tests.
+
 ### 2026-12-22
 
 - RC fix batch (A-E): control API POSTs require JSON content-type (415) and reject Origin (403) before token auth, plus strict content-length (400/413); config treats whitespace-only values as blank across CLI/env/file (token -> nil, legacy alias lifting, non-binaries preserved) and rejects unknown CLI flags; DC setup logs existing-account check failures, deletes only newly created accounts on provisioning failure without masking the token-free dc_setup_failed error, and checks select_account; extension smoke test fails without node unless ALLOW_MISSING_NODE=1; rc.d sets umask 077; release rebuild docs/scripts use --overwrite and FreeBSD docs consistently name scripts/install-freebsd.sh; control_send.sh validates chat_id/token CR-LF and awk-escapes JSON; /cd trims its argument; dead provisioned-groups file mode option removed. Regression tests and docs updated.

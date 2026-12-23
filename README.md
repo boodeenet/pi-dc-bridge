@@ -477,6 +477,53 @@ Platform-specific service instructions are in
 `sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json`); see
 [docs/linux.md](docs/linux.md) for its flags and environment overrides.
 
+### Container image (Podman)
+
+The root `Containerfile` builds a Debian-based runtime image containing the
+release, `deltachat-rpc-server`, Node and `pi`:
+
+```sh
+podman build -t pi-dc-bridge .
+```
+
+The release lives in `/opt/pi_dc_bridge`; `/var/lib/pi_dc_bridge` is the
+working directory, so Delta Chat `accounts/` and bridge `data/` are stored
+there. The image reads `/etc/pi_dc_bridge/config.json` (an empty `{}` by
+default, so environment-only configuration also works), logs to the container
+console (`LOG_FILE` is empty), and sets `SEND_CONTROL_BIND=0.0.0.0` so a
+published port reaches the control API. The image runs as root inside the
+container; with rootless Podman that maps to your host user, keeping bind
+mounts usable.
+
+Run it with your config, pi credentials, a project directory and a state
+volume:
+
+```sh
+podman run --rm -it --name pi-dc-bridge \
+  -p 127.0.0.1:4567:4567 \
+  -v "$HOME/pi-dc-bridge-config.json:/etc/pi_dc_bridge/config.json:ro" \
+  -v "$HOME/.pi:/root/.pi" \
+  -v "$PWD:/workspace" \
+  -v pi-dc-bridge-state:/var/lib/pi_dc_bridge \
+  pi-dc-bridge
+```
+
+Point `default_cwd` at `/workspace` in the config (or pass
+`-e DEFAULT_CWD=/workspace`) and publish the control port to localhost only;
+set `send_control_token` when the API is not strictly local. Then check
+health and logs:
+
+```sh
+curl -sS http://127.0.0.1:4567/health
+podman logs -f pi-dc-bridge
+```
+
+Environment variables can replace the config file entirely (for example
+`DC_ADDR`, `DC_PASSWORD`, `DC_ALLOWLIST`, or `DC_ACCOUNT_QR`). Build arguments
+override the bundled versions: `DC_VERSION` (default `v2.73.0`), `DC_ARCH`
+(default `x86_64`; use `aarch64` on arm64), `PI_VERSION`, `ELIXIR_IMAGE`, and
+`NODE_IMAGE`.
+
 ## Development
 
 ### Tests

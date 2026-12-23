@@ -1,0 +1,12 @@
+/.git
+/.gitignore
+/_build
+/accounts
+/data
+/config.json
+/erl_crash.dump
+/bridge.log
+/deps
+/cover
+/doc
+/rel/pi_dc_bridge
