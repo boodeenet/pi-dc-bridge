@@ -35,6 +35,7 @@ defmodule FakeDcServer do
       chats: map_by_id(preload["chats"] || []),
       chat_contacts: Map.new(preload["chat_contacts"] || %{}, fn {k, v} -> {to_int(k), v} end),
       config: preload["config"] || %{},
+      transports: preload["transports"] || %{},
       events: :queue.new(),
       poll_id: nil,
       log: System.get_env("FAKE_DC_LOG"),
@@ -217,8 +218,8 @@ defmodule FakeDcServer do
     state
   end
 
-  defp handle_method("delete_account", [account_id], id, state) do
-    reply(id, :result, true)
+  defp handle_method("remove_account", [account_id], id, state) do
+    reply(id, :result, nil)
     %{state | accounts: Map.delete(state.accounts, account_id)}
   end
 
@@ -519,6 +520,16 @@ defmodule FakeDcServer do
 
   defp handle_method("get_config", [_account_id, key], id, state) do
     reply(id, :result, Map.get(state.config, key))
+    state
+  end
+
+  defp handle_method("list_transports", [account_id], id, state) do
+    transports =
+      Map.get(state.transports, account_id) ||
+        Map.get(state.transports, to_string(account_id)) ||
+        []
+
+    reply(id, :result, transports)
     state
   end
 

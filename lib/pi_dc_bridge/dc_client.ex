@@ -383,26 +383,41 @@ defmodule PiDcBridge.DCClient do
         {{:error, reason}, _state} -> raise rpc_failure_message("add_transport_from_qr", reason)
       end
 
-    {configured_addr, state} =
-      case raw_call(state, "get_config", [account_id, "configured_addr"]) do
-        {{:ok, result}, state} -> {result, state}
-        {{:error, reason}, _state} -> raise rpc_failure_message("get_config", reason)
-      end
+    {addr, state} =
+      case raw_call(state, "list_transports", [account_id]) do
+        {{:ok, transports}, state} ->
+          {configured_addr(transports, state.config), state}
 
-    addr =
-      cond do
-        is_binary(configured_addr) and String.trim(configured_addr) != "" ->
-          String.trim(configured_addr)
-
-        present?(state.config.addr) ->
-          String.trim(state.config.addr)
-
-        true ->
-          "unknown"
+        {{:error, reason}, _state} ->
+          raise rpc_failure_message("list_transports", reason)
       end
 
     Logger.info("deltachat account configured addr=#{addr}")
     state
+  end
+
+  defp configured_addr(transports, config) when is_list(transports) do
+    transport_addr =
+      Enum.find_value(transports, fn
+        %{"addr" => addr} when is_binary(addr) ->
+          case String.trim(addr) do
+            "" -> nil
+            trimmed -> trimmed
+          end
+
+        _ ->
+          nil
+      end)
+
+    cond do
+      transport_addr -> transport_addr
+      present?(config.addr) -> String.trim(config.addr)
+      true -> "unknown"
+    end
+  end
+
+  defp configured_addr(_transports, config) do
+    if present?(config.addr), do: String.trim(config.addr), else: "unknown"
   end
 
   defp log_account_contact_qr(state, account_id) do
@@ -436,7 +451,7 @@ defmodule PiDcBridge.DCClient do
   # Best-effort deletion of a newly created account whose provisioning
   # failed. Never raises and never logs account secrets/tokens.
   defp cleanup_account(state, account_id) do
-    case raw_call(state, "delete_account", [account_id]) do
+    case raw_call(state, "remove_account", [account_id]) do
       {{:ok, _result}, _state} -> :ok
       {{:error, _reason}, _state} -> log_cleanup_failure()
     end
@@ -447,7 +462,7 @@ defmodule PiDcBridge.DCClient do
   end
 
   defp log_cleanup_failure do
-    Logger.warning("deltachat setup cleanup delete_account failed")
+    Logger.warning("deltachat setup cleanup remove_account failed")
     :ok
   end
 
