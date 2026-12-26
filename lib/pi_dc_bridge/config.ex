@@ -6,6 +6,8 @@ defmodule PiDcBridge.Config do
   config file, then defaults. Secrets are never included in `inspect/1` output.
   """
 
+  require Logger
+
   alias PiDcBridge.Json
 
   @all_commands ~w(/cd /pwd /abort /stop /mode /new /model /status /help)
@@ -177,6 +179,7 @@ defmodule PiDcBridge.Config do
   def load_file(path) when is_binary(path) do
     with {:ok, binary} <- File.read(path),
          {:ok, decoded} <- decode_json(binary) do
+      warn_if_loose_permissions(path)
       {:ok, decoded}
     else
       {:error, reason} when is_atom(reason) ->
@@ -184,6 +187,22 @@ defmodule PiDcBridge.Config do
 
       {:error, message} when is_binary(message) ->
         {:error, "bad path: config file is not valid JSON: #{path} (#{message})"}
+    end
+  end
+
+  # The config file may hold the account password or control token. Warn
+  # (never log the content) when group or other permissions are set.
+  defp warn_if_loose_permissions(path) do
+    case File.stat(path) do
+      {:ok, %File.Stat{mode: mode}} when Bitwise.band(mode, 0o077) != 0 ->
+        Logger.warning(
+          "config file #{path} is accessible by other users (mode #{Integer.to_string(Bitwise.band(mode, 0o777), 8)}); chmod 600 it"
+        )
+
+        :ok
+
+      _ ->
+        :ok
     end
   end
 
@@ -301,6 +320,7 @@ defmodule PiDcBridge.Config do
     |> redact_secret(:password)
     |> redact_secret(:send_control_token)
     |> redact_secret(:account_qr)
+    |> redact_secret(:backup)
   end
 
   # Redact whichever key form (atom or string) is present; never add the
@@ -656,7 +676,8 @@ defmodule PiDcBridge.Config do
          :ok <- validate_steer_mode(cfg),
          :ok <- validate_log_level(cfg),
          :ok <- validate_commands(cfg),
-         :ok <- validate_chat_entries(cfg) do
+         :ok <- validate_chat_entries(cfg),
+         :ok <- validate_control_bind(cfg) do
       {:ok, cfg}
     end
   end
@@ -1307,6 +1328,35 @@ defmodule PiDcBridge.Config do
       :ok
     end
   end
+
+  # A control listener reachable from other hosts must be authenticated:
+  # anyone who can reach it can send messages and files through the bot.
+  defp validate_control_bind(cfg) do
+    if loopback_bind?(cfg.send_control_bind) or cfg.send_control_port == 0 or
+         not blank?(cfg.send_control_token) do
+      :ok
+    else
+      {:error,
+       "non-loopback send control bind #{cfg.send_control_bind} requires a token: set --send-control-token/SEND_CONTROL_TOKEN or bind to loopback"}
+    end
+  end
+
+  @doc """
+  Returns true when `bind` is an IPv4/IPv6 loopback address literal.
+  """
+  @spec loopback_bind?(term()) :: boolean()
+  def loopback_bind?(bind) when is_binary(bind) do
+    case :inet.parse_address(String.to_charlist(bind)) do
+      {:ok, {127, _a, _b, _c}} -> true
+      {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
+      {:ok, {0, 0, 0, 0, 0, 65535, hi, _lo}} -> Bitwise.band(hi, 0xFF00) == 0x7F00
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  def loopback_bind?(_bind), do: false
 
   defp validate_allowlist(%__MODULE__{allowlist: []}),
     do: {:error, "empty allowlist: set --allowlist or DC_ALLOWLIST"}

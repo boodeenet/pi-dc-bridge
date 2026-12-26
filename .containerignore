@@ -4,8 +4,14 @@
 /accounts
 /data
 /config.json
+/config/*.secret.exs
 /erl_crash.dump
+/erl_crash.dump.*
 /bridge.log
+/bridge.log.*
+*.log.*
+.env
+.env.*
 /deps
 /cover
 /doc

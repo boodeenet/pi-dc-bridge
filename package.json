@@ -1,6 +1,6 @@
 {
   "name": "pi-dc-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Delta Chat bridge extension for pi: injects external chat messages into the running session and posts assistant replies back.",
   "license": "MIT",
   "keywords": ["pi-package"],

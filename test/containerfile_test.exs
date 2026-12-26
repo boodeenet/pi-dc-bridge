@@ -38,7 +38,10 @@ defmodule PiDcBridge.ContainerfileTest do
     assert content =~ "deltachat-rpc-server-${DC_ARCH}-linux"
     assert content =~ "ARG PI_VERSION=1.11.0"
     assert content =~ "ARG PI_ARCH=x64"
-    assert content =~ "earendil-works/pi/releases/download/v${PI_VERSION}/pi-linux-${PI_ARCH}.tar.gz"
+
+    assert content =~
+             "earendil-works/pi/releases/download/v${PI_VERSION}/pi-linux-${PI_ARCH}.tar.gz"
+
     assert content =~ "earendil-works/pi/releases/download/v${PI_VERSION}/SHA256SUMS"
     assert content =~ "sha256sum -c -"
     assert content =~ "tar --no-same-owner --no-same-permissions"
@@ -46,9 +49,11 @@ defmodule PiDcBridge.ContainerfileTest do
     assert content =~ ~S|test "$(/opt/pi/pi --version)" = "${PI_VERSION}"|
     assert content =~ "exec /opt/pi/pi"
 
-    checksum_pos = :binary.match(content, "sha256sum -c -") |> elem(0)
+    assert :binary.match(content, "ARG DC_SHA256") != :nomatch
+    assert :binary.match(content, "echo \"${DC_SHA256}") != :nomatch
+    pi_checksum_pos = :binary.match(content, "grep -F \"  pi-linux-") |> elem(0)
     extract_pos = :binary.match(content, "tar --no-same-owner") |> elem(0)
-    assert extract_pos > checksum_pos
+    assert extract_pos > pi_checksum_pos
     refute content =~ "@earendil-works/pi-coding-agent@"
     refute content =~ "npm install"
     refute content =~ "NODE_IMAGE"
@@ -91,7 +96,7 @@ defmodule PiDcBridge.ContainerfileTest do
   test "README documents the Podman build and run commands" do
     readme = File.read!(@readme)
 
-    assert readme =~ "### Container image (Podman)"
+    assert readme =~ "## Podman"
     assert readme =~ "podman build -t pi-dc-bridge ."
     assert readme =~ "podman run"
     assert readme =~ "/etc/pi_dc_bridge/config.json"
@@ -101,11 +106,13 @@ defmodule PiDcBridge.ContainerfileTest do
     assert readme =~ "/workspace"
     assert readme =~ "-e SEND_CONTROL_BIND=0.0.0.0"
     assert readme =~ "-e SEND_CONTROL_TOKEN="
-    assert readme =~ "does not set `SEND_CONTROL_BIND=0.0.0.0`"
-    assert readme =~ "whenever the control API is exposed"
+    assert readme =~ "stays loopback-bound"
     assert readme =~ "SEND_CONTROL_TOKEN"
-    assert readme =~ "PI_ARCH"
-    assert readme =~ "BASE_IMAGE"
+    assert readme =~ "Containerfile` build args"
     refute readme =~ "NODE_IMAGE"
+
+    containerfile = File.read!(Path.expand("../Containerfile", __DIR__))
+    assert containerfile =~ "PI_ARCH"
+    assert containerfile =~ "BASE_IMAGE"
   end
 end

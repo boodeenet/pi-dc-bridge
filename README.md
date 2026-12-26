@@ -111,8 +111,13 @@ Keep the working directory stable for the same reason as above. Stop it with
 
 ## Platform-specific
 
-- Linux, systemd unit and `scripts/install-linux.sh`: [docs/linux.md](docs/linux.md)
-- FreeBSD, rc.d script and `scripts/install-freebsd.sh`: [docs/freebsd.md](docs/freebsd.md)
+- Linux: build the release, then run
+  `sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json`. The
+  script installs the systemd unit and `/etc/pi_dc_bridge/pi_dc_bridge.env`;
+  details in [docs/linux.md](docs/linux.md).
+- FreeBSD: build the release, then run
+  `sudo scripts/install-freebsd.sh --config ~/pi-dc-bridge-config.json`. The
+  script installs the rc.d script; details in [docs/freebsd.md](docs/freebsd.md).
 
 ## Podman
 
@@ -125,6 +130,7 @@ volume:
 
 ```sh
 podman run --rm -it --name pi-dc-bridge \
+  --security-opt=no-new-privileges \
   -p 127.0.0.1:4567:4567 \
   -e SEND_CONTROL_BIND=0.0.0.0 \
   -e SEND_CONTROL_TOKEN=change-me \
@@ -226,6 +232,9 @@ apply.
 | `--send-control-token` | `SEND_CONTROL_TOKEN` | `send_control_token` | |
 | `--metrics-port` | `METRICS_PORT` | `metrics_port` | `0` (`0` disables) |
 | `--metrics-bind` | `METRICS_BIND` | `metrics_bind` | `127.0.0.1` |
+
+A non-loopback `send_control_bind` requires `send_control_token`; the metrics
+endpoint is unauthenticated and warns when bound off loopback.
 
 ## Logging, groups and external routing
 

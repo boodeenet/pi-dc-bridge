@@ -474,14 +474,59 @@ defmodule PiDcBridge.DCClient do
     end
   end
 
-  defp write_account_id(path, id) do
+  # Exclusive temp file, chmod before writing, then rename. Avoids
+  # following an existing file or symlink in the data directory.
+  defp write_account_id(path, id), do: write_account_id(path, id, 5)
+
+  defp write_account_id(path, id, attempts) when attempts > 0 do
     tmp = "#{path}.tmp.#{System.unique_integer([:positive])}"
-    File.write!(tmp, "#{id}\n")
-    File.chmod!(tmp, 0o600)
-    File.rename!(tmp, path)
-    File.chmod!(path, 0o600)
-    :ok
+
+    case File.open(tmp, [:write, :binary, :exclusive]) do
+      {:ok, fd} ->
+        result =
+          try do
+            with :ok <- File.chmod(tmp, 0o600),
+                 :ok <- IO.binwrite(fd, "#{id}\n") do
+              :ok
+            end
+          rescue
+            error -> {:error, Exception.message(error)}
+          catch
+            kind, reason -> {:error, {kind, reason}}
+          after
+            File.close(fd)
+          end
+
+        case result do
+          :ok ->
+            case File.rename(tmp, path) do
+              :ok ->
+                :ok
+
+              {:error, reason} ->
+                File.rm(tmp)
+                raise File.Error, reason: reason, action: "rename", path: path
+            end
+
+          {:error, reason} ->
+            File.rm(tmp)
+            raise RuntimeError, message: "could not write #{tmp}: #{failure_detail(reason)}"
+        end
+
+      {:error, :eexist} ->
+        write_account_id(path, id, attempts - 1)
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "open", path: tmp
+    end
   end
+
+  defp write_account_id(path, _id, 0) do
+    raise File.Error, reason: :eexist, action: "create temp file next to", path: path
+  end
+
+  defp failure_detail(reason) when is_binary(reason), do: reason
+  defp failure_detail(reason), do: inspect(reason)
 
   # Poll loop -----------------------------------------------------------------
 
@@ -633,7 +678,7 @@ defmodule PiDcBridge.DCClient do
   defp raw_call!(state, method, params) do
     case raw_call(state, method, params) do
       {{:ok, result}, state} -> {result, state}
-      {{:error, reason}, _state} -> raise "deltachat #{method} failed: #{inspect(reason)}"
+      {{:error, reason}, _state} -> raise rpc_failure_message(method, reason)
     end
   end
 

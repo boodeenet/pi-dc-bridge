@@ -403,9 +403,21 @@ defmodule PiDcBridge.SendControlTest do
   end
 
   test "warns on token-free non-loopback bind, but not with a token or on loopback", ctx do
+    # Config.load rejects this combination now, so build the struct directly
+    # to keep the listener-side warning covered.
+    s = start_control(ctx, %{})
+
     log =
       ExUnit.CaptureLog.capture_log([level: :warning], fn ->
-        start_control(ctx, %{"SEND_CONTROL_BIND" => "0.0.0.0"})
+        insecure = %{
+          s.cfg
+          | send_control_bind: "0.0.0.0",
+            send_control_token: nil,
+            send_control_port: TestHelpers.free_port()
+        }
+
+        {:ok, control} = SendControl.start_link(config: insecure, dc: s.dc, name: nil)
+        on_exit(fn -> TestHelpers.stop_if_alive(control) end)
       end)
 
     assert log =~ "non-loopback"
@@ -429,6 +441,17 @@ defmodule PiDcBridge.SendControlTest do
 
     refute log =~ "non-loopback"
     refute log =~ "send_control_token"
+  end
+
+  test "non-loopback control bind without a token is rejected by config", ctx do
+    port = TestHelpers.free_port()
+    env = TestHelpers.base_env(ctx.tmp, %{"SEND_CONTROL_PORT" => to_string(port)})
+    env = Map.delete(env, "SEND_CONTROL_TOKEN")
+    env = Map.put(env, "SEND_CONTROL_BIND", "0.0.0.0")
+
+    assert {:error, message} = PiDcBridge.Config.load([], env)
+    assert message =~ "non-loopback"
+    assert message =~ "SEND_CONTROL_TOKEN"
   end
 
   test "numeric allowlist entry permits that chat id directly", ctx do
@@ -1133,5 +1156,61 @@ defmodule PiDcBridge.SendControlTest do
     assert status == 200
     assert Json.decode(body)["chat_id"] == 10
     refute Map.has_key?(Json.decode(body), "pruned")
+  end
+
+  test "rejects requests whose Host header is not localhost or an IP literal", ctx do
+    s = start_control(ctx)
+
+    {status, _body} =
+      TestHelpers.http_request(s.port, "GET", "/health", "", [{"host", "evil.example"}])
+
+    assert status == 403
+
+    {status, _body} =
+      TestHelpers.http_request(s.port, "GET", "/health", "", [{"host", "localhost:4567"}])
+
+    assert status == 200
+
+    {status, _body} =
+      TestHelpers.http_request(s.port, "GET", "/health", "", [{"host", "[::1]:4567"}])
+
+    assert status == 200
+  end
+
+  test "file send rejects '..' traversal and junk after a bracketed host", ctx do
+    s = start_control(ctx)
+    real = Path.join(ctx.tmp, "real2.txt")
+    File.write!(real, "data123")
+
+    {status, response} =
+      post_send(s.port, %{"chat_id" => 10, "file" => Path.join(ctx.tmp, "sub/../real2.txt")})
+
+    assert status == 400
+    assert response["error"] =~ ".."
+
+    {status, _body} =
+      TestHelpers.http_request(s.port, "GET", "/health", "", [{"host", "[::1]evil.example"}])
+
+    assert status == 403
+  end
+
+  test "file send rejects paths containing a symlink", ctx do
+    s = start_control(ctx)
+    real = Path.join(ctx.tmp, "real.txt")
+    File.write!(real, "data123")
+    link = Path.join(ctx.tmp, "link.txt")
+    File.ln_s!(real, link)
+
+    {status, response} = post_send(s.port, %{"chat_id" => 10, "file" => link})
+    assert status == 400
+    assert response["error"] =~ "symlink"
+
+    dir_link = Path.join(ctx.tmp, "dir-link")
+    File.ln_s!(ctx.tmp, dir_link)
+    nested = Path.join(dir_link, "real.txt")
+
+    {status, response} = post_send(s.port, %{"chat_id" => 10, "file" => nested})
+    assert status == 400
+    assert response["error"] =~ "symlink"
   end
 end

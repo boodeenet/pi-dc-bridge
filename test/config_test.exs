@@ -1887,11 +1887,34 @@ defmodule PiDcBridge.ConfigTest do
     assert Path.wildcard(Path.join(tmp, "*.tmp.*")) == []
   end
 
+  test "warns when the config file is group or world accessible, never on 0600", %{tmp: tmp} do
+    path = Path.join(tmp, "perm.json")
+    File.write!(path, "{}")
+    File.chmod!(path, 0o644)
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        assert {:ok, %{}} = Config.load_file(path)
+      end)
+
+    assert log =~ "accessible by other users"
+
+    File.chmod!(path, 0o600)
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        assert {:ok, %{}} = Config.load_file(path)
+      end)
+
+    refute log =~ "accessible by other users"
+  end
+
   test "Config.redact redacts string-keyed and atom-keyed maps without adding keys" do
     string_map = %{
       "password" => "pw-sentinel-secret",
       "send_control_token" => "tok-sentinel-secret",
       "account_qr" => "qr-sentinel-secret",
+      "backup" => "/home/sentinel/backup-secret.tar",
       "addr" => "bridge@example.org"
     }
 
@@ -1899,14 +1922,17 @@ defmodule PiDcBridge.ConfigTest do
     assert redacted["password"] == "***"
     assert redacted["send_control_token"] == "***"
     assert redacted["account_qr"] == "***"
+    assert redacted["backup"] == "***"
     assert redacted["addr"] == "bridge@example.org"
     refute Map.has_key?(redacted, :password)
     refute Map.has_key?(redacted, :send_control_token)
     refute Map.has_key?(redacted, :account_qr)
+    refute Map.has_key?(redacted, :backup)
     assert Enum.sort(Map.keys(redacted)) == Enum.sort(Map.keys(string_map))
     refute inspect(redacted) =~ "pw-sentinel-secret"
     refute inspect(redacted) =~ "tok-sentinel-secret"
     refute inspect(redacted) =~ "qr-sentinel-secret"
+    refute inspect(redacted) =~ "backup-secret.tar"
 
     assert Config.redact(%{"password" => "", "send_control_token" => nil}) == %{
              "password" => nil,

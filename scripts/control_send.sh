@@ -12,6 +12,13 @@ port="${1:?usage: control_send.sh <port> <chat_id> <text>}"
 chat_id="${2:?usage: control_send.sh <port> <chat_id> <text>}"
 text="${3:?usage: control_send.sh <port> <chat_id> <text>}"
 
+case "$port" in
+''|*[!0-9]*)
+  echo "error: port must be all digits: $port" >&2
+  exit 2
+  ;;
+esac
+
 case "$chat_id" in
 ''|*[!0-9]*)
   echo "error: chat_id must be all digits: $chat_id" >&2
@@ -65,12 +72,17 @@ escaped_text=$(
 
 body=$(printf '{"chat_id":%s,"text":"%s"}' "$chat_id" "$escaped_text")
 
+# Pass the token header through curl's stdin config (-K -) so the secret
+# never appears in the curl argv, where ps could show it. Escape backslash
+# and quote for the curl config string syntax.
 if [ -n "$token" ]; then
-  curl -fsS \
-    -H "content-type: application/json" \
-    -H "authorization: Bearer ${token}" \
-    -d "$body" \
-    "http://127.0.0.1:${port}/send"
+  escaped_token=$(printf '%s' "$token" | sed 's/\\/\\\\/g; s/"/\\"/g')
+
+  printf 'header = "authorization: Bearer %s"\n' "$escaped_token" |
+    curl -fsS -K - \
+      -H "content-type: application/json" \
+      -d "$body" \
+      "http://127.0.0.1:${port}/send"
 else
   curl -fsS \
     -H "content-type: application/json" \

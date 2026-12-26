@@ -268,19 +268,20 @@ defmodule PiDcBridge.SystemdUnitTest do
     # Rotation wording must not imply rc.d is the only env mechanism.
     assert readme =~ "pi_dc_bridge.env"
     # rel/env.sh.eex only falls back when RELEASE_COOKIE is unset; the
-    # systemd env file is authoritative for the service.
-    assert readme =~ "only falls back to `releases/COOKIE` for"
-    assert readme =~ "`RELEASE_COOKIE` when `RELEASE_COOKIE` is unset"
-    assert readme =~ "`/etc/pi_dc_bridge/pi_dc_bridge.env`\nis authoritative for `RELEASE_COOKIE`"
-    # Installer mention scoped to the new paragraph that links the
-    # Linux docs (not just anywhere in the README).
-    paragraph =
-      readme
-      |> String.split("\n\n")
-      |> Enum.find(&String.contains?(&1, "Platform-specific service instructions"))
+    # systemd env file is authoritative for the service. The detailed
+    # wording lives in docs/linux.md.
+    linux_docs = File.read!(Path.expand("../docs/linux.md", __DIR__))
+    assert linux_docs =~ "only falls back to `releases/COOKIE` for"
+    assert linux_docs =~ "authoritative for `RELEASE_COOKIE`"
 
-    assert paragraph =~ "scripts/install-linux.sh"
-    assert paragraph =~ "sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json"
-    assert paragraph =~ "[docs/linux.md](docs/linux.md)"
+    # Installer mention scoped to the Platform-specific section.
+    section =
+      readme
+      |> String.split("\n## ")
+      |> Enum.find(&String.starts_with?(&1, "Platform-specific"))
+
+    assert section =~ "scripts/install-linux.sh"
+    assert section =~ "sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json"
+    assert section =~ "[docs/linux.md](docs/linux.md)"
   end
 end

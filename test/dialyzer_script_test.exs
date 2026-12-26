@@ -197,8 +197,7 @@ defmodule PiDcBridge.DialyzerScriptTest do
 
   test "README Development documents mix dialyzer and --rebuild-plt" do
     readme = File.read!(@readme)
-    assert readme =~ "### Dialyzer"
-    assert readme =~ "[Dialyzer](#dialyzer)"
+    assert readme =~ "## Dialyzer"
     assert readme =~ "mix dialyzer"
     assert readme =~ "mix dialyzer -- --rebuild-plt"
     assert readme =~ "_build/dialyzer"
