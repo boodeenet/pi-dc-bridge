@@ -311,6 +311,7 @@ file (`~/.pi/agent/deltachat-bridge.json`, override with
 ```sh
 export DELTACHAT_BRIDGE_URL=http://127.0.0.1:4567
 export DELTACHAT_BRIDGE_TOKEN=change-me        # optional
+export DELTACHAT_BRIDGE_ENABLED=1              # 0 disables connection globally
 # Optional fixed target; omit both for auto group provisioning:
 # export DELTACHAT_BRIDGE_CHAT_ADDRESS=alice@example.org
 # export DELTACHAT_BRIDGE_CHAT_ID=43
@@ -325,6 +326,7 @@ export DELTACHAT_BRIDGE_LONG_RUN_MS=60000      # long-run threshold for low
 {
   "url": "http://127.0.0.1:4567",
   "token": "change-me",
+  "enabled": true,
   "address": "alice@example.org",
   "group_name": "my-project",
   "lazy_group": true,
@@ -344,13 +346,19 @@ levels apply to terminal-originated runs only; runs started from Delta Chat
 messages are always answered.
 
 Configure the extension from the TUI with `/deltachat`: with no arguments it
-opens an interactive menu for the bridge URL, token, target, group name,
-notification level, lazy group provisioning, poll interval, and long-run
-threshold; `/deltachat status` prints the effective configuration with the
-token masked and reports any environment variables overriding the file. Saved
-changes write the local JSON file atomically with mode `0600`, preserve
-unknown keys, and restart polling immediately. Environment variables still
-take precedence over the file and are listed by the command.
+opens an interactive menu for the bridge URL, token, global and per-session
+connection toggles, target, group name, notification level, lazy group
+provisioning, poll interval, and long-run threshold; `/deltachat status`
+prints the effective configuration with the token masked and reports any
+environment variables overriding the file. Direct toggles are `/deltachat
+session on|off` (runtime only, reset on a new session) and `/deltachat global
+on|off` (persisted as `enabled`, with file aliases `bridge_enabled`/
+`bridgeEnabled`). Disabling stops polling, unregisters the
+target, and suppresses injections and sends; persisted state is kept so
+re-enabling resumes the cursor/group. Saved changes write the local JSON file
+atomically with mode `0600`, preserve unknown keys, and restart polling
+immediately. Environment variables still take precedence over the file and
+are listed by the command.
 
 Extension diagnostics (unreachable bridge, invalid configuration, group
 invites) are shown through pi's UI notifications instead of raw stderr lines,

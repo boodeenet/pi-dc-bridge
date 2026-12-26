@@ -12,6 +12,11 @@ Initial release.
   `/deltachat status` prints the effective configuration with the token
   masked and lists overriding environment variables; saved changes write the
   local config file atomically with mode `0600` and apply immediately.
+- Added bridge connection toggles: a global `enabled` setting
+  (`DELTACHAT_BRIDGE_ENABLED`/config file/`/deltachat global on|off`) and a
+  runtime per-session toggle (`/deltachat session on|off`, reset on a new
+  session). Disabling stops polling, unregisters the target, and suppresses
+  injections/sends while keeping persisted state for re-enable.
 - Two-way Delta Chat to pi bridge: one `pi --mode rpc` process per Delta Chat
   chat, each with its own working directory, queue, and steering mode.
 - Account linking with address and password, an unencrypted backup, or a

@@ -41,6 +41,10 @@ const state = {
   sendDelayMs: 0,
   inFlightSend: 0,
   sendResponses: 0,
+  failUnregister: false,
+  failUnregisterStatus: 500,
+  failUnregisterError: "unregister boom",
+  unregisterDelayMs: 0,
   acceptedTokens: new Set([TOKEN]),
   registrationTokens: [],
   unregistrationTokens: [],
@@ -157,7 +161,18 @@ const server = http.createServer((req, res) => {
             : undefined
         );
         state.unregistrations.push(payload);
-        respond();
+        if (state.failUnregister) {
+          res.writeHead(state.failUnregisterStatus, {
+            "content-type": "application/json",
+          });
+          res.end(JSON.stringify({ ok: false, error: state.failUnregisterError }));
+          return;
+        }
+        if (state.unregisterDelayMs > 0) {
+          setTimeout(respond, state.unregisterDelayMs);
+        } else {
+          respond();
+        }
       }
     });
     return;
@@ -395,6 +410,8 @@ const TARGET_ENV_NAMES = [
   "PI_DC_BRIDGE_GROUP_NAME",
   "DELTACHAT_BRIDGE_LAZY_GROUP",
   "PI_DC_BRIDGE_LAZY_GROUP",
+  "DELTACHAT_BRIDGE_ENABLED",
+  "PI_DC_BRIDGE_ENABLED",
 ];
 
 const cleanupDirs = [];
@@ -595,6 +612,10 @@ function resetServer(epoch, messages = [], opts = {}) {
   state.sendDelayMs = 0;
   state.inFlightSend = 0;
   state.sendResponses = 0;
+  state.failUnregister = false;
+  state.failUnregisterStatus = 500;
+  state.failUnregisterError = "unregister boom";
+  state.unregisterDelayMs = 0;
   state.registrationTokens.length = 0;
   state.unregistrationTokens.length = 0;
   state.inboxAuthTokens.length = 0;
@@ -4275,7 +4296,9 @@ async function main() {
         );
         await fake.runCommand("deltachat", "bogus");
         assert.ok(
-          stderrLines.some((m) => m.includes("Usage: /deltachat [status|show]")),
+          stderrLines.some((m) =>
+            m.includes("Usage: /deltachat [status|show|session on|off|global on|off]")
+          ),
           "unknown arg shows usage"
         );
         await fake.runCommand("deltachat", "SHOW");
@@ -5499,6 +5522,820 @@ async function main() {
         assert.ok(
           notificationMessages(fake).some((m) => m.includes("not a valid JSON object")),
           "malformed config reported"
+        );
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Scenario V: global and per-session bridge connection toggles
+    // ---------------------------------------------------------------------
+    {
+      const clearBridgeEnv = () => {
+        for (const key of [
+          ...TARGET_ENV_NAMES,
+          "DELTACHAT_BRIDGE_URL",
+          "DELTACHAT_BRIDGE_TOKEN",
+          "DELTACHAT_BRIDGE_POLL_MS",
+          "DELTACHAT_BRIDGE_NOTIFY",
+          "DELTACHAT_BRIDGE_LONG_RUN_MS",
+          "DELTACHAT_BRIDGE_CONFIG",
+          "DELTACHAT_BRIDGE_ENABLED",
+          "PI_DC_BRIDGE_ENABLED",
+        ]) {
+          delete process.env[key];
+        }
+      };
+
+      // Global disabled in config: no bridge requests, injections, or sends;
+      // enabling via direct command and menu resumes polling; disabling
+      // unregisters and stops again.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          enabled: false,
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-global-state");
+        resetServer("epoch-toggle-global", [
+          { seq: 1, msg_id: 8101, text: "global enabled hello", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "toggle-global" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await sleep(80);
+        assert.equal(state.requests.length, 0, "globally disabled session makes no requests");
+        assert.equal(fake.injections.length, 0, "globally disabled session injects nothing");
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "must not send" }] },
+        });
+        await fake.emit("agent_settled", {});
+        await sleep(40);
+        assert.equal(state.sends.length, 0, "globally disabled session sends nothing");
+
+        await fake.runCommand("deltachat", "status");
+        const status = notificationMessages(fake).join("\n");
+        assert.ok(status.includes("connection (global): disabled"), "status shows global disabled");
+        assert.ok(status.includes("connection (session): enabled"), "status shows session enabled");
+
+        await fake.runCommand("deltachat", "global on");
+        assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).enabled, true);
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "global enabled hello"),
+          "global enable polls and injects"
+        );
+        assert.ok(
+          state.registrations.some((r) => r.chat_id === 42),
+          "global enable registers target"
+        );
+
+        await fake.runCommand("deltachat", "global off");
+        assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).enabled, false);
+        assert.ok(
+          state.unregistrations.some((u) => u.chat_id === 42),
+          "global disable unregisters target"
+        );
+        const reqAfterOff = state.requests.length;
+        await sleep(80);
+        assert.equal(state.requests.length, reqAfterOff, "global disable stops requests");
+        await fake.runCommand("deltachat", "session on");
+        assert.ok(
+          notificationMessages(fake).some((m) => m.includes("enabled for this session (globally disabled)")),
+          "session on reports globally disabled state"
+        );
+        assert.equal(state.requests.length, reqAfterOff, "globally disabled session on makes no requests");
+
+        // Menu global toggle re-enables and polls a new message.
+        state.messages.push({ seq: 2, msg_id: 8102, text: "menu global hello", sender: "alice@example.org" });
+        const menuResponses = [
+          { kind: "select", value: "Set global bridge connection" },
+          { kind: "select", value: "Enabled" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = menuResponses.shift();
+          assert.ok(next, `unexpected menu prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(menuResponses.length, 0);
+        assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).enabled, true);
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "menu global hello"),
+          "menu global enable polls and injects"
+        );
+        assert.equal(
+          fake.injections.filter((i) => i.text === "global enabled hello").length,
+          1,
+          "global off/on preserves cursor without reinjecting seq 1"
+        );
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Env enabled overrides file; invalid enabled warning disables.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          enabled: true,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-env-state");
+        process.env.DELTACHAT_BRIDGE_ENABLED = "0";
+        resetServer("epoch-toggle-env", [
+          { seq: 1, msg_id: 8201, text: "env disabled message", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "toggle-env" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await sleep(80);
+        assert.equal(state.requests.length, 0, "env enabled=0 disables connection");
+        await fake.runCommand("deltachat", "status");
+        const envStatus = notificationMessages(fake).join("\n");
+        assert.ok(envStatus.includes("connection (global): disabled"));
+        assert.ok(
+          envStatus.includes("DELTACHAT_BRIDGE_ENABLED"),
+          "status reports enabled env override"
+        );
+        await fake.emit("session_shutdown", {});
+
+        process.env.DELTACHAT_BRIDGE_ENABLED = "maybe";
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-invalid-state");
+        resetServer("epoch-toggle-invalid", []);
+        const fakeInvalid = createFakePi({ sessionId: "toggle-invalid" });
+        mod.default(fakeInvalid.pi);
+        await fakeInvalid.emit("session_start");
+        await waitFor(
+          () => notificationMessages(fakeInvalid).some((m) => m.includes("invalid enabled setting")),
+          "invalid enabled warning"
+        );
+        await fakeInvalid.runCommand("deltachat", "status");
+        assert.ok(
+          notificationMessages(fakeInvalid).some((m) => m.includes("connection (global): disabled")),
+          "invalid enabled setting disables connection"
+        );
+        assert.equal(state.requests.length, 0);
+        await fakeInvalid.emit("session_shutdown", {});
+        delete process.env.DELTACHAT_BRIDGE_ENABLED;
+
+        // Invalid enabled value in the config file also warns and disables.
+        const badFileConfig = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          enabled: "maybe",
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = badFileConfig;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-file-invalid-state");
+        resetServer("epoch-toggle-file-invalid", [
+          { seq: 1, msg_id: 8251, text: "file invalid message", sender: "alice@example.org" },
+        ]);
+        const fakeFileInvalid = createFakePi({ sessionId: "toggle-file-invalid" });
+        mod.default(fakeFileInvalid.pi);
+        await fakeFileInvalid.emit("session_start");
+        await waitFor(
+          () => notificationMessages(fakeFileInvalid).some((m) => m.includes("invalid enabled setting")),
+          "invalid file enabled warning"
+        );
+        await fakeFileInvalid.runCommand("deltachat", "status");
+        assert.ok(
+          notificationMessages(fakeFileInvalid).some((m) => m.includes("connection (global): disabled")),
+          "invalid file enabled setting disables connection"
+        );
+        assert.equal(state.requests.length, 0);
+        await fakeFileInvalid.emit("session_shutdown", {});
+
+        // File enabled aliases and the PI_DC_BRIDGE_ENABLED env alias.
+        const aliasConfig = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          bridge_enabled: false,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = aliasConfig;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-alias-state");
+        resetServer("epoch-toggle-alias", [
+          { seq: 1, msg_id: 8261, text: "alias disabled", sender: "alice@example.org" },
+        ]);
+        const fakeAlias = createFakePi({ sessionId: "toggle-alias" });
+        mod.default(fakeAlias.pi);
+        await fakeAlias.emit("session_start");
+        await sleep(60);
+        assert.equal(state.requests.length, 0, "bridge_enabled:false disables connection");
+        await fakeAlias.runCommand("deltachat", "status");
+        assert.ok(
+          notificationMessages(fakeAlias).join("\n").includes("connection (global): disabled"),
+          "alias file enabled false shown in status"
+        );
+        await fakeAlias.emit("session_shutdown", {});
+
+        const aliasCamelConfig = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          bridgeEnabled: true,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = aliasCamelConfig;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-env-alias-state");
+        process.env.PI_DC_BRIDGE_ENABLED = "0";
+        resetServer("epoch-toggle-env-alias", []);
+        const fakeEnvAlias = createFakePi({ sessionId: "toggle-env-alias" });
+        mod.default(fakeEnvAlias.pi);
+        await fakeEnvAlias.emit("session_start");
+        await sleep(60);
+        assert.equal(state.requests.length, 0, "PI_DC_BRIDGE_ENABLED=0 disables connection");
+        await fakeEnvAlias.runCommand("deltachat", "status");
+        const envAliasStatus = notificationMessages(fakeEnvAlias).join("\n");
+        assert.ok(envAliasStatus.includes("connection (global): disabled"));
+        assert.ok(envAliasStatus.includes("PI_DC_BRIDGE_ENABLED"));
+        await fakeEnvAlias.emit("session_shutdown", {});
+        delete process.env.PI_DC_BRIDGE_ENABLED;
+
+        const envTruthyConfig = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          enabled: false,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = envTruthyConfig;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-env-truthy-state");
+        process.env.PI_DC_BRIDGE_ENABLED = "1";
+        resetServer("epoch-toggle-env-truthy", [
+          { seq: 1, msg_id: 8271, text: "env truthy enabled", sender: "alice@example.org" },
+        ]);
+        const fakeEnvTruthy = createFakePi({ sessionId: "toggle-env-truthy" });
+        mod.default(fakeEnvTruthy.pi);
+        await fakeEnvTruthy.emit("session_start");
+        await waitFor(
+          () => fakeEnvTruthy.injections.some((i) => i.text === "env truthy enabled"),
+          "truthy env enable overrides file disabled"
+        );
+        await fakeEnvTruthy.emit("session_shutdown", {});
+        delete process.env.PI_DC_BRIDGE_ENABLED;
+
+        // Null config (blank URL) still reports persisted global disabled.
+        const nullConfig = writeConfigFile({ url: "   ", enabled: false });
+        process.env.DELTACHAT_BRIDGE_CONFIG = nullConfig;
+        const fakeNullStatus = createFakePi({ sessionId: "toggle-null-status" });
+        mod.default(fakeNullStatus.pi);
+        await fakeNullStatus.runCommand("deltachat", "status");
+        const nullStatus = notificationMessages(fakeNullStatus).join("\n");
+        assert.ok(nullStatus.includes("not configured"));
+        assert.ok(nullStatus.includes("connection (global): disabled"));
+
+        // Session enabled message reflects invalid URL/target states.
+        for (const [cfgObj, expected] of [
+          [
+            { url: "http://host:badport?x=1", token: TOKEN, chat_id: 42, poll_ms: 25 },
+            "bridge URL invalid",
+          ],
+          [
+            { url: baseUrl, token: TOKEN, chat_id: "bad", poll_ms: 25 },
+            "target invalid",
+          ],
+        ]) {
+          const badCfgPath = writeConfigFile(cfgObj);
+          process.env.DELTACHAT_BRIDGE_CONFIG = badCfgPath;
+          const fakeBadEnable = createFakePi({ sessionId: "toggle-bad-enable" });
+          mod.default(fakeBadEnable.pi);
+          await fakeBadEnable.runCommand("deltachat", "session on");
+          assert.ok(
+            notificationMessages(fakeBadEnable).some((m) => m.includes(expected)),
+            `session on reports ${expected}`
+          );
+        }
+      }
+
+      // Per-session toggle: direct and menu toggles stop/resume polling and
+      // registration; a new session_start resets the runtime toggle.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          enabled: true,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-session-state");
+        resetServer("epoch-toggle-session", [
+          { seq: 1, msg_id: 8301, text: "session before off", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "toggle-session" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "session before off"),
+          "session baseline injection"
+        );
+
+        await fake.runCommand("deltachat", "session off");
+        assert.ok(
+          state.unregistrations.some((u) => u.chat_id === 42),
+          "session disable unregisters target"
+        );
+        await fake.runCommand("deltachat", "status");
+        const sessionStatus = notificationMessages(fake).join("\n");
+        assert.ok(sessionStatus.includes("connection (global): enabled"));
+        assert.ok(sessionStatus.includes("connection (session): disabled"));
+        const reqAfterSessionOff = state.requests.length;
+        state.messages.push({ seq: 2, msg_id: 8302, text: "must stay paused", sender: "alice@example.org" });
+        await sleep(80);
+        assert.equal(state.requests.length, reqAfterSessionOff, "session off stops polling");
+        assert.ok(!fake.injections.some((i) => i.text === "must stay paused"));
+
+        // Disabled session suppresses replies and clears stale run state.
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "disabled stale text" }] },
+        });
+        await fake.emit("agent_settled", {});
+        await sleep(40);
+        assert.equal(state.sends.length, 0, "session off suppresses settle sends");
+
+        // A run that starts while disabled is ignored even if re-enabled
+        // before its settle arrives.
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "re-enable leak text" }] },
+        });
+
+        await fake.runCommand("deltachat", "session on");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "must stay paused"),
+          "session on resumes polling"
+        );
+        assert.equal(
+          fake.injections.filter((i) => i.text === "session before off").length,
+          1,
+          "re-enable preserves cursor without reinjecting seq 1"
+        );
+        await fake.emit("agent_settled", {});
+        await sleep(40);
+        assert.equal(state.sends.length, 0, "disabled-period run must not send after re-enable");
+
+        // A run that starts disabled stays suppressed even when its
+        // message_end arrives after re-enable.
+        await fake.runCommand("deltachat", "session off");
+        await fake.emit("agent_start");
+        await fake.runCommand("deltachat", "session on");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "late message end text" }] },
+        });
+        await fake.emit("agent_settled", {});
+        await sleep(40);
+        assert.equal(
+          state.sends.length,
+          0,
+          "disabled-start run suppressed through re-enable and late message_end"
+        );
+
+        // A run spanning a disable is also suppressed after re-enable.
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "spanning disable text" }] },
+        });
+        await fake.runCommand("deltachat", "session off");
+        await fake.runCommand("deltachat", "session on");
+        await fake.emit("agent_settled", {});
+        await sleep(40);
+        assert.equal(state.sends.length, 0, "run spanning disable suppressed after re-enable");
+
+        // Session off during an in-flight injection drains the injection,
+        // saves the cursor, and re-enable does not duplicate it.
+        fake.setInjectionDelayMs(300);
+        state.messages.push({ seq: 3, msg_id: 8303, text: "off race injection", sender: "alice@example.org" });
+        await waitFor(
+          () => fake.injectionStarts.some((i) => i.text === "off race injection"),
+          "off race injection started"
+        );
+        await fake.runCommand("deltachat", "session off");
+        fake.setInjectionDelayMs(0);
+        assert.equal(
+          fake.injections.filter((i) => i.text === "off race injection").length,
+          1,
+          "in-flight injection completes before session off returns"
+        );
+        await fake.runCommand("deltachat", "session on");
+        await sleep(100);
+        assert.equal(
+          fake.injections.filter((i) => i.text === "off race injection").length,
+          1,
+          "re-enable does not duplicate the drained injection"
+        );
+
+        // Menu toggle off then on.
+        const offResponses = [
+          { kind: "select", value: "Disable bridge for this session" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = offResponses.shift();
+          assert.ok(next, `unexpected menu prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(offResponses.length, 0);
+        await fake.runCommand("deltachat", "status");
+        assert.ok(
+          notificationMessages(fake).join("\n").includes("connection (session): disabled"),
+          "menu session off reflected in status"
+        );
+        const onResponses = [
+          { kind: "select", value: "Enable bridge for this session" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = onResponses.shift();
+          assert.ok(next, `unexpected menu prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(onResponses.length, 0);
+        await fake.runCommand("deltachat", "status");
+        assert.ok(
+          notificationMessages(fake).join("\n").includes("connection (session): enabled"),
+          "menu session on reflected in status"
+        );
+
+        // New session_start resets runtime session disable.
+        await fake.runCommand("deltachat", "session off");
+        state.messages.push({ seq: 4, msg_id: 8304, text: "new session resumes", sender: "alice@example.org" });
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "new session resumes"),
+          "new session resets session toggle"
+        );
+
+        // A queued stale session-off task from the previous generation must
+        // not disable the replacement session.
+        state.sendDelayMs = 300;
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "hold send for off" }] },
+        });
+        const holdSettle = fake.emit("agent_settled", {});
+        await waitFor(() => state.inFlightSend >= 1, "hold send in flight");
+        const staleOff1 = fake.runCommand("deltachat", "session off");
+        const staleOff2 = fake.runCommand("deltachat", "session off");
+        await fake.emit("session_start");
+        await Promise.all([staleOff1, staleOff2, holdSettle]);
+        state.sendDelayMs = 0;
+        await fake.runCommand("deltachat", "status");
+        assert.ok(
+          notificationMessages(fake).join("\n").includes("connection (session): enabled"),
+          "queued stale session off must not disable replacement session"
+        );
+        state.messages.push({ seq: 5, msg_id: 8305, text: "replacement still polls", sender: "alice@example.org" });
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "replacement still polls"),
+          "replacement session still polls after stale session off"
+        );
+        await fake.emit("session_shutdown", {});
+      }
+
+      // A failed unregister during session off is retried on session on.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-off-retry-state");
+        resetServer("epoch-toggle-off-retry", [
+          { seq: 1, msg_id: 8351, text: "off retry baseline", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "toggle-off-retry" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "off retry baseline"),
+          "off retry baseline injection"
+        );
+        state.failUnregister = true;
+        await fake.runCommand("deltachat", "session off");
+        state.failUnregister = false;
+        const unregBeforeOn = state.unregistrations.length;
+        await fake.runCommand("deltachat", "session on");
+        await waitFor(
+          () => state.unregistrations.length > unregBeforeOn,
+          "session on retries failed pending unregister"
+        );
+        assert.equal(state.unregistrations[state.unregistrations.length - 1].chat_id, 42);
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Failed unregister during global off retries on global re-enable;
+      // permanent 401 unregister failures are not retried.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-global-retry-state");
+        resetServer("epoch-toggle-global-retry", [
+          { seq: 1, msg_id: 8451, text: "global retry baseline", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "toggle-global-retry" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "global retry baseline"),
+          "global retry baseline injection"
+        );
+        state.failUnregister = true;
+        state.failUnregisterError = "upstream HTTP 404";
+        await fake.runCommand("deltachat", "global off");
+        state.failUnregister = false;
+        state.failUnregisterError = "unregister boom";
+        const unregBeforeOn = state.unregistrations.length;
+        await fake.runCommand("deltachat", "global on");
+        await waitFor(
+          () => state.unregistrations.length > unregBeforeOn,
+          "global on retries pending unregister"
+        );
+        assert.equal(state.unregistrations[state.unregistrations.length - 1].chat_id, 42);
+        await fake.emit("session_shutdown", {});
+
+        // Permanent 401 is dropped from pending retries.
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-global-401-state");
+        resetServer("epoch-toggle-global-401", [
+          { seq: 1, msg_id: 8452, text: "global 401 baseline", sender: "alice@example.org" },
+        ]);
+        const fake401 = createFakePi({ sessionId: "toggle-global-401" });
+        mod.default(fake401.pi);
+        await fake401.emit("session_start");
+        await waitFor(
+          () => fake401.injections.some((i) => i.text === "global 401 baseline"),
+          "global 401 baseline injection"
+        );
+        state.failUnregister = true;
+        state.failUnregisterStatus = 401;
+        await fake401.runCommand("deltachat", "global off");
+        state.failUnregister = false;
+        state.failUnregisterStatus = 500;
+        const attemptsAfterOff = state.unregistrations.length;
+        await fake401.runCommand("deltachat", "global on");
+        await sleep(80);
+        assert.equal(
+          state.unregistrations.length,
+          attemptsAfterOff,
+          "permanent 401 unregister failure is not retried"
+        );
+        await fake401.emit("session_shutdown", {});
+      }
+
+      // Inert session shutdown neither issues requests nor clears pending
+      // unregisters.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-inert-pending-state");
+        resetServer("epoch-toggle-inert-pending", [
+          { seq: 1, msg_id: 8481, text: "inert pending baseline", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "toggle-inert-pending" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "inert pending baseline"),
+          "inert pending baseline injection"
+        );
+        state.failUnregister = true;
+        await fake.runCommand("deltachat", "global off");
+        state.failUnregister = false;
+        const attemptsBeforeInert = state.unregistrations.length;
+        const reqBeforeInert = state.requests.length;
+        fake.setSessionContext({ mode: "rpc" });
+        await fake.emit("session_start");
+        await fake.emit("session_shutdown", {});
+        assert.equal(
+          state.requests.length,
+          reqBeforeInert,
+          "inert shutdown makes no unregister requests"
+        );
+        assert.equal(state.unregistrations.length, attemptsBeforeInert);
+      }
+
+      // Direct toggles are rejected in non-UI sessions without touching config.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          enabled: true,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-noui-state");
+        const before = fs.readFileSync(configPath, "utf8");
+        const fake = createFakePi({ sessionId: "toggle-noui", hasUI: false });
+        mod.default(fake.pi);
+        const stderrBefore = stderrLines.length;
+        for (const cmd of ["session off", "session on", "global off", "global on"]) {
+          await fake.runCommand("deltachat", cmd);
+        }
+        assert.equal(fs.readFileSync(configPath, "utf8"), before);
+        assert.equal(fake.notifications.length, 0);
+        assert.equal(
+          stderrLines
+            .slice(stderrBefore)
+            .filter((m) => m.includes("only in interactive TUI sessions")).length,
+          4,
+          "direct toggles rejected in hasUI false sessions"
+        );
+      }
+
+      // A stale session_shutdown awaiting unregister must not re-enable a
+      // replacement session that disabled itself meanwhile.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-shutdown-race-state");
+        resetServer("epoch-toggle-shutdown-race", [
+          { seq: 1, msg_id: 8491, text: "shutdown race baseline", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "toggle-shutdown-race" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "shutdown race baseline"),
+          "shutdown race baseline injection"
+        );
+        state.unregisterDelayMs = 250;
+        const oldShutdown = fake.emit("session_shutdown", {});
+        await fake.emit("session_start");
+        await fake.runCommand("deltachat", "session off");
+        await oldShutdown;
+        state.unregisterDelayMs = 0;
+        await fake.runCommand("deltachat", "status");
+        assert.ok(
+          notificationMessages(fake).join("\n").includes("connection (session): disabled"),
+          "stale shutdown must not re-enable replacement session"
+        );
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Shutdown interrupted by a replacement session still remembers the
+      // active target for later cleanup.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-shutdown-gen-state");
+        resetServer("epoch-toggle-shutdown-gen", [
+          { seq: 1, msg_id: 8495, text: "shutdown gen baseline", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "toggle-shutdown-gen" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "shutdown gen baseline"),
+          "shutdown gen baseline injection"
+        );
+        state.failUnregister = true;
+        const responses = [
+          { kind: "select", value: "Set target" },
+          { kind: "select", value: "Chat ID" },
+          { kind: "input", value: "43" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses.length, 0);
+        state.messages.push({ seq: 2, msg_id: 8496, text: "target 43 up", sender: "alice@example.org" });
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "target 43 up"),
+          "target 43 active"
+        );
+        await waitFor(
+          () => state.registrations.some((r) => r.chat_id === 43),
+          "target 43 registered"
+        );
+        state.failUnregister = false;
+        state.unregisterDelayMs = 200;
+        const oldShutdown = fake.emit("session_shutdown", {});
+        fs.writeFileSync(
+          configPath,
+          JSON.stringify({ url: baseUrl, token: TOKEN, chat_id: 99, poll_ms: 25 })
+        );
+        await fake.emit("session_start");
+        await oldShutdown;
+        state.unregisterDelayMs = 0;
+        const unregBeforeReplacementShutdown = state.unregistrations.length;
+        await fake.emit("session_shutdown", {});
+        const replacementShutdownUnregs = state.unregistrations.slice(
+          unregBeforeReplacementShutdown
+        );
+        assert.ok(
+          replacementShutdownUnregs.some((u) => u.chat_id === 43),
+          "active target remembered across interrupted shutdown"
+        );
+      }
+
+      // Failed unregister for an old target stays pending and is retried on
+      // shutdown alongside the newly active target.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("toggle-pending-unreg-state");
+        resetServer("epoch-toggle-pending-unreg", [
+          { seq: 1, msg_id: 8401, text: "target A hello", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "toggle-pending-unreg" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "target A hello"),
+          "pending unregister baseline injection"
+        );
+        state.failUnregister = true;
+        const responses = [
+          { kind: "select", value: "Set target" },
+          { kind: "select", value: "Chat ID" },
+          { kind: "input", value: "99" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses.length, 0);
+        state.messages.push({ seq: 2, msg_id: 8402, text: "target B hello", sender: "alice@example.org" });
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "target B hello"),
+          "new target B injects after failed old unregister"
+        );
+        await waitFor(
+          () => state.registrations.some((r) => r.chat_id === 99),
+          "new target B registers"
+        );
+        state.failUnregister = false;
+        const unregBeforeShutdown = state.unregistrations.length;
+        await fake.emit("session_shutdown", {});
+        const shutdownUnregs = state.unregistrations.slice(unregBeforeShutdown);
+        assert.ok(
+          shutdownUnregs.some((u) => u.chat_id === 42),
+          "shutdown retries pending old-target unregister"
+        );
+        assert.ok(
+          shutdownUnregs.some((u) => u.chat_id === 99),
+          "shutdown unregisters active new target"
         );
       }
     }

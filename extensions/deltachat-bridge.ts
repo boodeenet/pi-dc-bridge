@@ -24,9 +24,17 @@ import path from "node:path";
 
 type NotifyLevel = "high" | "low" | "none";
 
+type PendingUnregisterTarget = {
+  cfg: BridgeConfig;
+  chatId?: number;
+};
+
 type BridgeConfig = {
   url: string;
   token?: string;
+  // Global bridge connection toggle (default true). When false the extension
+  // performs no polling, registration, provisioning, or send.
+  enabled: boolean;
   chatId?: number;
   address?: string;
   // True when an explicit address/chat-id target was configured but is
@@ -93,8 +101,10 @@ const GROUP_NAME_ENV_NAMES = [
 const GROUP_NAME_FILE_KEYS = ["group_name", "groupName"];
 const LAZY_GROUP_ENV_NAMES = ["DELTACHAT_BRIDGE_LAZY_GROUP", "PI_DC_BRIDGE_LAZY_GROUP"];
 const LAZY_GROUP_FILE_KEYS = ["lazy_group", "lazyGroup"];
-const LAZY_TRUTHY = new Set(["1", "true", "yes", "on"]);
-const LAZY_FALSY = new Set(["0", "false", "no", "off"]);
+const ENABLED_ENV_NAMES = ["DELTACHAT_BRIDGE_ENABLED", "PI_DC_BRIDGE_ENABLED"];
+const ENABLED_FILE_KEYS = ["enabled", "bridge_enabled", "bridgeEnabled"];
+const BOOLEAN_TRUTHY = new Set(["1", "true", "yes", "on"]);
+const BOOLEAN_FALSY = new Set(["0", "false", "no", "off"]);
 
 // Original (pre-v3) sanitization, kept only to resolve legacy per-session
 // sibling file names (`deltachat-bridge-state.<component>.json`), which
@@ -1062,7 +1072,10 @@ function resolveConfigPath(): string {
   );
 }
 
-function readLocalFile(filePath: string): Record<string, unknown> {
+function readLocalFile(
+  filePath: string,
+  quiet = false
+): Record<string, unknown> {
   try {
     if (!fs.existsSync(filePath)) return {};
     const raw = fs.readFileSync(filePath, "utf8");
@@ -1070,17 +1083,21 @@ function readLocalFile(filePath: string): Record<string, unknown> {
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
-    reportDiagnostic(
-      `[deltachat-bridge] invalid config file (expected an object): ${filePath}`,
-      "warning"
-    );
+    if (!quiet) {
+      reportDiagnostic(
+        `[deltachat-bridge] invalid config file (expected an object): ${filePath}`,
+        "warning"
+      );
+    }
     return {};
   } catch {
     // Do not include the exception message: a malformed file could echo the token.
-    reportDiagnostic(
-      `[deltachat-bridge] failed to read config file: ${filePath}`,
-      "warning"
-    );
+    if (!quiet) {
+      reportDiagnostic(
+        `[deltachat-bridge] failed to read config file: ${filePath}`,
+        "warning"
+      );
+    }
     return {};
   }
 }
@@ -1208,6 +1225,8 @@ const CONFIG_ENV_NAMES = [
   "PI_DC_BRIDGE_GROUP_NAME",
   "DELTACHAT_BRIDGE_LAZY_GROUP",
   "PI_DC_BRIDGE_LAZY_GROUP",
+  "DELTACHAT_BRIDGE_ENABLED",
+  "PI_DC_BRIDGE_ENABLED",
 ];
 
 function envOverrideNames(): string[] {
@@ -1271,13 +1290,13 @@ function isInertSessionMode(mode: string | undefined): boolean {
   return mode !== undefined && mode !== "tui";
 }
 
-function parseLazyGroup(value: unknown): boolean | undefined {
+function parseBooleanSetting(value: unknown): boolean | undefined {
   if (typeof value === "boolean") return value;
   if (typeof value !== "string") return undefined;
   const normalized = value.trim().toLowerCase();
   if (normalized === "") return undefined;
-  if (LAZY_TRUTHY.has(normalized)) return true;
-  if (LAZY_FALSY.has(normalized)) return false;
+  if (BOOLEAN_TRUTHY.has(normalized)) return true;
+  if (BOOLEAN_FALSY.has(normalized)) return false;
   return undefined;
 }
 
@@ -1332,6 +1351,38 @@ function checkBridgeUrl(
   const url = parsed.toString().replace(/\/+$/, "");
   if (url === "") return { ok: false };
   return { ok: true, url, hadCredentials };
+}
+
+function resolveEnabledSetting(
+  file: Record<string, unknown>,
+  quiet = false
+): boolean {
+  let enabled = true;
+  const enabledEnv = firstEnv(ENABLED_ENV_NAMES);
+  if (enabledEnv !== undefined) {
+    const parsed = parseBooleanSetting(enabledEnv);
+    if (parsed === undefined && !quiet) {
+      reportDiagnostic(
+        "[deltachat-bridge] invalid enabled setting; disabling bridge connection",
+        "warning"
+      );
+    }
+    enabled = parsed === true;
+  } else {
+    for (const key of ENABLED_FILE_KEYS) {
+      if (!isPresentExplicitValue(file[key])) continue;
+      const parsed = parseBooleanSetting(file[key]);
+      if (parsed === undefined && !quiet) {
+        reportDiagnostic(
+          "[deltachat-bridge] invalid enabled setting; disabling bridge connection",
+          "warning"
+        );
+      }
+      enabled = parsed === true;
+      break;
+    }
+  }
+  return enabled;
 }
 
 function loadConfig(): BridgeConfig | null {
@@ -1431,6 +1482,7 @@ function loadConfig(): BridgeConfig | null {
     parsePositiveInt(fileLongRunMs) ??
     DEFAULT_LONG_RUN_MS;
 
+  const enabled = resolveEnabledSetting(file);
   if (String(rawUrl).trim() === "") return null;
   const urlCheck = checkBridgeUrl(rawUrl);
   let url = "";
@@ -1479,7 +1531,7 @@ function loadConfig(): BridgeConfig | null {
   let lazyGroup = true;
   const lazyEnv = firstEnv(LAZY_GROUP_ENV_NAMES);
   if (lazyEnv !== undefined) {
-    const parsed = parseLazyGroup(lazyEnv);
+    const parsed = parseBooleanSetting(lazyEnv);
     if (parsed === undefined) {
       reportDiagnostic(
         "[deltachat-bridge] invalid lazy group setting; disabling lazy provisioning",
@@ -1490,7 +1542,7 @@ function loadConfig(): BridgeConfig | null {
   } else {
     for (const key of LAZY_GROUP_FILE_KEYS) {
       if (!isPresentExplicitValue(file[key])) continue;
-      const parsed = parseLazyGroup(file[key]);
+      const parsed = parseBooleanSetting(file[key]);
       if (parsed === undefined) {
         reportDiagnostic(
           "[deltachat-bridge] invalid lazy group setting; disabling lazy provisioning",
@@ -1509,6 +1561,7 @@ function loadConfig(): BridgeConfig | null {
     address,
     invalidExplicitTarget: invalidExplicitTarget || undefined,
     invalidUrl: invalidUrl || undefined,
+    enabled,
     groupName,
     lazyGroup,
     pollMs,
@@ -1666,6 +1719,8 @@ export default function (pi: ExtensionAPI) {
   let groupNameStored: string | undefined;
   let savedGroup: SavedGroup | undefined;
   let lastProvisionError: string | null = null;
+  let pendingUnregisters: PendingUnregisterTarget[] = [];
+  let runSuppressed = false;
   // Single-flight guard for group provisioning, keyed by generation:
   // concurrent ensureGroup callers in the same generation (overlapping
   // agent_settled handlers, or a poll racing a settle) share one
@@ -1675,6 +1730,7 @@ export default function (pi: ExtensionAPI) {
   let groupProvisionGeneration: number | null = null;
   let sessionMode: string | undefined;
   let sessionInert = false;
+  let sessionBridgeDisabled = false;
   // Generation at which the current inert session started (null while
   // active). Late cleanup for requests from an earlier (active)
   // generation must still run after an active->inert transition, while
@@ -1786,6 +1842,72 @@ export default function (pi: ExtensionAPI) {
   const effectiveChatId = (cfg: BridgeConfig): number | undefined =>
     cfg.address !== undefined ? undefined : cfg.chatId ?? groupChatId;
 
+  const pendingTargetFor = (
+    cfg: BridgeConfig,
+    chatIdOverride?: number
+  ): PendingUnregisterTarget => ({
+    cfg,
+    chatId:
+      chatIdOverride ?? (cfg.address !== undefined ? undefined : effectiveChatId(cfg)),
+  });
+
+  const pendingTargetKey = (target: PendingUnregisterTarget): string =>
+    JSON.stringify([
+      target.cfg.url,
+      target.cfg.token ?? "",
+      target.cfg.address ?? "",
+      target.chatId ?? "",
+    ]);
+
+  const rememberPendingUnregister = (
+    cfg: BridgeConfig,
+    chatIdOverride?: number
+  ): void => {
+    const target = pendingTargetFor(cfg, chatIdOverride);
+    if (target.cfg.address === undefined && target.chatId === undefined) {
+      return;
+    }
+    const key = pendingTargetKey(target);
+    if (!pendingUnregisters.some((t) => pendingTargetKey(t) === key)) {
+      if (pendingUnregisters.length >= 16) pendingUnregisters.shift();
+      pendingUnregisters.push(target);
+    }
+  };
+
+  const forgetPendingUnregister = (
+    cfg: BridgeConfig,
+    chatIdOverride?: number
+  ): void => {
+    const key = pendingTargetKey(pendingTargetFor(cfg, chatIdOverride));
+    pendingUnregisters = pendingUnregisters.filter(
+      (t) => pendingTargetKey(t) !== key
+    );
+  };
+
+  const suppressCurrentRun = (): void => {
+    runSuppressed = true;
+    latestAssistantText = "";
+    runStartedAt = null;
+    runExternal = false;
+  };
+
+  const retryPendingUnregisters = async (
+    shouldAbort?: () => boolean,
+    deadline = Date.now() + 5000
+  ): Promise<void> => {
+    for (const target of [...pendingUnregisters]) {
+      if (shouldAbort?.() || Date.now() >= deadline) return;
+      const settled = await unregisterExternal(target.cfg, target.chatId);
+      if (settled) {
+        const key = pendingTargetKey(target);
+        pendingUnregisters = pendingUnregisters.filter(
+          (t) => pendingTargetKey(t) !== key
+        );
+      }
+      if (shouldAbort?.() || Date.now() >= deadline) return;
+    }
+  };
+
   const hasStoredGroup = (): boolean =>
     groupChatId !== undefined || (savedGroup !== undefined && savedGroup.chat_id > 0);
 
@@ -1847,7 +1969,9 @@ export default function (pi: ExtensionAPI) {
     cfg: BridgeConfig,
     gen: number
   ): Promise<boolean> => {
-    if (!isCurrentGeneration(gen)) return Promise.resolve(false);
+    if (!isCurrentGeneration(gen) || sessionBridgeDisabled) {
+      return Promise.resolve(false);
+    }
     if (!isGroupMode(cfg)) return Promise.resolve(true);
     if (groupChatId !== undefined) return Promise.resolve(true);
     if (savedGroup && savedGroup.chat_id > 0) {
@@ -1877,13 +2001,18 @@ export default function (pi: ExtensionAPI) {
         "create session group"
       );
       const chatId = parsePositiveInt(response?.chat_id);
-      if (!isCurrentGeneration(gen) || stopped) {
+      if (!isCurrentGeneration(gen) || stopped || sessionBridgeDisabled) {
         if (sessionInert && inertGeneration !== null && gen >= inertGeneration) return false;
         // Shutdown raced provisioning: the bridge already registered the
         // new group inbox-side, so unregister the returned chat_id before
         // returning (no state file is written for the orphaned group).
         if (response && response.ok === true && chatId !== undefined) {
-          await unregisterExternal(cfg, chatId);
+          const settled = await unregisterExternal(cfg, chatId);
+          if (settled) {
+            forgetPendingUnregister(cfg, chatId);
+          } else {
+            rememberPendingUnregister(cfg, chatId);
+          }
         }
         return false;
       }
@@ -1900,7 +2029,9 @@ export default function (pi: ExtensionAPI) {
       persistGroupNow();
       return isCurrentGeneration(gen) && !stopped;
     } catch (error) {
-      if (!isCurrentGeneration(gen) || stopped) return false;
+      if (!isCurrentGeneration(gen) || stopped || sessionBridgeDisabled) {
+        return false;
+      }
       const detail = failureDetail(error, cfg.token);
       if (detail !== lastProvisionError) {
         lastProvisionError = detail;
@@ -1934,7 +2065,7 @@ export default function (pi: ExtensionAPI) {
     cfg: BridgeConfig,
     gen: number
   ): Promise<void> => {
-    if (!isCurrentGeneration(gen) || stopped) return;
+    if (!isCurrentGeneration(gen) || stopped || sessionBridgeDisabled) return;
     const now = Date.now();
     if (lastRegisterAt !== null && now - lastRegisterAt < REGISTER_REFRESH_MS) return;
 
@@ -1952,7 +2083,7 @@ export default function (pi: ExtensionAPI) {
         { method: "POST", headers, body: JSON.stringify(body) },
         "register"
       );
-      if (!isCurrentGeneration(gen) || stopped) {
+      if (!isCurrentGeneration(gen) || stopped || sessionBridgeDisabled) {
         if (sessionInert && inertGeneration !== null && gen >= inertGeneration) return;
         // Shutdown/reload raced this registration: the server may now
         // hold a registration whose response landed after the old
@@ -1960,7 +2091,13 @@ export default function (pi: ExtensionAPI) {
         // captured target (idempotent) before returning so this
         // cannot leave a lingering 5-minute registration, and never
         // mutate the new session's registration state.
-        await unregisterExternal(cfg, cfg.address ? undefined : chatId);
+        const unregisterChatId = cfg.address ? undefined : chatId;
+        const settled = await unregisterExternal(cfg, unregisterChatId);
+        if (settled) {
+          forgetPendingUnregister(cfg, unregisterChatId);
+        } else {
+          rememberPendingUnregister(cfg, unregisterChatId);
+        }
         return;
       }
       lastRegisterAt = Date.now();
@@ -1983,7 +2120,7 @@ export default function (pi: ExtensionAPI) {
         );
       }
     } catch (error) {
-      if (!isCurrentGeneration(gen) || stopped) return;
+      if (!isCurrentGeneration(gen) || stopped || sessionBridgeDisabled) return;
       const detail = failureDetail(error, cfg.token);
       if (detail !== lastRegisterError) {
         lastRegisterError = detail;
@@ -1995,20 +2132,24 @@ export default function (pi: ExtensionAPI) {
   const unregisterExternal = async (
     cfg: BridgeConfig,
     chatIdOverride?: number
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     if (cfg.invalidUrl || cfg.url.trim() === "") {
       lastRegisterAt = null;
-      return;
+      return true;
     }
     const headers = authHeaders(cfg);
     headers["content-type"] = "application/json";
     const chatId = chatIdOverride ?? effectiveChatId(cfg);
-    if (!cfg.address && chatId === undefined) return;
+    if (!cfg.address && chatId === undefined) {
+      lastRegisterAt = null;
+      return true;
+    }
     const body: Record<string, unknown> =
       cfg.address && chatIdOverride === undefined
         ? { address: cfg.address }
         : { chat_id: chatId };
 
+    let settled = true;
     try {
       await fetchJson(
         `${cfg.url}/inbox/unregister`,
@@ -2018,9 +2159,15 @@ export default function (pi: ExtensionAPI) {
       );
     } catch (error) {
       logFailure("unregister failed", error, cfg.token);
+      const detail = errorMessage(error);
+      // Permanent client/auth errors will never succeed on retry; drop them
+      // instead of retrying forever. Match only the leading status so a 5xx
+      // body mentioning "HTTP 404" cannot spoof a permanent failure.
+      settled = /^unregister HTTP (400|401|403|404)\b/.test(detail);
     }
 
     lastRegisterAt = null;
+    return settled;
   };
 
   const postReply = async (cfg: BridgeConfig, text: string): Promise<void> => {
@@ -2055,7 +2202,17 @@ export default function (pi: ExtensionAPI) {
   const pollOnce = async (): Promise<void> => {
     const cfg = config;
     const gen = pollGeneration;
-    if (!cfg || cfg.invalidUrl || cfg.invalidExplicitTarget || polling || stopped) return;
+    if (
+      !cfg ||
+      cfg.enabled === false ||
+      sessionBridgeDisabled ||
+      cfg.invalidUrl ||
+      cfg.invalidExplicitTarget ||
+      polling ||
+      stopped
+    ) {
+      return;
+    }
     if (!isCurrentGeneration(gen)) return;
     polling = true;
     const isCurrent = (): boolean => isCurrentGeneration(gen) && !stopped;
@@ -2066,12 +2223,13 @@ export default function (pi: ExtensionAPI) {
       // notification provisions a group in the agent_settled path.
       if (isGroupMode(cfg) && cfg.lazyGroup && !hasStoredGroup()) return;
       if (!(await ensureGroup(cfg, gen))) return;
-      if (!isCurrent()) return;
+      if (!isCurrent() || sessionBridgeDisabled) return;
       let response: any = null;
 
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (sessionBridgeDisabled) return;
         response = await fetchInbox(cfg, after);
-        if (!isCurrent()) return;
+        if (!isCurrent() || sessionBridgeDisabled) return;
         if (isGroupMode(cfg) && response && response.pruned === true) {
           clearPrunedGroup(cfg, gen);
           return;
@@ -2090,6 +2248,7 @@ export default function (pi: ExtensionAPI) {
             lastEpoch = epoch;
             after = saved.after;
             await registerExternal(cfg, gen);
+            if (!isCurrent() || sessionBridgeDisabled) return;
             break;
           }
           if (saved) {
@@ -2101,11 +2260,13 @@ export default function (pi: ExtensionAPI) {
             response = null;
             lastRegisterAt = null;
             await registerExternal(cfg, gen);
+            if (!isCurrent() || sessionBridgeDisabled) return;
             continue;
           }
           lastEpoch = epoch;
           after = 0;
           await registerExternal(cfg, gen);
+          if (!isCurrent() || sessionBridgeDisabled) return;
           break;
         }
 
@@ -2117,14 +2278,16 @@ export default function (pi: ExtensionAPI) {
           response = null;
           lastRegisterAt = null;
           await registerExternal(cfg, gen);
+          if (!isCurrent() || sessionBridgeDisabled) return;
           continue;
         }
 
         await registerExternal(cfg, gen);
+        if (!isCurrent() || sessionBridgeDisabled) return;
         break;
       }
 
-      if (!response || !isCurrent()) return;
+      if (!response || !isCurrent() || sessionBridgeDisabled) return;
 
       lastPollError = null;
 
@@ -2132,7 +2295,7 @@ export default function (pi: ExtensionAPI) {
       messages.sort((a: any, b: any) => (a?.seq ?? 0) - (b?.seq ?? 0));
 
       for (const message of messages) {
-        if (!isCurrent()) return;
+        if (!isCurrent() || sessionBridgeDisabled) return;
         const seq = typeof message?.seq === "number" ? message.seq : null;
         if (seq === null || seq <= after) continue;
 
@@ -2143,7 +2306,7 @@ export default function (pi: ExtensionAPI) {
           try {
             await Promise.resolve(pi.sendUserMessage(text, { deliverAs: "steer" }));
           } catch (error) {
-            if (!isCurrent()) return;
+            if (!isCurrent() || sessionBridgeDisabled) return;
             // Keep `after` unchanged so the same message is retried next poll.
             const detail = failureDetail(error, cfg.token);
             if (detail !== lastInjectError) {
@@ -2178,7 +2341,7 @@ export default function (pi: ExtensionAPI) {
         }
       }
     } catch (error) {
-      if (!isCurrent()) return;
+      if (!isCurrent() || sessionBridgeDisabled) return;
       const detail = failureDetail(error, cfg.token);
       if (detail !== lastPollError) {
         lastPollError = detail;
@@ -2233,6 +2396,12 @@ export default function (pi: ExtensionAPI) {
 
     if (config?.invalidUrl) {
       activeGeneration = null;
+      return;
+    }
+
+    if (config && (config.enabled === false || sessionBridgeDisabled)) {
+      activeGeneration = null;
+      stopped = true;
       return;
     }
 
@@ -2382,9 +2551,11 @@ export default function (pi: ExtensionAPI) {
     piCwd = undefined;
     sessionMode = undefined;
     sessionContext = undefined;
+    sessionBridgeDisabled = false;
     latestAssistantText = "";
     runStartedAt = null;
     runExternal = false;
+    runSuppressed = false;
     activeDiagnosticSink = instanceDiagnosticSink;
     captureSessionContext(ctx, event);
     if (isInertSessionMode(sessionMode)) {
@@ -2414,23 +2585,72 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_shutdown", async () => {
     sessionGeneration++;
+    const shutdownSessionGen = sessionGeneration;
+    const hadActivePolling = activeGeneration !== null;
     stopPolling();
     if (activeDiagnosticSink === instanceDiagnosticSink) {
       activeDiagnosticSink = null;
     }
     if (!sessionInert) {
+      const targets: PendingUnregisterTarget[] = [];
+      const addTarget = (target: PendingUnregisterTarget): void => {
+        const key = pendingTargetKey(target);
+        if (!targets.some((t) => pendingTargetKey(t) === key)) targets.push(target);
+      };
+      for (const target of pendingUnregisters) addTarget(target);
       const cfg = config;
-      if (cfg) await unregisterExternal(cfg);
+      if (
+        cfg &&
+        cfg.enabled !== false &&
+        (!sessionBridgeDisabled || hadActivePolling)
+      ) {
+        addTarget(pendingTargetFor(cfg));
+      }
+      // Remember every target first so deadline/generation breaks cannot
+      // drop the active target or unattempted pending ones.
+      for (const target of targets) {
+        rememberPendingUnregister(target.cfg, target.chatId);
+      }
+      const deadline = Date.now() + 5000;
+      for (const target of targets) {
+        if (
+          sessionGeneration !== shutdownSessionGen ||
+          Date.now() >= deadline
+        ) {
+          break;
+        }
+        const settled = await unregisterExternal(target.cfg, target.chatId);
+        if (settled) {
+          forgetPendingUnregister(target.cfg, target.chatId);
+        } else {
+          rememberPendingUnregister(target.cfg, target.chatId);
+        }
+      }
+    }
+    if (sessionGeneration === shutdownSessionGen) {
+      sessionBridgeDisabled = false;
     }
   });
 
   pi.on("agent_start", async () => {
     if (sessionInert) return;
+    if (sessionBridgeDisabled || config?.enabled === false) {
+      runSuppressed = true;
+      return;
+    }
+    runSuppressed = false;
     if (runStartedAt === null) runStartedAt = Date.now();
   });
 
   pi.on("message_end", async (event: any) => {
     if (sessionInert) return;
+    if (
+      runSuppressed ||
+      sessionBridgeDisabled ||
+      config?.enabled === false
+    ) {
+      return;
+    }
     const message = event?.message;
     if (!message || message.role !== "assistant") return;
     latestAssistantText = extractAssistantText(message.content);
@@ -2440,7 +2660,9 @@ export default function (pi: ExtensionAPI) {
     const settleSessionGen = sessionGeneration;
     // Defense in depth: also honor a non-tui ctx.mode on this handler
     // in case agent_settled arrives without a preceding session_start.
-    if (sessionInert || isInertSessionMode(normalizedSessionMode(ctx?.mode))) return;
+    if (sessionInert || isInertSessionMode(normalizedSessionMode(ctx?.mode))) {
+      return;
+    }
     // Snapshot/clear the completed run synchronously so a new run that starts
     // while this settle is queued behind a config restart cannot clobber it.
     const text = latestAssistantText.trim();
@@ -2449,6 +2671,9 @@ export default function (pi: ExtensionAPI) {
     latestAssistantText = "";
     runStartedAt = null;
     runExternal = false;
+    const suppressedRun = runSuppressed;
+    runSuppressed = false;
+    if (sessionBridgeDisabled || suppressedRun) return;
     // A config save restarting polling queues settles until the new
     // generation is live instead of dropping replies on stopped=true.
     // Promise belongs to its original session; never block a newer session.
@@ -2457,16 +2682,16 @@ export default function (pi: ExtensionAPI) {
       await restartWait.promise;
     }
     if (sessionGeneration !== settleSessionGen) return;
-    if (sessionInert) return;
+    if (sessionInert || sessionBridgeDisabled) return;
 
     let settleTask: Promise<void>;
     const run = async (): Promise<void> => {
       const gen = pollGeneration;
-      if (stopped) return;
+      if (stopped || sessionBridgeDisabled) return;
       if (!text) return;
 
       const cfg = config ?? loadConfig();
-      if (!cfg || cfg.invalidUrl || cfg.invalidExplicitTarget) return;
+      if (!cfg || cfg.enabled === false || cfg.invalidUrl || cfg.invalidExplicitTarget) return;
       if (!shouldNotify(cfg, external, startedAt)) return;
 
       if (cfg.lazyGroup && isGroupMode(cfg)) {
@@ -2475,7 +2700,7 @@ export default function (pi: ExtensionAPI) {
         if (!isCurrentGeneration(gen) || stopped) return;
       }
 
-      if (!isCurrentGeneration(gen) || stopped) return;
+      if (!isCurrentGeneration(gen) || stopped || sessionBridgeDisabled) return;
       let replyTask: Promise<void>;
       replyTask = postReply(cfg, text).finally(() => {
         inFlightReplies.delete(replyTask);
@@ -2495,9 +2720,30 @@ export default function (pi: ExtensionAPI) {
     await settleTask;
   });
 
-  const formatConfigSummary = (cfg: BridgeConfig | null): string => {
+  const effectiveGlobalEnabled = (
+    cfg: BridgeConfig | null,
+    filePath = resolveConfigPath()
+  ): boolean =>
+    cfg
+      ? cfg.enabled !== false
+      : resolveEnabledSetting(readLocalFile(filePath, true), true);
+
+  const formatConfigSummary = (
+    cfg: BridgeConfig | null,
+    sessionDisabled: boolean
+  ): string => {
     const filePath = resolveConfigPath();
     const lines = [`Delta Chat bridge config (${filePath})`];
+    const globalEnabled = effectiveGlobalEnabled(cfg, filePath);
+    lines.push(
+      `connection (global): ${globalEnabled ? "enabled" : "disabled"}`
+    );
+    const sessionState = sessionInert
+      ? "inactive (non-TUI)"
+      : sessionDisabled
+        ? "disabled"
+        : "enabled";
+    lines.push(`connection (session): ${sessionState}`);
     if (!cfg) {
       lines.push("status: not configured (no usable bridge URL)");
     } else {
@@ -2551,6 +2797,37 @@ export default function (pi: ExtensionAPI) {
     reportDiagnostic(message, kind);
   };
 
+  const waitForPendingOperations = async (
+    deadline: number,
+    shouldAbort?: () => boolean
+  ): Promise<void> => {
+    while (!shouldAbort?.() && Date.now() < deadline) {
+      const pending = [
+        ...inFlightPolls,
+        ...inFlightReplies,
+        ...inFlightSettles,
+      ];
+      if (pending.length === 0) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      let waitTimer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<void>((resolve) => {
+            waitTimer = setTimeout(resolve, remaining);
+            if (typeof (waitTimer as any).unref === "function") {
+              (waitTimer as any).unref();
+            }
+          }),
+        ]);
+      } finally {
+        if (waitTimer !== null) clearTimeout(waitTimer);
+      }
+      if (shouldAbort?.()) break;
+    }
+  };
+
   const restartAfterConfigSave = async (
     ctx: any,
     previousCfg: BridgeConfig | null,
@@ -2580,31 +2857,7 @@ export default function (pi: ExtensionAPI) {
         timer = null;
       }
       const deadline = Date.now() + 5000;
-      while (Date.now() < deadline) {
-        const pending = [
-          ...inFlightPolls,
-          ...inFlightReplies,
-          ...inFlightSettles,
-        ];
-        if (pending.length === 0) break;
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        let waitTimer: ReturnType<typeof setTimeout> | null = null;
-        try {
-          await Promise.race([
-            Promise.allSettled(pending),
-            new Promise<void>((resolve) => {
-              waitTimer = setTimeout(resolve, remaining);
-              if (typeof (waitTimer as any).unref === "function") {
-                (waitTimer as any).unref();
-              }
-            }),
-          ]);
-        } finally {
-          if (waitTimer !== null) clearTimeout(waitTimer);
-        }
-        if (isStaleSession()) return;
-      }
+      await waitForPendingOperations(deadline, isStaleSession);
       if (isStaleSession()) return;
       stopPolling();
       // Remember the generation we stopped. A session_shutdown or new
@@ -2617,6 +2870,7 @@ export default function (pi: ExtensionAPI) {
         !nextCfg ||
         previousCfg.url !== nextCfg.url ||
         previousCfg.token !== nextCfg.token ||
+        previousCfg.enabled !== nextCfg.enabled ||
         previousCfg.invalidExplicitTarget !== nextCfg.invalidExplicitTarget ||
         targetKey(previousCfg) !== targetKey(nextCfg);
       if (
@@ -2625,7 +2879,26 @@ export default function (pi: ExtensionAPI) {
         previousCfg &&
         !previousCfg.invalidExplicitTarget
       ) {
-        await unregisterExternal(previousCfg);
+        const target = pendingTargetFor(previousCfg);
+        const settled = await unregisterExternal(previousCfg, target.chatId);
+        if (settled) {
+          forgetPendingUnregister(previousCfg, target.chatId);
+        } else {
+          rememberPendingUnregister(previousCfg, target.chatId);
+        }
+        if (isStaleSession() || pollGeneration !== restartGen) return;
+      }
+      if (nextCfg?.enabled === false) {
+        suppressCurrentRun();
+      }
+      if (
+        previousCfg?.enabled === false &&
+        nextCfg?.enabled !== false &&
+        pendingUnregisters.length > 0
+      ) {
+        await retryPendingUnregisters(
+          () => isStaleSession() || pollGeneration !== restartGen
+        );
         if (isStaleSession() || pollGeneration !== restartGen) return;
       }
       const urlChanged = previousCfg?.url !== nextCfg?.url;
@@ -2659,37 +2932,97 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  const disableBridgeForSession = async (
+    commandSessionGen: number
+  ): Promise<void> =>
+    serializeConfigCommit(async () => {
+      if (sessionGeneration !== commandSessionGen) return;
+      if (sessionBridgeDisabled) return;
+      sessionBridgeDisabled = true;
+      if (sessionInert) return;
+      suppressCurrentRun();
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      await waitForPendingOperations(
+        Date.now() + 5000,
+        () => sessionGeneration !== commandSessionGen
+      );
+      if (sessionGeneration !== commandSessionGen) return;
+      const previousCfg = config;
+      const hadActivePolling = activeGeneration !== null;
+      stopPolling();
+      if (
+        hadActivePolling &&
+        previousCfg &&
+        previousCfg.enabled !== false &&
+        !previousCfg.invalidUrl &&
+        !previousCfg.invalidExplicitTarget
+      ) {
+        const target = pendingTargetFor(previousCfg);
+        const settled = await unregisterExternal(previousCfg, target.chatId);
+        if (settled) {
+          forgetPendingUnregister(previousCfg, target.chatId);
+        } else {
+          rememberPendingUnregister(previousCfg, target.chatId);
+        }
+        if (sessionGeneration !== commandSessionGen) return;
+      }
+    });
+
+  const enableBridgeForSession = async (
+    commandSessionGen: number
+  ): Promise<BridgeConfig | null> =>
+    serializeConfigCommit(async () => {
+      if (sessionInert) return null;
+      if (sessionGeneration !== commandSessionGen) return null;
+      if (!sessionBridgeDisabled) return config ?? loadConfig();
+      await retryPendingUnregisters(
+        () => sessionGeneration !== commandSessionGen
+      );
+      if (sessionGeneration !== commandSessionGen) return null;
+      const cfg = loadConfig();
+      sessionBridgeDisabled = false;
+      config = cfg;
+      if (!cfg || cfg.enabled === false) {
+        stopped = true;
+        return cfg;
+      }
+      startPolling(cfg);
+      return cfg;
+    });
+
+  const sessionEnabledMessage = (cfgNow: BridgeConfig | null): string => {
+    if (!cfgNow) {
+      return "[deltachat-bridge] bridge connection enabled for this session (bridge not configured)";
+    }
+    if (cfgNow.enabled === false) {
+      return "[deltachat-bridge] bridge connection enabled for this session (globally disabled)";
+    }
+    if (cfgNow.invalidUrl) {
+      return "[deltachat-bridge] bridge connection enabled for this session (bridge URL invalid)";
+    }
+    if (cfgNow.invalidExplicitTarget) {
+      return "[deltachat-bridge] bridge connection enabled for this session (target invalid)";
+    }
+    return "[deltachat-bridge] bridge connection enabled for this session";
+  };
+
   pi.registerCommand("deltachat", {
     description:
-      "Show or configure the Delta Chat bridge extension (URL, token, target, group name, notifications, lazy provisioning, poll/long-run intervals)",
+      "Show or configure the Delta Chat bridge extension (connection toggles, URL, token, target, group name, notifications, lazy provisioning, poll/long-run intervals)",
     handler: async (args: any, ctx: any) => {
       captureSessionContext(ctx);
       const text = typeof args === "string" ? args.trim().toLowerCase() : "";
       if (text === "status" || text === "show") {
-        notifyCommand(ctx, formatConfigSummary(loadConfig()), "info");
-        return;
-      }
-      if (text !== "") {
-        notifyCommand(ctx, "Usage: /deltachat [status|show]", "warning");
-        return;
-      }
-      if (sessionInert || isInertSessionMode(sessionMode)) {
         notifyCommand(
           ctx,
-          "[deltachat-bridge] configuration editing is available only in interactive TUI sessions",
-          "warning"
+          formatConfigSummary(loadConfig(), sessionBridgeDisabled),
+          "info"
         );
         return;
       }
-      if (
-        ctx?.hasUI === false ||
-        typeof ctx?.ui?.select !== "function" ||
-        typeof ctx?.ui?.input !== "function"
-      ) {
-        notifyCommand(ctx, formatConfigSummary(loadConfig()), "info");
-        return;
-      }
-
       const filePath = resolveConfigPath();
       const commandSessionGen = sessionGeneration;
       const isCommandSessionCurrent = (): boolean =>
@@ -2783,8 +3116,91 @@ export default function (pi: ExtensionAPI) {
           return true;
         });
 
-      const choices = [
+      if (text === "session on" || text === "session off") {
+        if (
+          sessionInert ||
+          isInertSessionMode(sessionMode) ||
+          ctx?.hasUI === false
+        ) {
+          notifyCommand(
+            ctx,
+            "[deltachat-bridge] session connection toggling is available only in interactive TUI sessions",
+            "warning"
+          );
+          return;
+        }
+        if (!isCommandSessionCurrent()) return;
+        if (text === "session off") {
+          await disableBridgeForSession(commandSessionGen);
+          if (!isCommandSessionCurrent()) return;
+          notifyCommand(
+            ctx,
+            "[deltachat-bridge] bridge connection disabled for this session",
+            "info"
+          );
+        } else {
+          const cfgNow = await enableBridgeForSession(commandSessionGen);
+          if (!isCommandSessionCurrent()) return;
+          commandConfig = cfgNow;
+          notifyCommand(ctx, sessionEnabledMessage(cfgNow), "info");
+        }
+        return;
+      }
+      if (text === "global on" || text === "global off") {
+        if (
+          sessionInert ||
+          isInertSessionMode(sessionMode) ||
+          ctx?.hasUI === false
+        ) {
+          notifyCommand(
+            ctx,
+            "[deltachat-bridge] configuration editing is available only in interactive TUI sessions",
+            "warning"
+          );
+          return;
+        }
+        const enabled = text === "global on";
+        await commit((model) => {
+          deleteKeys(model, ["enabled", "bridge_enabled", "bridgeEnabled"]);
+          model.enabled = enabled;
+        }, `bridge connection ${enabled ? "enabled" : "disabled"} globally`);
+        return;
+      }
+      if (text !== "") {
+        notifyCommand(
+          ctx,
+          "Usage: /deltachat [status|show|session on|off|global on|off]",
+          "warning"
+        );
+        return;
+      }
+      if (sessionInert || isInertSessionMode(sessionMode)) {
+        notifyCommand(
+          ctx,
+          "[deltachat-bridge] configuration editing is available only in interactive TUI sessions",
+          "warning"
+        );
+        return;
+      }
+      if (
+        ctx?.hasUI === false ||
+        typeof ctx?.ui?.select !== "function" ||
+        typeof ctx?.ui?.input !== "function"
+      ) {
+        notifyCommand(
+          ctx,
+          formatConfigSummary(loadConfig(), sessionBridgeDisabled),
+          "info"
+        );
+        return;
+      }
+
+      const buildChoices = (): string[] => [
         "Show configuration",
+        sessionBridgeDisabled
+          ? "Enable bridge for this session"
+          : "Disable bridge for this session",
+        "Set global bridge connection",
         "Set bridge URL",
         "Set token",
         "Set target",
@@ -2800,13 +3216,65 @@ export default function (pi: ExtensionAPI) {
         if (!isCommandSessionCurrent()) return;
         const choice = await ctx.ui.select(
           "Delta Chat bridge configuration",
-          choices
+          buildChoices()
         );
         if (!isCommandSessionCurrent()) return;
         if (choice === undefined || choice === null || choice === "Done") return;
 
         if (choice === "Show configuration") {
-          notifyCommand(ctx, formatConfigSummary(readEffective()), "info");
+          notifyCommand(
+            ctx,
+            formatConfigSummary(readEffective(), sessionBridgeDisabled),
+            "info"
+          );
+          continue;
+        }
+
+        if (
+          choice === "Disable bridge for this session" ||
+          choice === "Enable bridge for this session"
+        ) {
+          if (choice === "Disable bridge for this session") {
+            await disableBridgeForSession(commandSessionGen);
+            if (!isCommandSessionCurrent()) return;
+            notifyCommand(
+              ctx,
+              "[deltachat-bridge] bridge connection disabled for this session",
+              "info"
+            );
+          } else {
+            const cfgNow = await enableBridgeForSession(commandSessionGen);
+            if (!isCommandSessionCurrent()) return;
+            commandConfig = cfgNow;
+            notifyCommand(ctx, sessionEnabledMessage(cfgNow), "info");
+          }
+          continue;
+        }
+
+        if (choice === "Set global bridge connection") {
+          const currentGlobal = effectiveGlobalEnabled(
+            readEffective(),
+            filePath
+          )
+            ? "enabled"
+            : "disabled";
+          const globalChoice = await ctx.ui.select(
+            `Global bridge connection (current: ${currentGlobal})`,
+            ["Enabled", "Disabled", "Cancel"]
+          );
+          if (!isCommandSessionCurrent()) return;
+          if (
+            globalChoice === undefined ||
+            globalChoice === null ||
+            globalChoice === "Cancel"
+          ) {
+            continue;
+          }
+          const enabled = globalChoice === "Enabled";
+          await commit((model) => {
+            deleteKeys(model, ["enabled", "bridge_enabled", "bridgeEnabled"]);
+            model.enabled = enabled;
+          }, `bridge connection ${enabled ? "enabled" : "disabled"} globally`);
           continue;
         }
 
