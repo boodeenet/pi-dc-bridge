@@ -1,3 +1,10 @@
+# v0.1.2
+
+- The FreeBSD installer stops a running `pi_dc_bridge` service before
+  replacing release files, so updating over a running service no longer
+  fails with `Text file busy`, and restarts it unless `--no-start` is
+  passed (`--no-start` leaves an active service stopped).
+
 # v0.1.1
 
 - The control API rejects a non-loopback `send_control_bind` without
