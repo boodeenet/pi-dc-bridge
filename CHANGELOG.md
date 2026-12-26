@@ -39,7 +39,11 @@ Initial release.
   by default, `0` disables). Stale pi extension state is pruned after 7 days,
   independent of `group_ttl_ms`.
 - Deployment: release plus rc.d script on FreeBSD, systemd unit and install
-  script on Linux, and a `Containerfile`/Podman image.
+  script on Linux, and a `Containerfile`/Podman image. Release archives
+  include the build platform in the filename
+  (`pi_dc_bridge-<version>-<os>-<arch>.tar.gz`, for example
+  `pi_dc_bridge-0.1.0-freebsd-amd64.tar.gz`); set `RELEASE_TARGET` to
+  override the detected label.
 - Configuration via CLI flags, environment variables, and a JSON file, with
   legacy Node bridge config aliases. File logging rotates by size
   (`log_max_no_bytes`, `log_max_no_files`).

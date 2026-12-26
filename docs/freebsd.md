@@ -15,6 +15,12 @@ MIX_ENV=prod mix release pi_dc_bridge --overwrite
 (`--overwrite` replaces an existing release directory, so rebuilds are
 idempotent.)
 
+On FreeBSD amd64 the archive is
+`_build/prod/pi_dc_bridge-<version>-freebsd-amd64.tar.gz`; build it on the
+FreeBSD version and architecture you plan to deploy to because it bundles the
+host's ERTS. Set `RELEASE_TARGET` to override the detected label. The unpacked
+release directory remains `_build/prod/rel/pi_dc_bridge`.
+
 The release includes `bin/pi_dc_bridge`, `rel/env.sh.eex` defaults for a named
 node and `RELEASE_COOKIE`, and the rc.d script at
 `_build/prod/rel/pi_dc_bridge/etc/rc.d/pi_dc_bridge` (overlay source:
