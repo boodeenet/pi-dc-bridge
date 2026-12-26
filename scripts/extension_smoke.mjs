@@ -38,15 +38,31 @@ const state = {
   nextGroupChatId: 555,
   lastGroupChatId: null,
   prunedChatIds: new Set(),
+  sendDelayMs: 0,
+  inFlightSend: 0,
+  sendResponses: 0,
+  acceptedTokens: new Set([TOKEN]),
+  registrationTokens: [],
+  unregistrationTokens: [],
+  inboxAuthTokens: [],
   requests: [],
 };
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
   state.requests.push({ method: req.method, path: url.pathname });
-  const authorized = req.headers.authorization === `Bearer ${TOKEN}`;
+  const authHeader = req.headers.authorization;
+  const authorized =
+    typeof authHeader === "string" &&
+    authHeader.startsWith("Bearer ") &&
+    state.acceptedTokens.has(authHeader.slice(7));
 
   if (url.pathname === "/inbox" && req.method === "GET") {
+    state.inboxAuthTokens.push(
+      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7)
+        : undefined
+    );
     state.inboxRequests.push(Number(url.searchParams.get("after")));
     state.inboxQueries.push({
       chat_id: url.searchParams.get("chat_id"),
@@ -119,6 +135,11 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify({ ok: true, ...payload }));
       };
       if (url.pathname === "/inbox/register") {
+        state.registrationTokens.push(
+          typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+            ? authHeader.slice(7)
+            : undefined
+        );
         state.registrations.push(payload);
         if (state.registerDelayMs > 0) {
           state.inFlightRegister += 1;
@@ -130,6 +151,11 @@ const server = http.createServer((req, res) => {
           respond();
         }
       } else {
+        state.unregistrationTokens.push(
+          typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+            ? authHeader.slice(7)
+            : undefined
+        );
         state.unregistrations.push(payload);
         respond();
       }
@@ -197,14 +223,26 @@ const server = http.createServer((req, res) => {
       }
       const payload = JSON.parse(body);
       state.sends.push({ payload, authorized });
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          chat_id: payload.chat_id ?? state.addressChatId ?? null,
-          message_id: state.sends.length,
-        })
-      );
+      const respond = () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            chat_id: payload.chat_id ?? state.addressChatId ?? null,
+            message_id: state.sends.length,
+          })
+        );
+        state.sendResponses += 1;
+      };
+      if (state.sendDelayMs > 0) {
+        state.inFlightSend += 1;
+        setTimeout(() => {
+          state.inFlightSend -= 1;
+          respond();
+        }, state.sendDelayMs);
+      } else {
+        respond();
+      }
     });
     return;
   }
@@ -239,14 +277,21 @@ function waitFor(check, label, timeout = 3000) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const allUiNotificationMessages = [];
+
+function notificationMessages(fake) {
+  return fake.notifications.map((n) => n.message);
+}
 
 function createFakePi(ctxOpts = {}) {
   const handlers = new Map();
+  const commands = new Map();
   const injections = [];
   const notifications = [];
   const injectionStarts = [];
   let failInjectionOnce = false;
   let injectionDelayMs = 0;
+  let uiResponder = null;
   const sessionCtx = {
     sessionId: "smoke-session-1",
     sessionName: undefined,
@@ -255,24 +300,43 @@ function createFakePi(ctxOpts = {}) {
     ...ctxOpts,
   };
 
-  const makeCtx = () => ({
-    mode: sessionCtx.mode,
-    cwd: sessionCtx.cwd,
-    ui: {
-      notify(message, kind) {
-        notifications.push({ message, kind });
+  const makeCtx = () => {
+    const hasUI = sessionCtx.hasUI !== false;
+    return {
+      hasUI,
+      mode: sessionCtx.mode,
+      cwd: sessionCtx.cwd,
+      ui: hasUI
+        ? {
+            notify(message, kind) {
+              if (sessionCtx.notifyThrows) throw new Error("ui notify boom");
+              notifications.push({ message, kind });
+              allUiNotificationMessages.push(message);
+            },
+            async select(title, options) {
+              if (typeof uiResponder !== "function") return undefined;
+              return uiResponder({ kind: "select", title, options });
+            },
+            async input(title, placeholder) {
+              if (typeof uiResponder !== "function") return undefined;
+              return uiResponder({ kind: "input", title, placeholder });
+            },
+          }
+        : {},
+      sessionManager: {
+        getSessionId: () => sessionCtx.sessionId,
+        getSessionName: () => sessionCtx.sessionName,
+        getCwd: () => sessionCtx.cwd,
       },
-    },
-    sessionManager: {
-      getSessionId: () => sessionCtx.sessionId,
-      getSessionName: () => sessionCtx.sessionName,
-      getCwd: () => sessionCtx.cwd,
-    },
-  });
+    };
+  };
 
   const pi = {
     on(event, handler) {
       handlers.set(event, handler);
+    },
+    registerCommand(name, options) {
+      commands.set(name, options);
     },
     async sendUserMessage(text, options) {
       if (failInjectionOnce) {
@@ -292,12 +356,19 @@ function createFakePi(ctxOpts = {}) {
 
   return {
     pi,
+    commands,
     injections,
     notifications,
     injectionStarts,
     emit,
     makeCtx,
     setSessionContext(patch) { Object.assign(sessionCtx, patch); },
+    setUiResponder(fn) { uiResponder = fn; },
+    async runCommand(name, args = "", ctxOverride) {
+      const command = commands.get(name);
+      assert.ok(command, `command /${name} must be registered`);
+      return await command.handler(args, ctxOverride || makeCtx());
+    },
     failNextInjection() {
       failInjectionOnce = true;
     },
@@ -520,6 +591,13 @@ function resetServer(epoch, messages = [], opts = {}) {
   state.inFlightSessions = 0;
   state.lastGroupChatId = null;
   state.prunedChatIds = new Set();
+  state.acceptedTokens = new Set([TOKEN]);
+  state.sendDelayMs = 0;
+  state.inFlightSend = 0;
+  state.sendResponses = 0;
+  state.registrationTokens.length = 0;
+  state.unregistrationTokens.length = 0;
+  state.inboxAuthTokens.length = 0;
   // Group chat ids keep incrementing across resets so distinct pi sessions
   // provably get distinct groups; pass { resetGroupChatId: true } only when
   // a scenario explicitly wants the counter back to its initial value.
@@ -645,8 +723,12 @@ async function main() {
     a.failNextInjection();
     await waitFor(() => a.injections.some((i) => i.text === "retry me"), "retried injection");
     await waitFor(
-      () => stderrLines.some((line) => line.includes("inject failed")),
-      "stderr injection failure"
+      () => notificationMessages(a).some((line) => line.includes("inject failed")),
+      "UI injection failure"
+    );
+    assert.ok(
+      !stderrLines.some((line) => line.includes("inject failed")),
+      "TUI diagnostics must not be written to stderr"
     );
     assert.equal(a.injections.filter((i) => i.text === "retry me").length, 1);
     await waitFor(() => state.inboxRequests.includes(3), "cursor after retry");
@@ -708,12 +790,18 @@ async function main() {
     assert.equal(state.registrations.length, 2, "epoch change must re-register target");
     assert.deepEqual(state.registrations[1], { chat_id: CHAT_ID });
 
-    // Bridge outage is logged once per outage, without secrets, and polling recovers.
-    const pollFailureLines = () => stderrLines.filter((line) => line.includes("inbox poll failed"));
+    // Bridge outage is reported once per outage through pi's UI, without
+    // secrets or stderr writes, and polling recovers.
+    const pollFailureLines = () =>
+      notificationMessages(a).filter((line) => line.includes("inbox poll failed"));
     state.failInbox = true;
-    await waitFor(() => pollFailureLines().length >= 1, "stderr outage failure");
+    await waitFor(() => pollFailureLines().length >= 1, "UI outage failure");
     await sleep(120);
     assert.equal(pollFailureLines().length, 1, "repeated poll failures must be logged once");
+    assert.ok(
+      !stderrLines.some((line) => line.includes("inbox poll failed")),
+      "TUI outage diagnostics must not be written to stderr"
+    );
 
     state.failInbox = false;
     state.messages.push({
@@ -1319,8 +1407,9 @@ async function main() {
         assert.equal(state.sessionCreations.length, 0);
       }
 
-      // join_qr on creation is surfaced via stderr + ctx.ui.notify (no token),
-      // and is not re-surfaced when the stored group is reused.
+      // join_qr on creation is surfaced via ctx.ui.notify (no token, no
+      // stderr write in TUI), and is not re-surfaced when the stored group
+      // is reused.
       {
         const sp = freshStatePath("group-joinqr");
         setEnv(baseUrl, { chatId: null, statePath: sp, lazyGroup: "0" });
@@ -1330,28 +1419,26 @@ async function main() {
         state.sessionJoinQr = "delta://join/invite-code-123";
         const fake = createFakePi({ sessionId: "grp-joinqr", sessionName: "Invite Group" });
         mod.default(fake.pi);
-        const before = stderrLines.length;
+        const stderrBefore = stderrLines.length;
         await fake.emit("session_start");
         await waitFor(() => fake.injections.some((i) => i.text === "joinqr hello"), "join_qr injection");
         await waitFor(
-          () => stderrLines.slice(before).some((l) => l.includes("delta://join/invite-code-123")),
-          "join_qr stderr"
+          () => fake.notifications.some((n) => n.message.includes("delta://join/invite-code-123")),
+          "join_qr UI notification"
         );
-        const line = stderrLines.slice(before).find((l) => l.includes("delta://join/invite-code-123"));
-        assert.ok(line.includes("Invite Group"), "invite log includes group name");
+        const notice = fake.notifications.find((n) =>
+          n.message.includes("delta://join/invite-code-123")
+        );
+        const line = notice.message;
+        assert.ok(line.includes("Invite Group"), "invite notification includes group name");
         assert.ok(
           line.includes(String(state.lastGroupChatId)),
-          "invite log includes chat_id"
+          "invite notification includes chat_id"
         );
-        assert.ok(!line.includes(TOKEN), "invite log must not leak token");
+        assert.ok(!line.includes(TOKEN), "invite notification must not leak token");
         assert.ok(
-          fake.notifications.some(
-            (n) =>
-              n.message.includes("delta://join/invite-code-123") &&
-              n.message.includes("Invite Group") &&
-              !n.message.includes(TOKEN)
-          ),
-          "invite surfaced via ctx.ui.notify without token"
+          !stderrLines.slice(stderrBefore).some((l) => l.includes("delta://join/invite-code-123")),
+          "invite must not be written to stderr in TUI"
         );
         assert.ok(!fs.readFileSync(sp, "utf8").includes(TOKEN));
         await fake.emit("session_shutdown", {});
@@ -1374,6 +1461,10 @@ async function main() {
           !stderrLines.slice(before2).some((l) => l.includes("delta://join/invite-code-123")),
           "invite must not be re-surfaced on reuse"
         );
+        assert.ok(
+          !notificationMessages(fake2).some((l) => l.includes("delta://join/invite-code-123")),
+          "invite must not be re-surfaced via UI on reuse"
+        );
         assert.equal(fake2.notifications.length, 0, "no notify on reuse");
         await fake2.emit("session_shutdown", {});
       }
@@ -1388,11 +1479,15 @@ async function main() {
         state.failSessions = true;
         const fake = createFakePi({ sessionId: "grp-fail", sessionName: "Fail Group" });
         mod.default(fake.pi);
-        const before = stderrLines.length;
+        const stderrBefore = stderrLines.length;
         await fake.emit("session_start");
         await waitFor(
-          () => stderrLines.slice(before).some((l) => l.includes("create session group failed")),
-          "provisioning failure log"
+          () => notificationMessages(fake).some((l) => l.includes("create session group failed")),
+          "provisioning failure UI notification"
+        );
+        assert.ok(
+          !stderrLines.slice(stderrBefore).some((l) => l.includes("create session group failed")),
+          "provisioning failure must not be written to stderr in TUI"
         );
         await sleep(90);
         assert.equal(state.inboxQueries.length, 0, "must not poll an undefined target");
@@ -1444,14 +1539,18 @@ async function main() {
         ]);
         const fake = createFakePi({ sessionId: `invalid-${label}`, sessionName: "Invalid" });
         mod.default(fake.pi);
-        const before = stderrLines.length;
+        const stderrBefore = stderrLines.length;
         await fake.emit("session_start");
         await sleep(130);
         assert.equal(state.sessionCreations.length, 0, `${label}: must not call POST /sessions`);
         assert.equal(state.inboxQueries.length, 0, `${label}: polling must be disabled`);
         assert.ok(
-          stderrLines.slice(before).some((l) => l.includes("invalid explicit bridge target")),
-          `${label}: clear stderr warning required`
+          notificationMessages(fake).some((l) => l.includes("invalid explicit bridge target")),
+          `${label}: clear UI warning required`
+        );
+        assert.ok(
+          !stderrLines.slice(stderrBefore).some((l) => l.includes("invalid explicit bridge target")),
+          `${label}: warning must not be written to stderr in TUI`
         );
         await fake.emit("agent_start");
         await fake.emit("message_end", {
@@ -1502,7 +1601,6 @@ async function main() {
         resetServer(`epoch-lazy-classify-${label}`, []);
         const fake = createFakePi({ sessionId: `lazy-classify-${label}`, sessionName: "Lazy Classify" });
         mod.default(fake.pi);
-        const before = stderrLines.length;
         await fake.emit("session_start");
         // Eager sessions provision on the first poll tick: wait for that
         // instead of a fixed sleep. Lazy sessions reach the timeout with
@@ -1511,7 +1609,7 @@ async function main() {
           await waitFor(() => state.sessionCreations.length >= 1, `classify ${label} provisioning`, 180);
         } catch { /* lazy: no provisioning within the window */ }
         const creations = state.sessionCreations.length;
-        const warnings = stderrLines.slice(before).filter((l) => l.includes("invalid lazy group setting"));
+        const warnings = notificationMessages(fake).filter((l) => l.includes("invalid lazy group setting"));
         await fake.emit("session_shutdown", {});
         assert.ok(warnings.every((l) => !l.includes(TOKEN)), `${label}: lazy warning must not leak token`);
         return { lazy: creations === 0, creations, warnings, statePath: sp };
@@ -1669,14 +1767,18 @@ async function main() {
         state.sessionJoinQr = "delta://join/lazy-code";
         const fake = createFakePi({ sessionId: "lazy-first", sessionName: "Lazy Group" });
         mod.default(fake.pi);
-        const before = stderrLines.length;
+        const stderrBefore = stderrLines.length;
         await fake.emit("session_start");
         await sleep(130);
         assert.equal(state.sessionCreations.length, 0, "lazy idle: no POST /sessions");
         assert.equal(state.inboxRequests.length, 0, "lazy idle: no GET /inbox");
         assert.equal(state.inboxQueries.length, 0, "lazy idle: no inbox queries");
         assert.equal(state.registrations.length, 0, "lazy idle: no registration");
-        assert.ok(!stderrLines.slice(before).some((l) => l.includes("failed")), "lazy idle: no failure logs");
+        assert.ok(
+          !notificationMessages(fake).some((l) => l.includes("failed")) &&
+            !stderrLines.slice(stderrBefore).some((l) => l.includes("failed")),
+          "lazy idle: no failure logs"
+        );
         assert.equal(fs.existsSync(lazyStatePath), false, "lazy idle: no state file");
 
         await lazyNotify(fake, "lazy reply");
@@ -1688,8 +1790,19 @@ async function main() {
         assert.ok(Number.isInteger(lazyChatId) && lazyChatId > 0);
         assert.equal(state.sends[0].payload.chat_id, lazyChatId);
         assert.equal(state.sends[0].payload.text, "lazy reply");
-        assert.ok(stderrLines.slice(before).some((l) => l.includes("delta://join/lazy-code") && l.includes("Lazy Group") && !l.includes(TOKEN)), "lazy invite surfaced on stderr without token");
-        assert.ok(fake.notifications.some((n) => n.message.includes("delta://join/lazy-code") && !n.message.includes(TOKEN)), "lazy invite surfaced via ui.notify without token");
+        assert.ok(
+          fake.notifications.some(
+            (n) =>
+              n.message.includes("delta://join/lazy-code") &&
+              n.message.includes("Lazy Group") &&
+              !n.message.includes(TOKEN)
+          ),
+          "lazy invite surfaced via ui.notify without token"
+        );
+        assert.ok(
+          !stderrLines.slice(stderrBefore).some((l) => l.includes("delta://join/lazy-code")),
+          "lazy invite must not be written to stderr in TUI"
+        );
         const saved = readStateJson(lazyStatePath);
         assert.equal(saved.version, 3);
         assert.equal(saved.sessions["lazy-first"].group.chat_id, lazyChatId);
@@ -1721,13 +1834,15 @@ async function main() {
         setEnv(baseUrl, { chatId: null, statePath: lazyStatePath, lazyGroup: "1", notify: "high" });
         const fake = createFakePi({ sessionId: "lazy-first", sessionName: "Lazy Group" });
         mod.default(fake.pi);
-        const before = stderrLines.length;
         await fake.emit("session_start");
         await waitFor(() => fake.injections.some((i) => i.text === "lazy third"), "lazy reuse injection");
         await sleep(80);
         assert.equal(state.sessionCreations.length, 0, "lazy reuse: no POST /sessions");
         assert.ok(state.inboxQueries.some((q) => q.chat_id === String(lazyChatId)), "lazy reuse: poll uses stored chat id");
-        assert.ok(!stderrLines.slice(before).some((l) => l.includes("delta://join/lazy-code")), "lazy reuse: invite not re-surfaced");
+        assert.ok(
+          !notificationMessages(fake).some((l) => l.includes("delta://join/lazy-code")),
+          "lazy reuse: invite not re-surfaced"
+        );
         await lazyNotify(fake, "lazy reply 3");
         await waitFor(() => state.sends.length === 1, "lazy reuse send");
         assert.equal(state.sends[0].payload.chat_id, lazyChatId);
@@ -1812,8 +1927,8 @@ async function main() {
         state.failSessionsWithToken = true;
         const fake = createFakePi({ sessionId: "lazy-fail", sessionName: "Lazy Fail" });
         mod.default(fake.pi);
-        const before = stderrLines.length;
-        const failLines = () => stderrLines.slice(before).filter((l) => l.includes("create session group failed"));
+        const failLines = () =>
+          notificationMessages(fake).filter((l) => l.includes("create session group failed"));
         await fake.emit("session_start");
         await sleep(80);
         assert.equal(state.sessionCreations.length, 0, "lazy fail: idle before first notify");
@@ -2499,18 +2614,17 @@ async function main() {
         state.failSessions = true;
         const fake = createFakePi({ sessionId: "lock-live-old", sessionName: "Live Old" });
         mod.default(fake.pi);
-        const before = stderrLines.length;
         const startedAt = Date.now();
         await fake.emit("session_start");
         const elapsed = Date.now() - startedAt;
         assert.ok(elapsed >= 4000, `bounded lock wait must wait (~5s), waited ${elapsed}ms`);
         assert.ok(elapsed < 9000, `bounded lock wait must give up, waited ${elapsed}ms`);
         assert.ok(
-          stderrLines.slice(before).some((l) => l.includes(`failed to save state file: ${sp}`)),
-          "lock timeout load must log path-only failure"
+          notificationMessages(fake).some((l) => l.includes(`failed to save state file: ${sp}`)),
+          "lock timeout load must notify path-only failure"
         );
         await waitFor(
-          () => stderrLines.slice(before).some((l) => l.includes("create session group failed")),
+          () => notificationMessages(fake).some((l) => l.includes("create session group failed")),
           "live-old lock provisioning failure"
         );
         assert.equal(state.inboxQueries.length, 0, "must not poll an undefined target");
@@ -2692,7 +2806,6 @@ async function main() {
         ]);
         const fake = createFakePi();
         mod.default(fake.pi);
-        const before = stderrLines.length;
         await fake.emit("session_start");
         await waitFor(
           () => fake.injections.some((i) => i.text === `malformed main ${label}`),
@@ -2702,8 +2815,8 @@ async function main() {
         await fake.emit("session_shutdown", {});
         assert.equal(fs.readFileSync(sp, "utf8"), content, `malformed main (${label}) must be preserved untouched`);
         assert.ok(
-          stderrLines.slice(before).some((l) => l.includes(sp)),
-          `malformed main (${label}) failure must be logged path-only`
+          notificationMessages(fake).some((l) => l.includes(sp)),
+          `malformed main (${label}) failure must be notified path-only`
         );
         assertNoLockOrTmpLeftovers(sp, `malformed main ${label}`);
       }
@@ -3068,6 +3181,26 @@ async function main() {
         assertOneInactiveLine(`mode ${JSON.stringify(mode)}`, before);
       }
 
+      // A new session whose ctx omits mode after an inert session resets
+      // sessionMode and becomes active (missing mode = active).
+      {
+        setEnv(baseUrl, { chatId: CHAT_ID });
+        resetServer("epoch-mode-reset-absent", [
+          { seq: 1, msg_id: 3906, text: "mode reset active", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "mode-reset-absent", mode: "rpc" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        const ctxNoMode = fake.makeCtx();
+        delete ctxNoMode.mode;
+        await fake.emit("session_start", undefined, ctxNoMode);
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "mode reset active"),
+          "missing-mode new session active after inert"
+        );
+        await fake.emit("session_shutdown", {});
+      }
+
       // Blank/whitespace and non-string modes count as missing
       // (normalizedSessionMode returns undefined), so they stay active;
       // a padded/upper-case " TUI " normalizes to tui and is active too.
@@ -3233,7 +3366,6 @@ async function main() {
         state.prunedChatIds.add(900);
         const fake = createFakePi({ sessionId: "pruned-lazy", sessionName: "Pruned Lazy" });
         mod.default(fake.pi);
-        const before = stderrLines.length;
         await fake.emit("session_start");
         await waitFor(() => {
           try {
@@ -3250,8 +3382,14 @@ async function main() {
         assert.equal(state.requests.length, reqCount, "pruned lazy: idle must make zero bridge requests");
         assert.equal(state.inboxQueries.length, inboxCount, "pruned lazy: no further polls of dead id while idle");
         assert.equal(state.sessionCreations.length, 0, "pruned lazy: still no provisioning while idle");
-        assert.ok(!stderrLines.slice(before).some((l) => l.includes("inbox poll failed")), "pruned lazy: no poll error spam");
-        assert.ok(!stderrLines.slice(before).some((l) => l.includes(TOKEN)), "pruned lazy: no token in stderr");
+        assert.ok(
+          !notificationMessages(fake).some((l) => l.includes("inbox poll failed")),
+          "pruned lazy: no poll error spam"
+        );
+        assert.ok(
+          !notificationMessages(fake).some((l) => l.includes(TOKEN)),
+          "pruned lazy: no token in UI notifications"
+        );
 
         // Next shouldNotify-passing notification silently provisions fresh.
         await fake.emit("agent_start");
@@ -3406,9 +3544,1972 @@ async function main() {
       }
     }
 
+    // ---------------------------------------------------------------------
+    // Scenario U: TUI configuration command (/deltachat)
+    // ---------------------------------------------------------------------
+    {
+      const clearBridgeEnv = () => {
+        for (const key of [
+          ...TARGET_ENV_NAMES,
+          "DELTACHAT_BRIDGE_URL",
+          "DELTACHAT_BRIDGE_TOKEN",
+          "DELTACHAT_BRIDGE_POLL_MS",
+          "DELTACHAT_BRIDGE_NOTIFY",
+          "DELTACHAT_BRIDGE_LONG_RUN_MS",
+          "DELTACHAT_BRIDGE_CONFIG",
+        ]) {
+          delete process.env[key];
+        }
+      };
+
+      // /deltachat status shows effective config, masks the token, and
+      // reports env overrides.
+      {
+        clearBridgeEnv();
+        const sp = freshStatePath("cmd-status-state");
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          address: "alice@example.org",
+          notify: "high",
+          poll_ms: 25,
+          long_run_ms: 12345,
+          lazy_group: false,
+          group_name: "Status Group",
+          unknown_key: { keep: true },
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = sp;
+        resetServer("epoch-cmd-status", []);
+        const fake = createFakePi({ sessionId: "cmd-status" });
+        mod.default(fake.pi);
+        assert.ok(fake.commands.has("deltachat"), "/deltachat command must be registered");
+        await fake.emit("session_start");
+        const stderrBeforeStatus = stderrLines.length;
+        await fake.runCommand("deltachat", "status");
+        const msgs = notificationMessages(fake).join("\n");
+        assert.ok(msgs.includes(`Delta Chat bridge config (${configPath})`), "status shows config path");
+        assert.ok(msgs.includes(`url: ${baseUrl}`), "status shows URL");
+        assert.ok(msgs.includes("token: set"), "status masks token as set");
+        assert.ok(msgs.includes("target: address alice@example.org"), "status shows address target");
+        assert.ok(msgs.includes("notify: high (long_run_ms=12345)"), "status shows notify settings");
+        assert.ok(msgs.includes("poll_ms: 25"), "status shows poll interval");
+        assert.ok(msgs.includes("lazy_group: off"), "status shows lazy group setting");
+        assert.ok(msgs.includes("group_name: Status Group"), "status shows group name with explicit target");
+        assert.ok(!msgs.includes(TOKEN), "status must not reveal token");
+        assert.equal(
+          stderrLines.length,
+          stderrBeforeStatus,
+          "TUI /deltachat status must not write raw stderr"
+        );
+
+        process.env.DELTACHAT_BRIDGE_NOTIFY = "low";
+        await fake.runCommand("deltachat", "status");
+        const envMsg = fake.notifications[fake.notifications.length - 1].message;
+        assert.ok(envMsg.includes("notify: low"), "env override reflected in effective config");
+        assert.ok(
+          envMsg.includes("DELTACHAT_BRIDGE_NOTIFY"),
+          "status lists overriding environment variable"
+        );
+        delete process.env.DELTACHAT_BRIDGE_NOTIFY;
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Interactive edits write the file atomically mode 0600, preserve
+      // unknown keys, never display the token, and apply immediately by
+      // restarting polling against the new target.
+      {
+        clearBridgeEnv();
+        const sp = freshStatePath("cmd-edit-state");
+        const token = TOKEN;
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token,
+          chat_id: 42,
+          poll_ms: 25,
+          unknown_key: "keep-me",
+          group_name: "OldGroup",
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = sp;
+        resetServer("epoch-cmd-edit", [
+          { seq: 1, msg_id: 7001, text: "before edit", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "cmd-edit" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injections.some((i) => i.text === "before edit"),
+          "cmd edit baseline injection"
+        );
+        const responses = [
+          { kind: "select", value: "Set target" },
+          { kind: "select", value: "Chat ID" },
+          { kind: "input", value: "99" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses.length, 0, "all scripted UI prompts consumed");
+        const saved = JSON.parse(fs.readFileSync(configPath, "utf8"));
+        assert.equal(saved.chat_id, 99, "saved new chat id");
+        assert.equal(saved.address, undefined, "saved target has no stale address");
+        assert.equal(saved.token, token, "saved config preserves token");
+        assert.equal(saved.unknown_key, "keep-me", "saved config preserves unknown keys");
+        assert.equal(fs.statSync(configPath).mode & 0o777, 0o600, "saved config is mode 0600");
+        assert.ok(
+          !fs.readdirSync(path.dirname(configPath)).some((name) =>
+            name.startsWith(`${path.basename(configPath)}.tmp-`)
+          ),
+          "no leftover config temp file"
+        );
+        assert.ok(
+          !notificationMessages(fake).some((m) => m.includes(token)),
+          "token must not appear in UI notifications"
+        );
+        assert.ok(
+          !stderrLines.some((m) => m.includes(token)),
+          "token must not appear in stderr"
+        );
+        assert.ok(
+          notificationMessages(fake).some((m) => m.includes("target set to chat_id 99")),
+          "save confirmation shown"
+        );
+        await waitFor(
+          () => state.inboxQueries.some((q) => q.chat_id === "99"),
+          "command edit polls new target"
+        );
+        assert.ok(
+          state.registrations.some((r) => r.chat_id === 99),
+          "new target registered"
+        );
+        assert.ok(
+          state.unregistrations.some((u) => u.chat_id === 42),
+          "old target unregistered on config apply"
+        );
+
+        // Set a new token (never displayed), then clear it with '-'.
+        const tokenResponses = [
+          { kind: "select", value: "Set token" },
+          { kind: "input", value: "cmd-new-secret-token" },
+          { kind: "select", value: "Set token" },
+          { kind: "input", value: "-" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = tokenResponses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(tokenResponses.length, 0);
+        const cleared = JSON.parse(fs.readFileSync(configPath, "utf8"));
+        assert.equal("token" in cleared, false, "token cleared from config");
+        assert.ok(
+          !notificationMessages(fake).some((m) => m.includes("cmd-new-secret-token")),
+          "new token must not appear in notifications"
+        );
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Invalid input is rejected without rewriting; cancel/escape keeps
+      // the file untouched.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          poll_ms: 25,
+          chat_id: 42,
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-invalid-state");
+        const before = fs.readFileSync(configPath, "utf8");
+        const fake = createFakePi({ sessionId: "cmd-invalid" });
+        mod.default(fake.pi);
+        const responses = [
+          { kind: "select", value: "Set target" },
+          { kind: "select", value: "Chat ID" },
+          { kind: "input", value: "not-a-number" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses.length, 0);
+        assert.equal(
+          fs.readFileSync(configPath, "utf8"),
+          before,
+          "invalid chat id must not rewrite config"
+        );
+        assert.ok(
+          notificationMessages(fake).some((m) => m.includes("invalid chat id")),
+          "invalid input reported"
+        );
+        assert.ok(
+          !notificationMessages(fake).some((m) => m.includes(TOKEN)),
+          "validation errors do not leak tokens"
+        );
+
+        // URL with embedded credentials is rejected without echoing it.
+        const urlResponses = [
+          { kind: "select", value: "Set bridge URL" },
+          { kind: "input", value: "http://user:pass@example.org" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = urlResponses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(urlResponses.length, 0);
+        assert.equal(fs.readFileSync(configPath, "utf8"), before, "credential URL must not rewrite config");
+        assert.ok(
+          notificationMessages(fake).some((m) => m.includes("invalid bridge URL")),
+          "credential URL rejected"
+        );
+        assert.ok(
+          !notificationMessages(fake).some((m) => m.includes("user:pass")),
+          "rejected credential URL must not be echoed"
+        );
+
+        // Query/fragment/empty-userinfo URLs are rejected.
+        for (const badUrl of [
+          "http://host/?x=1",
+          "http://host/#f",
+          "http://@host",
+          "http://host?",
+          "http://host#",
+          "http:/@host",
+          "http:///@host",
+          "http:host",
+          "http:/host",
+          "http:///host",
+          "http:\\host",
+          "http://host\n@evil.example",
+          "http://host\r@evil.example",
+          "http://host\t@evil.example",
+        ]) {
+          const badUrlResponses = [
+            { kind: "select", value: "Set bridge URL" },
+            { kind: "input", value: badUrl },
+            { kind: "select", value: "Done" },
+          ];
+          fake.setUiResponder(({ kind, title }) => {
+            const next = badUrlResponses.shift();
+            assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+            assert.equal(next.kind, kind);
+            return next.value;
+          });
+          await fake.runCommand("deltachat", "");
+          assert.equal(badUrlResponses.length, 0);
+          assert.equal(fs.readFileSync(configPath, "utf8"), before, `${badUrl}: not saved`);
+          assert.ok(
+            notificationMessages(fake).some((m) => m.includes("invalid bridge URL")),
+            `${badUrl}: rejected as invalid bridge URL`
+          );
+        }
+
+        // Poll intervals above Node's 32-bit timer max are rejected.
+        const intervalResponses = [
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "9999999999" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = intervalResponses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(intervalResponses.length, 0);
+        assert.equal(fs.readFileSync(configPath, "utf8"), before, "huge poll interval must not rewrite config");
+        assert.ok(
+          notificationMessages(fake).some((m) => m.includes("invalid poll interval")),
+          "huge poll interval rejected"
+        );
+
+        // Hex/non-decimal chat ids are rejected as non-integers.
+        const hexResponses = [
+          { kind: "select", value: "Set target" },
+          { kind: "select", value: "Chat ID" },
+          { kind: "input", value: "0x10" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = hexResponses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(hexResponses.length, 0);
+        assert.equal(fs.readFileSync(configPath, "utf8"), before, "hex chat id must not rewrite config");
+        assert.ok(
+          notificationMessages(fake).some((m) => m.includes("invalid chat id")),
+          "hex chat id rejected"
+        );
+
+        // Chat ids above Number.MAX_SAFE_INTEGER are rejected, not rounded.
+        const bigIdResponses = [
+          { kind: "select", value: "Set target" },
+          { kind: "select", value: "Chat ID" },
+          { kind: "input", value: "9007199254740993" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = bigIdResponses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(bigIdResponses.length, 0);
+        assert.equal(fs.readFileSync(configPath, "utf8"), before, "unsafe chat id must not rewrite config");
+        assert.ok(
+          notificationMessages(fake).some((m) => m.includes("invalid chat id")),
+          "unsafe chat id rejected"
+        );
+      }
+
+      // Prompt titles show current non-secret values, never the current
+      // token, and select dialogs show their current selection.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          address: "alice@example.org",
+          group_name: "Title Group",
+          notify: "low",
+          lazy_group: false,
+          poll_ms: 25,
+          long_run_ms: 1500,
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-title-state");
+        resetServer("epoch-cmd-title", []);
+        const fake = createFakePi({ sessionId: "cmd-title" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        const steps = [
+          { menu: "Set bridge URL" },
+          { menu: "Set token" },
+          { menu: "Set poll interval" },
+          { menu: "Set long-run threshold" },
+          { menu: "Set group name" },
+          { menu: "Set target", target: "Address" },
+          { menu: "Set notification level", level: "low" },
+          { menu: "Set lazy group provisioning", lazy: "Enabled (default)" },
+          { menu: "Done" },
+        ];
+        let stepIndex = 0;
+        let activeStep = null;
+        fake.setUiResponder(({ kind, title }) => {
+          if (kind === "select" && title.startsWith("Delta Chat bridge configuration")) {
+            activeStep = null;
+            const step = steps[stepIndex++];
+            assert.ok(step, `extra menu prompt: ${title}`);
+            if (step.menu === "Done") return "Done";
+            activeStep = step;
+            return step.menu;
+          }
+          const step = activeStep;
+          assert.ok(step, `prompt without active step: ${kind} ${title}`);
+          if (step.menu === "Set target") {
+            if (kind === "select") {
+              assert.ok(
+                title.includes("current: address alice@example.org"),
+                `target title shows current target: ${title}`
+              );
+              return step.target;
+            }
+            assert.ok(
+              title.includes("alice@example.org"),
+              `address title shows current address: ${title}`
+            );
+            return "";
+          }
+          if (step.menu === "Set notification level") {
+            assert.equal(kind, "select");
+            assert.ok(title.includes("current: low"), `notify title: ${title}`);
+            return step.level;
+          }
+          if (step.menu === "Set lazy group provisioning") {
+            assert.equal(kind, "select");
+            assert.ok(title.includes("current: disabled"), `lazy title: ${title}`);
+            return step.lazy;
+          }
+          assert.equal(kind, "input", `expected input for ${step.menu}`);
+          if (step.menu === "Set bridge URL") {
+            assert.ok(title.includes(baseUrl), `URL title current: ${title}`);
+            return baseUrl;
+          }
+          if (step.menu === "Set token") {
+            assert.ok(title.includes("Bridge token"), `token title: ${title}`);
+            assert.ok(!title.includes(TOKEN), "token title must not show current token");
+            return "";
+          }
+          if (step.menu === "Set poll interval") {
+            assert.ok(title.includes("current: 25"), `poll title: ${title}`);
+            return "25";
+          }
+          if (step.menu === "Set long-run threshold") {
+            assert.ok(title.includes("current: 1500"), `long-run title: ${title}`);
+            return "1500";
+          }
+          if (step.menu === "Set group name") {
+            assert.ok(title.includes("Title Group"), `group name title: ${title}`);
+            return "Title Group";
+          }
+          throw new Error(`unhandled prompt ${kind} ${title}`);
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(stepIndex, steps.length, "all title prompts consumed");
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Brand-new config file: every menu branch saves its value, creates
+      // parent dirs mode 0700, writes mode 0600, reports env overrides
+      // without echoing them, and writes no stderr in TUI.
+      {
+        clearBridgeEnv();
+        const home = freshHomeDir("cmd-new");
+        const configPath = path.join(home, "nested", "config.json");
+        const sp = freshStatePath("cmd-new-state");
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = sp;
+        const envSecret = "env-override-secret-must-not-echo";
+        process.env.DELTACHAT_BRIDGE_TOKEN = envSecret;
+        resetServer("epoch-cmd-new", []);
+        const fake = createFakePi({ sessionId: "cmd-new" });
+        mod.default(fake.pi);
+        const responses = [
+          { kind: "select", value: "Set bridge URL" },
+          { kind: "input", value: baseUrl },
+          { kind: "select", value: "Set token" },
+          { kind: "input", value: TOKEN },
+          { kind: "select", value: "Set group name" },
+          { kind: "input", value: "Cmd Group" },
+          { kind: "select", value: "Set notification level" },
+          { kind: "select", value: "high" },
+          { kind: "select", value: "Set lazy group provisioning" },
+          { kind: "select", value: "Enabled (default)" },
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "50" },
+          { kind: "select", value: "Set long-run threshold" },
+          { kind: "input", value: "500" },
+          { kind: "select", value: "Set target" },
+          { kind: "select", value: "Address" },
+          { kind: "input", value: "Alice@Example.org" },
+          { kind: "select", value: "Set target" },
+          { kind: "select", value: "Group (auto-provision)" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        const stderrBeforeCreate = stderrLines.length;
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses.length, 0, "all new-config prompts consumed");
+        assert.equal(
+          stderrLines.length,
+          stderrBeforeCreate,
+          "TUI /deltachat edits must not write raw stderr"
+        );
+        assert.ok(fs.existsSync(configPath), "new config file created");
+        assert.equal(fs.statSync(configPath).mode & 0o777, 0o600, "new config is mode 0600");
+        assert.equal(
+          fs.statSync(path.dirname(configPath)).mode & 0o777,
+          0o700,
+          "new config parent dir is mode 0700"
+        );
+        assert.equal(fs.existsSync(`${configPath}.lock`), false, "no leftover config lock dir");
+        assert.ok(
+          !fs.readdirSync(path.dirname(configPath)).some((name) =>
+            name.startsWith(`${path.basename(configPath)}.tmp-`)
+          ),
+          "no leftover config temp file"
+        );
+        const created = JSON.parse(fs.readFileSync(configPath, "utf8"));
+        assert.equal(created.url, baseUrl);
+        assert.equal(created.token, TOKEN);
+        assert.equal(created.group_name, "Cmd Group");
+        assert.equal(created.notify, "high");
+        assert.equal(created.lazy_group, true);
+        assert.equal(created.poll_ms, 50);
+        assert.equal(created.long_run_ms, 500);
+        assert.equal(created.address, undefined, "group target clears address");
+        assert.equal(created.chat_id, undefined, "group target clears chat id");
+        assert.ok(
+          notificationMessages(fake).some(
+            (m) => m.includes("DELTACHAT_BRIDGE_TOKEN") && m.includes("precedence")
+          ),
+          "env override warning shown after save"
+        );
+        assert.ok(
+          !notificationMessages(fake).some((m) => m.includes(envSecret)),
+          "env override warning must not echo env secret value"
+        );
+        assert.ok(
+          !stderrLines.some((m) => m.includes(envSecret)),
+          "env secret must not reach stderr"
+        );
+        delete process.env.DELTACHAT_BRIDGE_TOKEN;
+
+        // Cancel/escape in a prompt leaves the config byte-identical.
+        const savedBytes = fs.readFileSync(configPath, "utf8");
+        const cancelResponses = [
+          { kind: "select", value: "Set bridge URL" },
+          { kind: "input", value: undefined },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = cancelResponses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(cancelResponses.length, 0);
+        assert.equal(
+          fs.readFileSync(configPath, "utf8"),
+          savedBytes,
+          "cancelled prompt must not rewrite config"
+        );
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Mid-session config save waiting for an in-flight injection does not
+      // drop the cursor advance or reinject the message after restart.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        fs.chmodSync(configPath, 0o600);
+        const sp = freshStatePath("cmd-race-state");
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = sp;
+        resetServer("epoch-cmd-race", [
+          { seq: 1, msg_id: 7101, text: "race message", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "cmd-race" });
+        fake.setInjectionDelayMs(300);
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injectionStarts.some((i) => i.text === "race message"),
+          "cmd race injection started"
+        );
+        const responses = [
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "30" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses.length, 0);
+        assert.equal(
+          state.unregistrations.length,
+          0,
+          "non-routing config change must not unregister the active target"
+        );
+        fake.setInjectionDelayMs(0);
+        await sleep(120);
+        assert.equal(
+          fake.injections.filter((i) => i.text === "race message").length,
+          1,
+          "in-flight injection must not be reinjected after config restart"
+        );
+        assert.ok(
+          state.inboxQueries.some((q) => q.after === "1"),
+          "cursor advanced before new config poll resumed"
+        );
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Failure dedupe baseline resets after a config save: the same poll
+      // error is reported again against the new configuration.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-dedupe-state");
+        resetServer("epoch-cmd-dedupe", []);
+        state.failInbox = true;
+        const fake = createFakePi({ sessionId: "cmd-dedupe" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        const pollFailures = () =>
+          notificationMessages(fake).filter((m) => m.includes("inbox poll failed"));
+        await waitFor(() => pollFailures().length >= 1, "dedupe baseline failure");
+        const responses = [
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "30" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses.length, 0);
+        await waitFor(
+          () => pollFailures().length >= 2,
+          "identical failure reported again after config save"
+        );
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Unreadable config (a directory at the config path) is reported and
+      // left untouched.
+      {
+        clearBridgeEnv();
+        const dirPath = fs.mkdtempSync(
+          path.join(os.tmpdir(), `deltachat-bridge-bad-config-dir-${process.pid}-`)
+        );
+        cleanupDirs.push(dirPath);
+        process.env.DELTACHAT_BRIDGE_CONFIG = dirPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-unreadable-state");
+        const fake = createFakePi({ sessionId: "cmd-unreadable" });
+        mod.default(fake.pi);
+        const responses = [
+          { kind: "select", value: "Set bridge URL" },
+          { kind: "input", value: "http://127.0.0.1:9999" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses.length, 0);
+        assert.ok(fs.statSync(dirPath).isDirectory(), "directory config path preserved");
+        assert.equal(fs.existsSync(`${dirPath}.lock`), false, "no leftover lock for failed config edit");
+        assert.ok(
+          notificationMessages(fake).some((m) => m.includes("could not read config file")),
+          "unreadable config reported distinctly"
+        );
+      }
+
+      // Oversized poll intervals from file/env are rejected with a warning
+      // and fall back to the default instead of overflowing Node timers.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 9999999999,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-bigpoll-state");
+        const fake = createFakePi({ sessionId: "cmd-bigpoll" });
+        mod.default(fake.pi);
+        await fake.runCommand("deltachat", "status");
+        let msgs = notificationMessages(fake).join("\n");
+        assert.ok(msgs.includes("invalid poll interval"), "oversized file poll_ms warned");
+        assert.ok(msgs.includes("poll_ms: 2000"), "oversized file poll_ms falls back to default");
+
+        process.env.DELTACHAT_BRIDGE_POLL_MS = "9999999999";
+        await fake.runCommand("deltachat", "status");
+        msgs = notificationMessages(fake).join("\n");
+        assert.ok(msgs.includes("invalid poll interval"), "oversized env poll_ms warned");
+        assert.ok(msgs.includes("poll_ms: 2000"), "oversized env poll_ms falls back to default");
+        delete process.env.DELTACHAT_BRIDGE_POLL_MS;
+      }
+
+      // Non-UI and unknown-arg paths: status usage only, no edits; an
+      // unconfigured (blank URL) config prints the not-configured state.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({ url: "   " });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-noui-state");
+        const fake = createFakePi({ sessionId: "cmd-noui", hasUI: false });
+        mod.default(fake.pi);
+        const stderrBeforeNoUi = stderrLines.length;
+        await fake.runCommand("deltachat", "status");
+        assert.ok(
+          stderrLines.slice(stderrBeforeNoUi).some((m) => m.includes("not configured")),
+          "blank URL reports not configured via stderr when hasUI is false"
+        );
+        await fake.runCommand("deltachat", "bogus");
+        assert.ok(
+          stderrLines.some((m) => m.includes("Usage: /deltachat [status|show]")),
+          "unknown arg shows usage"
+        );
+        await fake.runCommand("deltachat", "SHOW");
+        assert.ok(
+          stderrLines.filter((m) => m.includes("Delta Chat bridge config")).length >= 2,
+          "status subcommand is case-insensitive"
+        );
+        const before = fs.readFileSync(configPath, "utf8");
+        await fake.runCommand("deltachat", "");
+        assert.equal(
+          fs.readFileSync(configPath, "utf8"),
+          before,
+          "hasUI false command cannot edit config"
+        );
+        assert.equal(fake.notifications.length, 0, "hasUI false must not call ui.notify");
+      }
+
+      // Non-TUI mode rejects menu edits (no dead active state) while status
+      // still works.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({ url: baseUrl, token: TOKEN, poll_ms: 25 });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-rpc-state");
+        const fake = createFakePi({ sessionId: "cmd-rpc", mode: "rpc" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        const before = fs.readFileSync(configPath, "utf8");
+        await fake.runCommand("deltachat", "");
+        assert.equal(fs.readFileSync(configPath, "utf8"), before, "non-TUI mode cannot edit");
+        assert.ok(
+          notificationMessages(fake).some((m) => m.includes("interactive TUI sessions")),
+          "non-TUI mode edit rejection explained (real RPC hasUI true)"
+        );
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Shutdown while /deltachat is awaiting a menu prompt aborts without
+      // saving or restarting polling.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-shutdown-menu-state");
+        resetServer("epoch-cmd-shutdown-menu", []);
+        const fake = createFakePi({ sessionId: "cmd-shutdown-menu" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        const before = fs.readFileSync(configPath, "utf8");
+        fake.setUiResponder(async ({ kind, title }) => {
+          assert.equal(kind, "select");
+          assert.ok(title.includes("configuration"));
+          await fake.emit("session_shutdown", {});
+          return "Set poll interval";
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(fs.readFileSync(configPath, "utf8"), before, "shutdown during menu must not save");
+        assert.ok(
+          !notificationMessages(fake).some((m) => m.includes("poll interval set")),
+          "stale menu must not notify after shutdown"
+        );
+      }
+
+      // Shutdown while /deltachat awaits the async config lock aborts
+      // cleanly without writing, notifying, or resurrecting polling.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-shutdown-lock-state");
+        resetServer("epoch-cmd-shutdown-lock", []);
+        const fake = createFakePi({ sessionId: "cmd-shutdown-lock" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        const lockPath = writeLockDir(configPath, {
+          pid: process.pid,
+          nonce: "cfgshutdown",
+        });
+        const before = fs.readFileSync(configPath, "utf8");
+        const responses = [
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "30" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        const cmdPromise = fake.runCommand("deltachat", "");
+        await sleep(50);
+        await fake.emit("session_shutdown", {});
+        await cmdPromise;
+        assert.equal(fs.readFileSync(configPath, "utf8"), before, "shutdown during lock wait must not save");
+        assert.ok(fs.statSync(lockPath).isDirectory(), "foreign lock untouched by aborted command");
+        assert.ok(
+          !notificationMessages(fake).some((m) => m.includes("could not lock config file")),
+          "stale command must not report lock failure after shutdown"
+        );
+        fs.rmSync(lockPath, { recursive: true, force: true });
+        const requestsAfterShutdown = state.requests.length;
+        await sleep(120);
+        assert.equal(
+          state.requests.length,
+          requestsAfterShutdown,
+          "aborted restart must not resurrect polling after shutdown"
+        );
+      }
+
+      // Shutdown during the in-flight poll wait before restart aborts the
+      // restart and suppresses stale success notifications.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-shutdown-wait-state");
+        resetServer("epoch-cmd-shutdown-wait", [
+          { seq: 1, msg_id: 7151, text: "shutdown race message", sender: "alice@example.org" },
+        ]);
+        const fake = createFakePi({ sessionId: "cmd-shutdown-wait" });
+        fake.setInjectionDelayMs(300);
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => fake.injectionStarts.some((i) => i.text === "shutdown race message"),
+          "shutdown race injection started"
+        );
+        const responses = [
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "30" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        const cmdPromise = fake.runCommand("deltachat", "");
+        await waitFor(
+          () => JSON.parse(fs.readFileSync(configPath, "utf8")).poll_ms === 30,
+          "config saved before restart wait"
+        );
+        await fake.emit("session_shutdown", {});
+        await cmdPromise;
+        const requestsAfterShutdown = state.requests.length;
+        await sleep(150);
+        assert.equal(
+          state.requests.length,
+          requestsAfterShutdown,
+          "no polling resurrected after shutdown during in-flight poll wait"
+        );
+        assert.ok(
+          !notificationMessages(fake).some((m) => m.includes("poll interval set to 30")),
+          "stale success notification suppressed after shutdown"
+        );
+        fake.setInjectionDelayMs(0);
+      }
+
+      // Existing config parent directory mode is left unchanged.
+      {
+        clearBridgeEnv();
+        const parentDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), `deltachat-bridge-existing-parent-${process.pid}-`)
+        );
+        cleanupDirs.push(parentDir);
+        fs.chmodSync(parentDir, 0o755);
+        const configPath = path.join(parentDir, "config.json");
+        fs.writeFileSync(
+          configPath,
+          JSON.stringify({ url: baseUrl, token: TOKEN, chat_id: 42, poll_ms: 25 })
+        );
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-parent-state");
+        resetServer("epoch-cmd-parent", []);
+        const fake = createFakePi({ sessionId: "cmd-parent" });
+        mod.default(fake.pi);
+        const responses = [
+          { kind: "select", value: "Set notification level" },
+          { kind: "select", value: "high" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses.length, 0);
+        assert.equal(
+          fs.statSync(parentDir).mode & 0o777,
+          0o755,
+          "existing parent directory mode must remain unchanged"
+        );
+        assert.equal(fs.statSync(configPath).mode & 0o777, 0o600);
+        await fake.emit("session_shutdown", {});
+      }
+
+      // ui.notify throwing falls back to stderr without crashing.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-throw-state");
+        const fake = createFakePi({ sessionId: "cmd-throw", notifyThrows: true });
+        mod.default(fake.pi);
+        const stderrBeforeThrow = stderrLines.length;
+        await fake.runCommand("deltachat", "status");
+        assert.equal(fake.notifications.length, 0);
+        assert.ok(
+          stderrLines
+            .slice(stderrBeforeThrow)
+            .some((m) => m.includes("Delta Chat bridge config")),
+          "notify failure must fall back to stderr"
+        );
+      }
+
+      // Credentials in a parseable config/env URL are stripped centrally,
+      // warned without echo, and never shown in status.
+      {
+        clearBridgeEnv();
+        const credUrl = baseUrl.replace("http://", "http://user:pass@");
+        const sp = freshStatePath("cmd-cred-state");
+        const configPath = writeConfigFile({
+          url: credUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = sp;
+        resetServer("epoch-cmd-cred", []);
+        const fake = createFakePi({ sessionId: "cmd-cred" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => notificationMessages(fake).some((m) => m.includes("credentials are not supported")),
+          "credential URL warning"
+        );
+        await fake.runCommand("deltachat", "status");
+        const credStatus = notificationMessages(fake).join("\n");
+        assert.ok(credStatus.includes(`url: ${baseUrl}`), "status shows credential-free URL");
+        assert.ok(!credStatus.includes("user:pass"), "status must not echo URL credentials");
+        assert.ok(
+          !notificationMessages(fake).some((m) => m.includes("user:pass")),
+          "notifications must not echo URL credentials"
+        );
+        assert.ok(
+          !stderrLines.some((m) => m.includes("user:pass")),
+          "stderr must not echo URL credentials"
+        );
+        await waitFor(
+          () => state.inboxQueries.some((q) => q.chat_id === "42"),
+          "stripped credential URL still polls normally"
+        );
+        await fake.emit("session_shutdown", {});
+
+        // Malformed, query/fragment, scheme-less, or empty-userinfo URLs are
+        // rejected centrally (polling disabled) without echoing credentials
+        // or retargeting their query/host.
+        const invalidCases = [
+          ["http://user:secret@host:99999", "user:secret"],
+          ["http://user:p@ss@host:99999", "p@ss"],
+          ["user:pass@host", "user:pass"],
+          ["//user:pass@host", "user:pass"],
+          ["http://user:pa/ss@host", "user:pa/ss"],
+          ["http://user:pa/ss@host?x=a@b", "user:pa/ss"],
+          ["http://user:p?ss@host", "p?ss"],
+          ["http://user:p#ss@host", "p#ss"],
+          ["http://user:pass@host:99999?x=a@b", "user:pass"],
+          ["http://user:pass@host:99999#x=a@b", "user:pass"],
+          ["http://host:99999?x=a@b", "x=a@b"],
+          ["http://host:badport?x=a@evil.example", "evil.example"],
+          ["http://host:45x67?redirect=a@evil.example", "evil.example"],
+          ["http://host:bad/path?x=a@b", "x=a@b"],
+          ["http://localhost:45x67/?redirect=a@evil.example", "evil.example"],
+          ["http://host/?x=1", "x=1"],
+          ["http://host#", "http://host#"],
+          ["http://@host", "@host"],
+          ["http://host?", "http://host?"],
+          ["http:/@host", "http:/@host"],
+          ["http:///@host", "/@host"],
+          ["http:host", "http:host"],
+          ["http:/host", "http:/host"],
+          ["http:///host", "http:///host"],
+          ["http:\\host", "http:\\host"],
+          ["http://host\n@evil.example", "evil.example"],
+          ["http://host\r@evil.example", "evil.example"],
+          ["http://host\t@evil.example", "evil.example"],
+        ];
+        for (const [rawUrl, secret] of invalidCases) {
+          const badUrlConfig = writeConfigFile({
+            url: rawUrl,
+            token: TOKEN,
+            chat_id: 42,
+            poll_ms: 25,
+          });
+          process.env.DELTACHAT_BRIDGE_CONFIG = badUrlConfig;
+          process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-cred-bad-state");
+          const fake2 = createFakePi({ sessionId: "cmd-cred-bad" });
+          mod.default(fake2.pi);
+          await fake2.runCommand("deltachat", "status");
+          const badStatus = notificationMessages(fake2).join("\n");
+          assert.ok(
+            badStatus.includes("url: invalid (polling disabled)"),
+            `${rawUrl}: invalid URL status`
+          );
+          assert.ok(
+            badStatus.includes("invalid bridge URL"),
+            `${rawUrl}: invalid bridge URL warning`
+          );
+          assert.ok(
+            !badStatus.includes(secret) &&
+              !notificationMessages(fake2).some((m) => m.includes(secret)) &&
+              !stderrLines.some((m) => m.includes(secret)),
+            `${rawUrl}: URL credentials/query must never be echoed`
+          );
+          assert.ok(
+            !badStatus.includes("url: http://evil.example") &&
+              !badStatus.includes("url: http://b"),
+            `${rawUrl}: query @ must not retarget host`
+          );
+        }
+
+        // An invalid URL disables polling entirely (no fetch to any host).
+        const blockedConfig = writeConfigFile({
+          url: "http://user:secret@host:99999?x=a@evil.example",
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = blockedConfig;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-cred-blocked-state");
+        resetServer("epoch-cmd-cred-blocked", []);
+        const fakeBlocked = createFakePi({ sessionId: "cmd-cred-blocked" });
+        mod.default(fakeBlocked.pi);
+        await fakeBlocked.emit("session_start");
+        await sleep(80);
+        assert.equal(state.requests.length, 0, "invalid URL must not issue bridge requests");
+        assert.ok(
+          notificationMessages(fakeBlocked).some((m) => m.includes("invalid bridge URL")),
+          "invalid URL session warning shown"
+        );
+        assert.ok(
+          !notificationMessages(fakeBlocked).some((m) => m.includes("user:secret")),
+          "invalid URL session warning must not echo credentials"
+        );
+        const stderrBeforeBlockedShutdown = stderrLines.length;
+        await fakeBlocked.emit("session_shutdown", {});
+        assert.equal(
+          state.requests.length,
+          0,
+          "invalid URL session shutdown must not attempt unregister"
+        );
+        assert.ok(
+          !stderrLines
+            .slice(stderrBeforeBlockedShutdown)
+            .some((m) => m.includes("unregister failed")),
+          "invalid URL shutdown must not log unregister failure"
+        );
+      }
+
+      // Async config lock: waits without blocking the event loop, then
+      // reports lock failure; a dead-pid stale lock is recovered.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-lock-state");
+        resetServer("epoch-cmd-lock", []);
+        const fake = createFakePi({ sessionId: "cmd-lock" });
+        mod.default(fake.pi);
+        const lockPath = writeLockDir(configPath, {
+          pid: process.pid,
+          nonce: "cfglive",
+        });
+        const before = fs.readFileSync(configPath, "utf8");
+        const responses = [
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "30" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        let ticked = false;
+        const tickTimer = setTimeout(() => {
+          ticked = true;
+        }, 50);
+        const started = Date.now();
+        await fake.runCommand("deltachat", "");
+        const elapsed = Date.now() - started;
+        clearTimeout(tickTimer);
+        assert.equal(responses.length, 0);
+        assert.ok(ticked, "async config lock wait must keep the event loop responsive");
+        assert.ok(elapsed >= 4000 && elapsed < 9000, `config lock timeout bounded, waited ${elapsed}ms`);
+        assert.equal(fs.readFileSync(configPath, "utf8"), before, "locked config untouched");
+        assert.ok(fs.statSync(lockPath).isDirectory(), "foreign config lock untouched");
+        assert.ok(
+          notificationMessages(fake).some((m) => m.includes("could not lock config file")),
+          "config lock timeout reported"
+        );
+        fs.rmSync(lockPath, { recursive: true, force: true });
+
+        // Dead-pid stale lock is recovered and the save succeeds.
+        writeLockDir(configPath, { pid: deadPid(), nonce: "cfgdead" });
+        const responses2 = [
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "30" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses2.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses2.length, 0);
+        const saved = JSON.parse(fs.readFileSync(configPath, "utf8"));
+        assert.equal(saved.poll_ms, 30, "stale config lock recovered and save completed");
+        assert.ok(
+          !fs.readdirSync(path.dirname(configPath)).some((name) =>
+            name.startsWith(`${path.basename(configPath)}.lock`)
+          ),
+          "no config lock/stale dir leftover"
+        );
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Run capture state from a previous session must not leak into a new
+      // session (stale assistant text or long-run timestamp).
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          notify: "low",
+          long_run_ms: 120,
+        });
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-stale-run-state");
+        resetServer("epoch-cmd-stale-run", []);
+        const fake = createFakePi({ sessionId: "cmd-stale-run" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await fake.emit("agent_start");
+        await sleep(150);
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "stale A text" }] },
+        });
+        await fake.emit("session_shutdown", {});
+
+        // New session with no message_end must not post A's text.
+        await fake.emit("session_start");
+        await fake.emit("agent_settled", {});
+        await sleep(60);
+        assert.equal(state.sends.length, 0, "previous session text must not leak into new session");
+
+        // Stale long-run timestamp must not make a new short run notify.
+        await fake.emit("session_start");
+        await fake.emit("agent_start");
+        await sleep(150);
+        await fake.emit("session_shutdown", {});
+        await fake.emit("session_start");
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "D short reply" }] },
+        });
+        await fake.emit("agent_settled", {});
+        await sleep(80);
+        assert.equal(state.sends.length, 0, "previous session start time must not affect new session");
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Overlapping config saves serialize: the second waits for the first
+      // restart and the final effective config keeps both changes.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          notify: "low",
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-overlap-state");
+        resetServer("epoch-cmd-overlap", []);
+        state.inboxDelayMs = 250;
+        const fake = createFakePi({ sessionId: "cmd-overlap" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => state.inFlightInbox >= 1, "overlap initial delayed poll");
+        const responses = [
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "30" },
+          { kind: "select", value: "Done" },
+          { kind: "select", value: "Set notification level" },
+          { kind: "select", value: "high" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        const cmd1 = fake.runCommand("deltachat", "");
+        await waitFor(
+          () => JSON.parse(fs.readFileSync(configPath, "utf8")).poll_ms === 30,
+          "first overlap config saved"
+        );
+        const cmd2 = fake.runCommand("deltachat", "");
+        await Promise.all([cmd1, cmd2]);
+        assert.equal(responses.length, 0);
+        const finalFile = JSON.parse(fs.readFileSync(configPath, "utf8"));
+        assert.equal(finalFile.poll_ms, 30);
+        assert.equal(finalFile.notify, "high");
+        state.inboxDelayMs = 0;
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "overlap short reply" }] },
+        });
+        await fake.emit("agent_settled", {});
+        await waitFor(() => state.sends.length === 1, "second save notify=high remains effective");
+        assert.equal(state.sends[0].payload.text, "overlap short reply");
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Changing the bridge URL clears stored group/cursors for this session
+      // instead of reusing an old group chat id against the new bridge;
+      // token-only changes keep the stored group.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          lazy_group: true,
+          poll_ms: 25,
+        });
+        fs.chmodSync(configPath, 0o600);
+        const sp = freshStatePath("cmd-url-change-state");
+        fs.writeFileSync(
+          sp,
+          JSON.stringify({
+            version: 3,
+            sessions: {
+              "cmd-url-change": {
+                targets: {
+                  group: {
+                    epoch: "epoch-cmd-url-change",
+                    after: 5,
+                    chat_id: 777,
+                    name: "Old Group",
+                  },
+                },
+                group: {
+                  chat_id: 777,
+                  name: "Old Group",
+                  epoch: "epoch-cmd-url-change",
+                  after: 5,
+                },
+                updated_at: Date.now(),
+              },
+            },
+          }),
+          { mode: 0o600 }
+        );
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = sp;
+        resetServer("epoch-cmd-url-change", []);
+        const fake = createFakePi({ sessionId: "cmd-url-change", sessionName: "URL Change" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => state.inboxQueries.some((q) => q.chat_id === "777"),
+          "stored old-bridge group polled"
+        );
+        const newUrl = `${baseUrl}/alt`;
+        const responses = [
+          { kind: "select", value: "Set bridge URL" },
+          { kind: "input", value: newUrl },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses.length, 0);
+        assert.ok(
+          state.unregistrations.some((u) => u.chat_id === 777),
+          "old bridge group unregistered on URL change"
+        );
+        const savedAfterUrl = readStateJson(sp);
+        const entry = savedAfterUrl.sessions["cmd-url-change"];
+        assert.equal(entry.group, undefined, "stored group cleared on URL change");
+        assert.deepEqual(entry.targets, {}, "stored cursors cleared on URL change");
+        assert.equal(entry.url, newUrl, "cleared entry records the new bridge URL");
+        const queriesAfter = state.inboxQueries.length;
+        await sleep(100);
+        assert.equal(
+          state.inboxQueries.length,
+          queriesAfter,
+          "old group chat id must not be polled after URL change"
+        );
+        assert.ok(
+          !state.inboxQueries.slice(queriesAfter).some((q) => q.chat_id === "777"),
+          "no reuse of old group id on new URL"
+        );
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Token-only change keeps the stored group and cursors; a URL change
+      // from an initially null config also clears stored state.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          lazy_group: true,
+          poll_ms: 25,
+        });
+        fs.chmodSync(configPath, 0o600);
+        const sp = freshStatePath("cmd-token-change-state");
+        fs.writeFileSync(
+          sp,
+          JSON.stringify({
+            version: 3,
+            sessions: {
+              "cmd-token-change": {
+                targets: {
+                  group: {
+                    epoch: "epoch-cmd-token-change",
+                    after: 5,
+                    chat_id: 778,
+                    name: "Kept Group",
+                  },
+                },
+                group: {
+                  chat_id: 778,
+                  name: "Kept Group",
+                  epoch: "epoch-cmd-token-change",
+                  after: 5,
+                },
+                updated_at: Date.now(),
+              },
+            },
+          }),
+          { mode: 0o600 }
+        );
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = sp;
+        resetServer("epoch-cmd-token-change", []);
+        const fake = createFakePi({ sessionId: "cmd-token-change", sessionName: "Token Change" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => state.inboxQueries.some((q) => q.chat_id === "778"),
+          "stored group polled before token edit"
+        );
+        const queryCountBefore = state.inboxQueries.length;
+        const regCountBefore = state.registrations.length;
+        const regTokenCountBefore = state.registrationTokens.length;
+        const rotatedToken = "rotated-secret-token";
+        state.acceptedTokens.add(rotatedToken);
+        const responses = [
+          { kind: "select", value: "Set token" },
+          { kind: "input", value: rotatedToken },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses.length, 0);
+        const kept = readStateJson(sp).sessions["cmd-token-change"];
+        assert.equal(kept.group.chat_id, 778, "token-only change keeps stored group");
+        assert.equal(kept.targets.group.chat_id, 778, "token-only change keeps group cursor");
+        assert.equal(kept.url, baseUrl, "token-only change keeps bridge URL");
+        assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).token, rotatedToken);
+        assert.ok(
+          state.unregistrations.some((u) => u.chat_id === 778),
+          "token rotation unregisters old auth target then re-registers"
+        );
+        assert.ok(
+          state.unregistrationTokens.includes(TOKEN),
+          "old target unregistered with previous token"
+        );
+        await waitFor(
+          () =>
+            state.inboxQueries.length > queryCountBefore &&
+            state.inboxQueries.some((q) => q.chat_id === "778") &&
+            state.inboxAuthTokens.includes(rotatedToken) &&
+            state.registrations
+              .slice(regCountBefore)
+              .some((r) => r.chat_id === 778) &&
+            state.registrationTokens.slice(regTokenCountBefore).includes(rotatedToken),
+          "stored group keeps polling/registering with rotated token"
+        );
+        await fake.emit("session_shutdown", {});
+
+        // Null previous config (blank URL) + URL edit clears stored state.
+        const blankConfig = writeConfigFile({ url: "   ", poll_ms: 25 });
+        const spNull = freshStatePath("cmd-url-null-state");
+        fs.writeFileSync(
+          spNull,
+          JSON.stringify({
+            version: 3,
+            sessions: {
+              "cmd-url-null": {
+                targets: {
+                  group: {
+                    epoch: "epoch-cmd-url-null",
+                    after: 2,
+                    chat_id: 779,
+                    name: "Null Group",
+                  },
+                },
+                group: {
+                  chat_id: 779,
+                  name: "Null Group",
+                  epoch: "epoch-cmd-url-null",
+                  after: 2,
+                },
+                updated_at: Date.now(),
+              },
+            },
+          }),
+          { mode: 0o600 }
+        );
+        process.env.DELTACHAT_BRIDGE_CONFIG = blankConfig;
+        process.env.DELTACHAT_BRIDGE_STATE = spNull;
+        resetServer("epoch-cmd-url-null", []);
+        const fakeNull = createFakePi({ sessionId: "cmd-url-null" });
+        mod.default(fakeNull.pi);
+        const nullResponses = [
+          { kind: "select", value: "Set bridge URL" },
+          { kind: "input", value: baseUrl },
+          { kind: "select", value: "Done" },
+        ];
+        fakeNull.setUiResponder(({ kind, title }) => {
+          const next = nullResponses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fakeNull.runCommand("deltachat", "");
+        assert.equal(nullResponses.length, 0);
+        const clearedNull = readStateJson(spNull).sessions["cmd-url-null"];
+        assert.equal(clearedNull.group, undefined, "null previous config URL change clears group");
+        assert.deepEqual(clearedNull.targets, {}, "null previous config URL change clears cursors");
+        await fakeNull.emit("session_shutdown", {});
+      }
+
+      // URL change state clear persists even if shutdown aborts the restart.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          lazy_group: true,
+          poll_ms: 25,
+        });
+        fs.chmodSync(configPath, 0o600);
+        const sp = freshStatePath("cmd-url-abort-state");
+        fs.writeFileSync(
+          sp,
+          JSON.stringify({
+            version: 3,
+            sessions: {
+              "cmd-url-abort": {
+                targets: {
+                  group: {
+                    epoch: "epoch-cmd-url-abort",
+                    after: 5,
+                    chat_id: 780,
+                    name: "Abort Group",
+                  },
+                },
+                group: {
+                  chat_id: 780,
+                  name: "Abort Group",
+                  epoch: "epoch-cmd-url-abort",
+                  after: 5,
+                },
+                updated_at: Date.now(),
+              },
+            },
+          }),
+          { mode: 0o600 }
+        );
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = sp;
+        resetServer("epoch-cmd-url-abort", []);
+        state.inboxDelayMs = 300;
+        const fake = createFakePi({ sessionId: "cmd-url-abort", sessionName: "URL Abort" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(
+          () => state.inboxQueries.some((q) => q.chat_id === "780"),
+          "old group poll in flight before URL abort"
+        );
+        const newUrl = `${baseUrl}/alt`;
+        const responses = [
+          { kind: "select", value: "Set bridge URL" },
+          { kind: "input", value: newUrl },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        const cmdPromise = fake.runCommand("deltachat", "");
+        await waitFor(
+          () => JSON.parse(fs.readFileSync(configPath, "utf8")).url === newUrl,
+          "URL change saved before shutdown"
+        );
+        await fake.emit("session_shutdown", {});
+        await cmdPromise;
+        state.inboxDelayMs = 0;
+        const afterAbort = readStateJson(sp).sessions["cmd-url-abort"];
+        assert.equal(afterAbort.group, undefined, "URL change clear persists despite shutdown");
+        assert.deepEqual(afterAbort.targets, {}, "URL change cursor clear persists despite shutdown");
+      }
+
+      // State entries recorded for a different bridge URL (including other
+      // sessions) are ignored on load and the current session's stale entry
+      // is cleared rather than reactivated if the URL changes back.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          lazy_group: true,
+          poll_ms: 25,
+        });
+        fs.chmodSync(configPath, 0o600);
+        const sp = freshStatePath("cmd-url-mismatch-state");
+        fs.writeFileSync(
+          sp,
+          JSON.stringify({
+            version: 3,
+            sessions: {
+              "cmd-url-mismatch": {
+                targets: {
+                  group: {
+                    epoch: "epoch-cmd-url-mismatch",
+                    after: 5,
+                    chat_id: 781,
+                    name: "Wrong URL Group",
+                  },
+                },
+                group: {
+                  chat_id: 781,
+                  name: "Wrong URL Group",
+                  epoch: "epoch-cmd-url-mismatch",
+                  after: 5,
+                },
+                url: "http://other-bridge.invalid",
+                updated_at: Date.now(),
+              },
+              "other-session": {
+                targets: {
+                  group: {
+                    epoch: "epoch-cmd-url-mismatch",
+                    after: 4,
+                    chat_id: 782,
+                    name: "Other Session Group",
+                  },
+                },
+                group: {
+                  chat_id: 782,
+                  name: "Other Session Group",
+                  epoch: "epoch-cmd-url-mismatch",
+                  after: 4,
+                },
+                url: baseUrl,
+                updated_at: Date.now(),
+              },
+            },
+          }),
+          { mode: 0o600 }
+        );
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = sp;
+        resetServer("epoch-cmd-url-mismatch", []);
+        const fake = createFakePi({ sessionId: "cmd-url-mismatch", sessionName: "URL Mismatch" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await sleep(120);
+        assert.equal(
+          state.inboxQueries.length,
+          0,
+          "mismatched-URL stored group must not be polled"
+        );
+        const afterMismatch = readStateJson(sp);
+        assert.equal(
+          afterMismatch.sessions["cmd-url-mismatch"].group,
+          undefined,
+          "mismatched-URL entry cleared"
+        );
+        assert.deepEqual(
+          afterMismatch.sessions["cmd-url-mismatch"].targets,
+          {},
+          "mismatched-URL cursors cleared"
+        );
+        assert.equal(
+          afterMismatch.sessions["cmd-url-mismatch"].url,
+          baseUrl,
+          "cleared entry stamped with current URL"
+        );
+        assert.equal(
+          afterMismatch.sessions["other-session"].group.chat_id,
+          782,
+          "other session entry preserved"
+        );
+        await fake.emit("session_shutdown", {});
+      }
+
+      // A settle arriving during a config restart waits for the new
+      // generation and still sends its reply instead of being dropped.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          notify: "high",
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-settle-restart-state");
+        resetServer("epoch-cmd-settle-restart", []);
+        state.inboxDelayMs = 300;
+        const fake = createFakePi({ sessionId: "cmd-settle-restart" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => state.inFlightInbox >= 1, "initial delayed inbox poll");
+        const responses = [
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "30" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        const cmdPromise = fake.runCommand("deltachat", "");
+        await sleep(50);
+        const settledPromise = (async () => {
+          await fake.emit("agent_start");
+          await fake.emit("message_end", {
+            message: { role: "assistant", content: [{ type: "text", text: "restart settle reply" }] },
+          });
+          await fake.emit("agent_settled", {});
+        })();
+        await Promise.all([cmdPromise, settledPromise]);
+        state.inboxDelayMs = 0;
+        await waitFor(() => state.sends.length === 1, "settle reply sent after restart");
+        assert.equal(state.sends[0].payload.text, "restart settle reply");
+        assert.equal(state.sends[0].payload.chat_id, 42);
+        await fake.emit("session_shutdown", {});
+      }
+
+      // A lazy-provisioning settle in flight when a config save starts is
+      // awaited and completes (group kept, reply sent, no orphan cleanup).
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          poll_ms: 25,
+          notify: "high",
+        });
+        fs.chmodSync(configPath, 0o600);
+        const sp = freshStatePath("cmd-settle-group-state");
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = sp;
+        resetServer("epoch-cmd-settle-group", []);
+        state.sessionDelayMs = 300;
+        const fake = createFakePi({ sessionId: "cmd-settle-group", sessionName: "Settle Group" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        const settledPromise = (async () => {
+          await fake.emit("agent_start");
+          await fake.emit("message_end", {
+            message: { role: "assistant", content: [{ type: "text", text: "group settle reply" }] },
+          });
+          await fake.emit("agent_settled", {});
+        })();
+        await waitFor(() => state.inFlightSessions >= 1, "lazy provisioning in flight");
+        const responses = [
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "30" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        await settledPromise;
+        state.sessionDelayMs = 0;
+        await waitFor(() => state.sends.length === 1, "lazy group settle reply sent");
+        assert.equal(state.sends[0].payload.text, "group settle reply");
+        assert.equal(state.sessionCreations.length, 1, "single group provisioned across restart");
+        assert.equal(state.sends[0].payload.chat_id, state.lastGroupChatId);
+        assert.equal(state.unregistrations.length, 0, "in-flight group not unregistered as orphan");
+        assert.ok(fs.existsSync(sp), "group state persisted after settle");
+        await fake.emit("session_shutdown", {});
+      }
+
+      // A queued settle keeps its own run snapshot even when a new run
+      // ends during the config-restart wait.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          notify: "high",
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-snap-state");
+        resetServer("epoch-cmd-snap", []);
+        state.inboxDelayMs = 300;
+        const fake = createFakePi({ sessionId: "cmd-snap" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        await waitFor(() => state.inFlightInbox >= 1, "snap delayed poll");
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "queued old reply" }] },
+        });
+        const responses = [
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "30" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        const cmdPromise = fake.runCommand("deltachat", "");
+        await waitFor(
+          () => JSON.parse(fs.readFileSync(configPath, "utf8")).poll_ms === 30,
+          "snap config saved"
+        );
+        const firstSettle = fake.emit("agent_settled", {});
+        await sleep(20);
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "new run reply" }] },
+        });
+        await Promise.all([cmdPromise, firstSettle]);
+        state.inboxDelayMs = 0;
+        await waitFor(
+          () => state.sends.some((x) => x.payload.text === "queued old reply"),
+          "queued settle sends old text"
+        );
+        assert.ok(
+          !state.sends.some((x) => x.payload.text === "new run reply"),
+          "new run text not stolen by queued settle"
+        );
+        await fake.emit("agent_settled", {});
+        await waitFor(
+          () => state.sends.some((x) => x.payload.text === "new run reply"),
+          "second settle sends new run text"
+        );
+        assert.equal(state.sends.length, 2);
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Restart waits for an in-flight /send reply to finish before
+      // completing the config apply.
+      {
+        clearBridgeEnv();
+        const configPath = writeConfigFile({
+          url: baseUrl,
+          token: TOKEN,
+          chat_id: 42,
+          poll_ms: 25,
+          notify: "high",
+        });
+        fs.chmodSync(configPath, 0o600);
+        process.env.DELTACHAT_BRIDGE_CONFIG = configPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-sendwait-state");
+        resetServer("epoch-cmd-sendwait", []);
+        const fake = createFakePi({ sessionId: "cmd-sendwait" });
+        mod.default(fake.pi);
+        await fake.emit("session_start");
+        state.sendDelayMs = 800;
+        await fake.emit("agent_start");
+        await fake.emit("message_end", {
+          message: { role: "assistant", content: [{ type: "text", text: "slow send reply" }] },
+        });
+        const settlePromise = fake.emit("agent_settled", {});
+        await waitFor(() => state.inFlightSend >= 1, "send in flight");
+        const responses = [
+          { kind: "select", value: "Set poll interval" },
+          { kind: "input", value: "30" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        let cmdResolved = false;
+        let cmdSawSendResponses = null;
+        const cmdPromise = fake.runCommand("deltachat", "").then(() => {
+          cmdResolved = true;
+          cmdSawSendResponses = state.sendResponses;
+        });
+        await waitFor(
+          () => JSON.parse(fs.readFileSync(configPath, "utf8")).poll_ms === 30,
+          "sendwait config saved"
+        );
+        await Promise.all([cmdPromise, settlePromise]);
+        assert.equal(cmdResolved, true);
+        assert.equal(
+          cmdSawSendResponses,
+          1,
+          "restart waited for in-flight /send response before resolving"
+        );
+        assert.equal(state.inFlightSend, 0);
+        assert.equal(state.sends.length, 1);
+        assert.equal(state.sends[0].payload.text, "slow send reply");
+        state.sendDelayMs = 0;
+        await fake.emit("session_shutdown", {});
+      }
+
+      // Malformed/non-object config files are reported and never overwritten.
+      for (const content of ["{ not json", "[]", "\"str\"", "null"]) {
+        clearBridgeEnv();
+        const malformedPath = path.join(
+          os.tmpdir(),
+          `deltachat-bridge-smoke-bad-config-${process.pid}-${++configCounter}.json`
+        );
+        fs.writeFileSync(malformedPath, content);
+        createdStatePaths.push(malformedPath);
+        process.env.DELTACHAT_BRIDGE_CONFIG = malformedPath;
+        process.env.DELTACHAT_BRIDGE_STATE = freshStatePath("cmd-malformed-state");
+        const fake = createFakePi({ sessionId: "cmd-malformed" });
+        mod.default(fake.pi);
+        const responses = [
+          { kind: "select", value: "Set bridge URL" },
+          { kind: "input", value: "http://127.0.0.1:9999" },
+          { kind: "select", value: "Done" },
+        ];
+        fake.setUiResponder(({ kind, title }) => {
+          const next = responses.shift();
+          assert.ok(next, `unexpected UI prompt: ${kind} ${title}`);
+          assert.equal(next.kind, kind);
+          return next.value;
+        });
+        await fake.runCommand("deltachat", "");
+        assert.equal(responses.length, 0);
+        assert.equal(
+          fs.readFileSync(malformedPath, "utf8"),
+          content,
+          `invalid config ${JSON.stringify(content)} must be preserved untouched`
+        );
+        assert.ok(
+          notificationMessages(fake).some((m) => m.includes("not a valid JSON object")),
+          "malformed config reported"
+        );
+      }
+    }
+
     assert.ok(
       stderrLines.every((line) => !line.includes(TOKEN)),
       "stderr must not contain the token"
+    );
+    assert.ok(
+      allUiNotificationMessages.every((line) => !line.includes(TOKEN)),
+      "UI notifications must not contain the token"
     );
   } finally {
     for (const dir of cleanupDirs) {

@@ -343,6 +343,20 @@ Explicit address or chat-id targets never provision groups. Notification
 levels apply to terminal-originated runs only; runs started from Delta Chat
 messages are always answered.
 
+Configure the extension from the TUI with `/deltachat`: with no arguments it
+opens an interactive menu for the bridge URL, token, target, group name,
+notification level, lazy group provisioning, poll interval, and long-run
+threshold; `/deltachat status` prints the effective configuration with the
+token masked and reports any environment variables overriding the file. Saved
+changes write the local JSON file atomically with mode `0600`, preserve
+unknown keys, and restart polling immediately. Environment variables still
+take precedence over the file and are listed by the command.
+
+Extension diagnostics (unreachable bridge, invalid configuration, group
+invites) are shown through pi's UI notifications instead of raw stderr lines,
+so in normal TUI operation they stay inside pi's UI instead of drawing over
+the terminal.
+
 The extension persists its inbox cursor and group in one atomic mode-`0600`
 state file (default `~/.pi/agent/deltachat-bridge-state.json`) and never writes
 or logs the token. Full configuration, precedence, pruning and legacy
