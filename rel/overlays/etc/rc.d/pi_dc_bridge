@@ -1,0 +1,232 @@
+#!/bin/sh
+# PROVIDE: pi_dc_bridge
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+#
+# FreeBSD rc.d script for the pi_dc_bridge Elixir release.
+#
+# /etc/rc.conf variables:
+#   pi_dc_bridge_enable="YES"
+#   pi_dc_bridge_user="_pi_dc_bridge"
+#   pi_dc_bridge_dir="/usr/local/pi_dc_bridge"
+#   pi_dc_bridge_config="/usr/local/etc/pi_dc_bridge/config.json"
+#   pi_dc_bridge_cookie_file="/usr/local/etc/pi_dc_bridge/cookie"
+#   pi_dc_bridge_log="/var/log/pi_dc_bridge/bridge.log"
+#   pi_dc_bridge_env=""          # optional extra KEY=VALUE pairs
+#   pi_dc_bridge_stop_timeout="15"  # seconds before SIGKILL
+#
+# The release runs `bin/pi_dc_bridge start` in the foreground under daemon(8)
+# so rc.subr can track and stop it. RELEASE_COOKIE is read from the cookie
+# file and passed through to the VM; Logger writes to pi_dc_bridge_log.
+
+. /etc/rc.subr
+
+name="pi_dc_bridge"
+rcvar="pi_dc_bridge_enable"
+desc="Delta Chat to pi bridge"
+
+: ${pi_dc_bridge_user:="_pi_dc_bridge"}
+: ${pi_dc_bridge_dir:="/usr/local/pi_dc_bridge"}
+: ${pi_dc_bridge_config:="/usr/local/etc/pi_dc_bridge/config.json"}
+: ${pi_dc_bridge_cookie_file:="/usr/local/etc/pi_dc_bridge/cookie"}
+: ${pi_dc_bridge_log:="/var/log/pi_dc_bridge/bridge.log"}
+: ${pi_dc_bridge_env:=""}
+: ${pi_dc_bridge_stop_timeout:=15}
+
+command="/usr/sbin/daemon"
+pidfile="/var/run/${name}.pid"
+start_cmd="${name}_start"
+stop_cmd="${name}_stop"
+status_cmd="${name}_status"
+extra_commands="status"
+
+load_rc_config $name
+
+
+pi_dc_bridge_start()
+{
+	local cookie pid
+
+	umask 077
+
+	if [ ! -f "${pi_dc_bridge_cookie_file}" ]; then
+		warn "${pi_dc_bridge_cookie_file} is missing; set RELEASE_COOKIE or create the cookie file"
+		return 1
+	fi
+
+	cookie="$(cat "${pi_dc_bridge_cookie_file}")"
+	if [ -L "${pi_dc_bridge_log}" ]; then
+		warn "${pi_dc_bridge_log} must not be a symlink"
+		return 1
+	fi
+	mkdir -p "$(dirname "${pi_dc_bridge_log}")"
+	touch "${pi_dc_bridge_log}"
+	chown "${pi_dc_bridge_user}" "${pi_dc_bridge_log}" 2>/dev/null || true
+
+	cd "${pi_dc_bridge_dir}" || return 1
+
+	if [ -f "${pidfile}" ]; then
+		pid="$(cat "${pidfile}" 2>/dev/null || true)"
+		case "${pid}" in
+		''|*[!0-9]*)
+			warn "invalid pid in ${pidfile}; removing stale pidfile"
+			rm -f "${pidfile}"
+			;;
+		*)
+			if kill -0 "${pid}" 2>/dev/null; then
+				warn "${name} already running as pid ${pid}; not starting"
+				return 1
+			fi
+			rm -f "${pidfile}"
+			;;
+		esac
+	fi
+
+	${command} -o "${pi_dc_bridge_log}" -p "${pidfile}" -u "${pi_dc_bridge_user}" \
+		env \
+		RELEASE_COOKIE="${cookie}" \
+		RELEASE_NODE="${RELEASE_NODE:-pi_dc_bridge@127.0.0.1}" \
+		PI_DC_CONFIG="${pi_dc_bridge_config}" \
+		LOG_FILE="${pi_dc_bridge_log}" \
+		${pi_dc_bridge_env} \
+		"${pi_dc_bridge_dir}/bin/pi_dc_bridge" start
+}
+
+pi_dc_bridge_wait_stopped()
+{
+	local pid steps limit_steps term_steps
+
+	case "${pi_dc_bridge_stop_timeout}" in
+	''|*[!0-9]*)
+		pi_dc_bridge_stop_timeout=15
+		;;
+	esac
+	limit_steps=$((pi_dc_bridge_stop_timeout * 5))
+	term_steps=25
+	steps=0
+
+	if [ ! -f "${pidfile}" ]; then
+		return 0
+	fi
+
+	pid="$(cat "${pidfile}" 2>/dev/null || true)"
+	case "${pid}" in
+	''|*[!0-9]*)
+		warn "invalid pid in ${pidfile}; removing stale pidfile"
+		rm -f "${pidfile}"
+		return 0
+		;;
+	esac
+
+	# Graceful wait: 0.2s steps for up to pi_dc_bridge_stop_timeout seconds.
+	# Keep tracking the captured pid even if daemon(8) unlinks the pidfile.
+	while [ "${steps}" -lt "${limit_steps}" ]; do
+		if ! kill -0 "${pid}" 2>/dev/null; then
+			sleep 1
+			rm -f "${pidfile}"
+			return 0
+		fi
+		sleep 0.2
+		steps=$((steps + 1))
+	done
+
+	if ! kill -0 "${pid}" 2>/dev/null; then
+		sleep 1
+		rm -f "${pidfile}"
+		return 0
+	fi
+
+	warn "${name} did not exit within ${pi_dc_bridge_stop_timeout}s; sending SIGTERM to pid ${pid}"
+	kill -TERM "${pid}" 2>/dev/null || true
+	steps=0
+	while [ "${steps}" -lt "${term_steps}" ]; do
+		if ! kill -0 "${pid}" 2>/dev/null; then
+			sleep 1
+			rm -f "${pidfile}"
+			return 0
+		fi
+		sleep 0.2
+		steps=$((steps + 1))
+	done
+
+	if ! kill -0 "${pid}" 2>/dev/null; then
+		sleep 1
+		rm -f "${pidfile}"
+		return 0
+	fi
+
+	warn "${name} still running as pid ${pid}; sending SIGKILL"
+	kill -KILL "${pid}" 2>/dev/null || true
+	steps=0
+	while [ "${steps}" -lt "${term_steps}" ]; do
+		if ! kill -0 "${pid}" 2>/dev/null; then
+			sleep 1
+			rm -f "${pidfile}"
+			return 0
+		fi
+		sleep 0.2
+		steps=$((steps + 1))
+	done
+
+	if ! kill -0 "${pid}" 2>/dev/null; then
+		sleep 1
+		rm -f "${pidfile}"
+		return 0
+	fi
+
+	warn "${name} still running as pid ${pid}; leaving ${pidfile}"
+	return 1
+}
+
+pi_dc_bridge_stop()
+{
+	local cookie pid rpc_ok
+
+	rpc_ok=0
+	if [ -f "${pi_dc_bridge_cookie_file}" ]; then
+		cookie="$(cat "${pi_dc_bridge_cookie_file}")"
+	else
+		cookie=""
+	fi
+
+	cd "${pi_dc_bridge_dir}" || return 1
+
+	if [ -n "${cookie}" ]; then
+		if env \
+			RELEASE_COOKIE="${cookie}" \
+			RELEASE_NODE="${RELEASE_NODE:-pi_dc_bridge@127.0.0.1}" \
+			${pi_dc_bridge_env} \
+			"${pi_dc_bridge_dir}/bin/pi_dc_bridge" stop; then
+			rpc_ok=1
+		fi
+	fi
+
+	if [ "${rpc_ok}" -eq 0 ] && [ -f "${pidfile}" ]; then
+		pid="$(cat "${pidfile}" 2>/dev/null || true)"
+		case "${pid}" in
+		''|*[!0-9]*)
+			warn "invalid pid in ${pidfile}; removing stale pidfile"
+			rm -f "${pidfile}"
+			;;
+		*)
+			if kill -0 "${pid}" 2>/dev/null; then
+				kill -TERM "${pid}" 2>/dev/null || true
+			fi
+			;;
+		esac
+	fi
+
+	pi_dc_bridge_wait_stopped
+}
+
+pi_dc_bridge_status()
+{
+	if [ -f "${pidfile}" ] && kill -0 "$(cat "${pidfile}")" 2>/dev/null; then
+		echo "${name} is running as pid $(cat "${pidfile}")"
+		return 0
+	fi
+	echo "${name} is not running"
+	return 1
+}
+
+run_rc_command "$1"
