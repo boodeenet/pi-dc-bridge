@@ -391,6 +391,7 @@ Environment variables:
 | --- | --- | --- |
 | `DELTACHAT_BRIDGE_URL` | no | Bridge base URL, default `http://127.0.0.1:4567` |
 | `DELTACHAT_BRIDGE_TOKEN` | no | Matches `send_control_token` on the bridge |
+| `DELTACHAT_BRIDGE_ENABLED` | no | Global bridge connection toggle, default `true`; env strings (and file booleans/strings): truthy `1`/`true`/`yes`/`on` enable, falsy `0`/`false`/`no`/`off` disable polling/registration/sends; env wins over file `enabled` (file aliases `bridge_enabled`/`bridgeEnabled`); invalid non-blank values warn and disable (alias `PI_DC_BRIDGE_ENABLED`) |
 | `DELTACHAT_BRIDGE_CHAT_ADDRESS` | no (target optional) | Mapped sender address (also in bridge `external_chat_addresses`); preferred over the chat id within a source. Omit both target vars for group auto-provisioning |
 | `DELTACHAT_BRIDGE_CHAT_ID` | no (target optional) | Mapped Delta Chat chat id (also in `external_chat_ids`); fallback when no address is configured |
 | `DELTACHAT_BRIDGE_POLL_MS` | no | Poll interval, default `2000` |
@@ -408,6 +409,7 @@ Local JSON file (mode `0600`, untracked, never commit it):
 {
   "url": "http://127.0.0.1:4567",
   "token": "change-me",
+  "enabled": true,
   "address": "alice@example.org",
   "group_name": "my-project",
   "lazy_group": true,
@@ -460,12 +462,20 @@ and treated as disabled (-> eager).
 ### TUI configuration command
 
 `/deltachat` with no arguments opens an interactive menu (`ctx.ui.select` /
-`ctx.ui.input`) for the bridge URL, token, target (group auto-provisioning,
-address, or chat id), group name, notification level, lazy group
-provisioning, poll interval, and long-run threshold. Editing is available
-only in interactive TUI sessions; `/deltachat status` (or `show`) works
-elsewhere and prints the effective configuration, the config file path, the
-token as `set`/`not set`, and any environment variables overriding file
+`ctx.ui.input`) for the bridge URL, token, global and per-session connection
+toggles, target (group auto-provisioning, address, or chat id), group name,
+notification level, lazy group provisioning, poll interval, and long-run
+threshold. Direct subcommands are `/deltachat session on|off` and
+`/deltachat global on|off`; the session toggle is runtime-only and resets on
+the next session start, while the global toggle persists `enabled` in the
+config file (and triggers the same unregister/restart handling as other
+saved changes). While disabled globally or for the current session the
+extension makes no poll/register/provision/send requests and ignores settle
+replies; re-enabling resumes polling with the persisted cursor/group.
+Editing is available only in interactive TUI sessions; `/deltachat status`
+(or `show`) works elsewhere and prints the effective configuration, the
+config file path, `connection (global)` and `connection (session)` states,
+the token as `set`/`not set`, and any environment variables overriding file
 values. Entering `-` as the token clears it; leaving the token, URL, address,
 chat-id, or numeric interval prompt blank keeps the current value, while a
 blank group-name prompt clears the override. URLs with embedded credentials,
@@ -491,10 +501,10 @@ the state file, a symlink at the config path is replaced by the atomically
 renamed regular file rather than written through. After a successful save
 the extension pauses poll ticks, waits (bounded to 5s) for in-flight polls,
 replies, and settles to finish on the old config, then stops polling,
-unregisters the previous target only when the URL, token, target, or
-invalid-target state changed, applies the reloaded configuration (loaded once
-before the restart waits), and starts polling again with the new settings
-unless session shutdown/replacement raced the command.
+unregisters the previous target only when the URL, token, target, enabled
+state, or invalid-target state changed, applies the reloaded configuration
+(loaded once before the restart waits), and starts polling again with the new
+settings unless session shutdown/replacement raced the command.
 A settle arriving during the restart waits for the new generation instead of
 being dropped; if an operation exceeds the 5s bound, its late completion is
 treated as stale (for example a cursor advance or orphan cleanup may be
