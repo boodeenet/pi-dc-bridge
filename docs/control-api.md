@@ -178,7 +178,9 @@ Request: a JSON object with an optional `name`.
   the bridge does not delete groups when a pi session ends (the TTL sweeper
   above is the only automatic deletion, and only for tracked groups idle
   longer than `group_ttl_ms`). The extension
-  surfaces a creation-time `join_qr` on stderr and via `ctx.ui.notify`
+  surfaces a creation-time `join_qr` via pi's UI notification (stderr only
+  when no UI is available or the session is non-TUI; never raw stderr in a
+  healthy TUI session)
   (when available) with the group name/chat id, never with the token.
 
 ### `POST /inbox/register`
@@ -428,9 +430,11 @@ that chat id. The group name resolves as configured env/file override
 (`sessionManager.getSessionName()`) > cwd basename (`ctx.cwd` or process cwd)
 > `"pi"`, trimmed and clamped to 64 characters. Explicit targets never call
 `POST /sessions`. A present-but-invalid explicit target (e.g.
-`DELTACHAT_BRIDGE_CHAT_ID=abc` or `0`, or an invalid file `chat_id`/`address`)
+`DELTACHAT_BRIDGE_CHAT_ID=abc`, `0`, non-decimal or above-safe-integer
+values, or an invalid file `chat_id`/`address`)
 is distinguished from an omitted target: the extension logs a clear
-`invalid explicit bridge target` warning on stderr and disables polling
+`invalid explicit bridge target` warning through pi's UI notification
+(stderr only with no UI, in non-TUI/inert modes, or if notify fails) and disables polling
 (no `POST /sessions` group provisioning, no `/send`) until the configuration
 is fixed or the invalid target is removed.
 
@@ -452,6 +456,61 @@ alias). Default is on (lazy provisioning); an explicit falsy value
 `"0"`/`"false"`/`"no"`/`"off"`) opts back into eager provisioning at
 session start, while an invalid value is still logged
 and treated as disabled (-> eager).
+
+### TUI configuration command
+
+`/deltachat` with no arguments opens an interactive menu (`ctx.ui.select` /
+`ctx.ui.input`) for the bridge URL, token, target (group auto-provisioning,
+address, or chat id), group name, notification level, lazy group
+provisioning, poll interval, and long-run threshold. Editing is available
+only in interactive TUI sessions; `/deltachat status` (or `show`) works
+elsewhere and prints the effective configuration, the config file path, the
+token as `set`/`not set`, and any environment variables overriding file
+values. Entering `-` as the token clears it; leaving the token, URL, address,
+chat-id, or numeric interval prompt blank keeps the current value, while a
+blank group-name prompt clears the override. URLs with embedded credentials,
+query strings, or fragments are rejected in the menu. Config/env URLs are
+validated centrally too: parseable `http(s)` URLs with credentials have the
+userinfo stripped with a warning, while malformed, query/fragment, empty-
+userinfo, or non-http(s) URLs emit a warning and disable polling; the raw
+invalid or credentialed value is never echoed in status or error messages. Poll intervals must not exceed Node's 32-bit timer maximum
+(`2147483647` ms); larger file/env values emit a warning and fall back to the
+default, and larger menu inputs are rejected without writing. Group-name
+overrides apply to groups provisioned after the change; an already-stored
+session group keeps its current name until pruned/re-provisioned. pi's
+input dialog echoes what is typed while entering the token; the command never
+displays the token in notifications, confirmations, saved errors, or logs.
+
+Each saved change is written through the same directory-lock protocol as the
+state file, atomically, to the resolved local JSON config file
+(`DELTACHAT_BRIDGE_CONFIG` / `PI_DC_BRIDGE_CONFIG` or
+`~/.pi/agent/deltachat-bridge.json`) with mode `0600`, preserving unknown
+keys and cleaning stale config temp files. A malformed, non-object, or
+unreadable config file is reported and left byte-for-byte untouched. As with
+the state file, a symlink at the config path is replaced by the atomically
+renamed regular file rather than written through. After a successful save
+the extension pauses poll ticks, waits (bounded to 5s) for in-flight polls,
+replies, and settles to finish on the old config, then stops polling,
+unregisters the previous target only when the URL, token, target, or
+invalid-target state changed, applies the reloaded configuration (loaded once
+before the restart waits), and starts polling again with the new settings
+unless session shutdown/replacement raced the command.
+A settle arriving during the restart waits for the new generation instead of
+being dropped; if an operation exceeds the 5s bound, its late completion is
+treated as stale (for example a cursor advance or orphan cleanup may be
+skipped), favoring UI responsiveness. Changing the bridge URL persists the
+clear of this session's stored group and cursors before the restart/unregister
+awaits (so a shutdown race cannot leave old state reusable), then unregisters
+the old target, so a numeric chat id is never reused against a different
+bridge/account; each
+saved session entry also records its bridge URL (`url`), and a mismatched
+current entry is ignored and cleared when that session loads (other
+sessions' mismatched entries are likewise ignored/cleared when those
+sessions load or age out). Token-only rotation keeps the stored group. An identical failure after the change is
+reported again because the failure dedupe baseline resets. Environment
+variables keep precedence over file values; the command lists any that are
+overriding the saved file without echoing their values. Invalid inputs (bad
+URL, address, chat id, or intervals) are rejected without writing.
 
 ### Behavior
 
@@ -479,8 +538,8 @@ and treated as disabled (-> eager).
   retried on later poll ticks after a (once-logged, token-redacted) failure
   without polling an undefined target. If a creation response contains a
   string `join_qr`, the extension surfaces it (group name, chat id, and the
-  SecureJoin invite code) on stderr and, defensively, via
-  `ctx.ui.notify` when present in the `session_start` ctx — share it with
+  SecureJoin invite code) via pi's UI notification (stderr only when no UI
+  is available) — share it with
   allowlisted contacts who are not key-contacts yet so they can join; the
   bridge token is never included. Reusing a stored group does not
   re-surface a code. If `session_shutdown` happens while a `POST /sessions`
@@ -545,8 +604,10 @@ and treated as disabled (-> eager).
   `~/.pi/agent/deltachat-bridge-state.json`). Schema v3 (each session entry
 also carries an optional `updated_at` ms timestamp, refreshed on every
 save; a missing/invalid `updated_at` is treated as absent and never makes
-the file blocked, and no token field is ever read or written):
-  `{"version":3,"sessions":{"<session-key>":{"targets":{"address:<addr>":{epoch,after},"chat_id:<id>":{epoch,after},"group":{epoch,after,chat_id,name}},"group":{chat_id,name,epoch,after},"updated_at":<ms>}}}`
+the file blocked, and no token field is ever read or written; the optional
+`url` records the bridge base URL the entry belongs to and an entry whose
+`url` differs from the current bridge URL is ignored on load):
+  `{"version":3,"sessions":{"<session-key>":{"targets":{"address:<addr>":{epoch,after},"chat_id:<id>":{epoch,after},"group":{epoch,after,chat_id,name}},"group":{chat_id,name,epoch,after},"updated_at":<ms>,"url":<bridge-url>}}}`
   At `session_start`, under the state lock and after `inspectMainState` and
   sibling/legacy migration, non-current entries with missing/invalid
   `updated_at` or older than 7 days are removed (including legacy
@@ -643,10 +704,14 @@ the file blocked, and no token field is ever read or written):
     `60000`).
   - `none`: never post for terminal runs.
 - When the bridge is unavailable or returns an error, the extension does not
-  crash the pi session; it writes a redacted message to stderr and retries on
-  the next poll interval. Repeated identical poll failures are logged once per
-  outage and suppressed until polling recovers, so a long outage does not spam
-  the terminal.
+  crash the pi session; it reports a redacted warning through pi's UI
+  notification (`ctx.ui.notify`) and retries on the next poll interval. In
+  an interactive TUI session it does not write raw stderr during normal
+  operation (the only fallbacks are a failing UI notify or a post-shutdown
+  unregister), so outage messages stay inside pi's rendering context; stderr
+  is used only when no UI is available or the session is non-TUI/inert. Repeated identical
+  poll failures are reported once per outage and suppressed until polling
+  recovers, so a long outage does not spam notifications.
 
 ### Isolated smoke test
 
@@ -675,7 +740,24 @@ untouched, invalid timestamp not blocking), group reuse on reload with
 the same pi session id, a new group for a new pi session id,
 explicit targets never calling `POST /sessions`, invalid explicit targets
 disabling polling without group provisioning, creation-time `join_qr`
-surfacing (stderr/`ctx.ui.notify`, no token, not re-surfaced on reuse),
+surfacing (`ctx.ui.notify` with no stderr write in TUI, token redacted, not
+re-surfaced on reuse),
+all TUI diagnostics going through `ctx.ui.notify` without stderr writes
+(outage, invalid target, malformed state/config, provisioning failures,
+invites), the `/deltachat` TUI configuration command (status summary with
+masked token and env overrides, interactive edits for all fields persisted
+mode `0600` with unknown keys preserved, new-file/parent-dir creation,
+immediate re-polling, in-flight poll/reply/group-settle preservation and
+queued settles across a config restart (including run-snapshot isolation and
+delayed /send reply waits), token-only group retention with actual token rotation, URL change clearing
+including null previous config and shutdown-abort persistence, mismatched-URL
+stored entries ignored/cleared, mode reset/absent-mode activation, cancel and
+invalid input non-writes,
+hasUI-false/non-TUI handling,
+malformed/non-object config non-overwrite, unreadable-directory config path,
+parseable credential stripping, malformed/query/fragment/empty-userinfo URL
+rejection with polling disabled and no echo/retarget, failure dedupe reset after save, and blocking-poll await before
+restart),
 group-name precedence
 (env/file override > session name > cwd basename > `pi`), TUI-only
 activation (non-empty non-`tui` string modes inert: zero bridge
@@ -701,7 +783,7 @@ reimport, the directory-lock protocol (fresh empty-owner grace, live-pid
 locks never stolen on age, dead-pid stale recovery, bounded timeout with
 no save/clobber even when provisioning succeeds, foreign-nonce release
 ownership, atomic-temp cleanup/mode, no lock/temp leftovers normally), and
-that the token never appears in stderr. `mix test` runs it and fails when
+that the token never appears in stderr or UI notifications. `mix test` runs it and fails when
 `node` is not on `PATH`; set `ALLOW_MISSING_NODE=1` to skip explicitly.
 
 ### Manual live check (tmux)
@@ -715,7 +797,7 @@ that the token never appears in stderr. `mix test` runs it and fails when
    set `DELTACHAT_BRIDGE_CHAT_ADDRESS` (or `DELTACHAT_BRIDGE_CHAT_ID`) for a
    fixed target, or omit both: the extension then provisions its own group
    via `POST /sessions` (optionally set `DELTACHAT_BRIDGE_GROUP_NAME`), or
-   use `~/.pi/agent/deltachat-bridge.json`. The interactive tmux session
+   use `/deltachat` inside pi / `~/.pi/agent/deltachat-bridge.json`. The interactive tmux session
    below is a TUI session, which is the mode the extension activates in;
    in group mode the group is created on the first notification by
    default (lazy provisioning) — set `DELTACHAT_BRIDGE_LAZY_GROUP=0` to

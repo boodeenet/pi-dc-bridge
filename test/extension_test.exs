@@ -1,9 +1,9 @@
 defmodule PiDcBridge.ExtensionTest do
   use ExUnit.Case, async: false
 
-  # The smoke test is dominated by fixed wall-clock lock waits and
-  # takes ~65s locally; 120s leaves headroom without masking hangs.
-  @tag timeout: 120_000
+  # The smoke test includes fixed wall-clock lock/restart waits and takes
+  # ~100s locally; 240s leaves headroom without masking hangs.
+  @tag timeout: 240_000
   test "extension isolated smoke test passes" do
     case System.find_executable("node") do
       nil ->

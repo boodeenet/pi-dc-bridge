@@ -2,6 +2,16 @@
 
 Initial release.
 
+- pi extension diagnostics (unreachable bridge, invalid config or target,
+  malformed state/config, provisioning failures, group invites) are shown
+  through pi's UI notifications instead of raw stderr writes that disturbed
+  the TUI rendering. Non-TUI sessions keep stderr logging.
+- Added `/deltachat` in interactive pi sessions to inspect and edit the
+  extension configuration (bridge URL, token, target, group name, notification
+  level, lazy group provisioning, poll interval, long-run threshold).
+  `/deltachat status` prints the effective configuration with the token
+  masked and lists overriding environment variables; saved changes write the
+  local config file atomically with mode `0600` and apply immediately.
 - Two-way Delta Chat to pi bridge: one `pi --mode rpc` process per Delta Chat
   chat, each with its own working directory, queue, and steering mode.
 - Account linking with address and password, an unencrypted backup, or a
