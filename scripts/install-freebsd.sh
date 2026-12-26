@@ -33,7 +33,8 @@ Options:
                   (default: _build/prod/rel/pi_dc_bridge)
   --config PATH   Source config.json, installed only if the target
                   config is missing (default: ./config.json)
-  --no-start      Install/enable only; do not start the service
+  --no-start      Install/enable only; stops an active service before
+                  updating files and leaves it stopped
   -h, --help      Show this help
 
 Environment (mirrors the rc.d variables):
@@ -48,6 +49,9 @@ Environment (mirrors the rc.d variables):
   pi_dc_bridge_env           Extra KEY=VALUE pairs for the service;
                              for user-local pi/Node installs set e.g.
                              pi_dc_bridge_env="PATH=/home/<user>/.local/bin:/usr/local/bin:/usr/bin:/bin"
+  pi_dc_bridge_pidfile       Service pidfile (default: /var/run/pi_dc_bridge.pid)
+  pi_dc_bridge_stop_steps    Wait steps (0.2s each) after service stop
+                             (default: 25)
 
 Examples:
   MIX_ENV=prod mix release pi_dc_bridge --overwrite
@@ -120,6 +124,85 @@ if [ ! -f "${pi_dc_bridge_config}" ] && [ ! -f "${config_source}" ]; then
 	exit 1
 fi
 
+# Failure handling: if installation fails after stopping an active
+# service (and --no-start was not given), try to start it again.
+was_stopped=0
+pidfile="${pi_dc_bridge_pidfile:-/var/run/pi_dc_bridge.pid}"
+stop_steps="${pi_dc_bridge_stop_steps:-25}"
+case "${stop_steps}" in
+''|*[!0-9]*)
+	stop_steps=25
+	;;
+esac
+
+on_exit() {
+	_status=$?
+	if [ "$_status" -ne 0 ] && [ "$was_stopped" -eq 1 ]; then
+		if [ "$no_start" -eq 0 ]; then
+			if service_running; then
+				:
+			else
+				echo "error: installation failed; attempting to restart pi_dc_bridge" >&2
+				if ! service pi_dc_bridge start; then
+					echo "error: failed to restart pi_dc_bridge; recover with: service pi_dc_bridge start" >&2
+				fi
+			fi
+		else
+			echo "Note: pi_dc_bridge was active and was left stopped (--no-start)" >&2
+		fi
+	fi
+	exit "$_status"
+}
+trap 'on_exit' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+service_running() {
+	if service pi_dc_bridge status >/dev/null 2>&1; then
+		return 0
+	fi
+	if [ -f "${pidfile}" ]; then
+		_pid="$(cat "${pidfile}" 2>/dev/null || true)"
+		case "${_pid}" in
+		''|*[!0-9]*)
+			return 1
+			;;
+		esac
+		if kill -0 "${_pid}" 2>/dev/null; then
+			return 0
+		fi
+	fi
+	return 1
+}
+
+# Stop an active service before changing any files: a running release's
+# binaries cannot be overwritten (cp fails with "Text file busy"). With
+# --no-start the service is stopped for the update and left stopped.
+if service_running; then
+	if [ "${no_start}" -eq 1 ]; then
+		echo "Note: --no-start: stopping active pi_dc_bridge service before updating files; it will be left stopped"
+	fi
+	# Mark as stopped before issuing stop so an interruption or failure
+	# during stop still triggers the restart trap when the service is down.
+	was_stopped=1
+	_stop_status=0
+	service pi_dc_bridge stop >/dev/null 2>&1 || _stop_status=$?
+	_steps=0
+	while service_running && [ "${_steps}" -lt "${stop_steps}" ]; do
+		sleep 0.2
+		_steps=$((_steps + 1))
+	done
+	if service_running; then
+		if [ "${_stop_status}" -ne 0 ]; then
+			echo "error: could not stop pi_dc_bridge before updating files (service stop exited ${_stop_status})" >&2
+		else
+			echo "error: could not stop pi_dc_bridge before updating files" >&2
+		fi
+		exit 1
+	fi
+fi
+
 config_dir="$(dirname -- "${pi_dc_bridge_config}")"
 cookie_dir="$(dirname -- "${pi_dc_bridge_cookie_file}")"
 log_dir="$(dirname -- "${pi_dc_bridge_log}")"
@@ -183,13 +266,13 @@ if [ -n "${pi_dc_bridge_env}" ]; then
 	sysrc "pi_dc_bridge_env=${pi_dc_bridge_env}"
 fi
 
-# Start unless --no-start; skip if already running.
+# Start unless --no-start. An active service was stopped above, so
+# start it again with the new release.
 if [ "${no_start}" -eq 1 ]; then
 	echo "Not starting service (--no-start); start it with: service pi_dc_bridge start"
-elif service pi_dc_bridge status >/dev/null 2>&1; then
-	echo "pi_dc_bridge already running; not starting again (restart with: service pi_dc_bridge restart)"
-elif [ -f /var/run/pi_dc_bridge.pid ] && kill -0 "$(cat /var/run/pi_dc_bridge.pid)" 2>/dev/null; then
-	echo "pi_dc_bridge already running (pidfile); not starting again"
+	if [ "${was_stopped}" -eq 1 ]; then
+		echo "Note: pi_dc_bridge was active and was left stopped for this update (--no-start)"
+	fi
 else
 	service pi_dc_bridge start
 fi

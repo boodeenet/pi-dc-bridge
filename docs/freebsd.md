@@ -38,8 +38,10 @@ release and rc.d script, creates the service user/directories/log file and
 `sysrc` variables, installs `config.json` and a random cookie (`0600`) only
 if they are missing — existing config, cookie, `accounts/` and `data/` are
 never overwritten — tightens the release's own `releases/COOKIE` file (when
-present in the copied release) to `0600`, and starts the service unless
-`--no-start` is given.
+present in the copied release) to `0600`. A running service is stopped
+before the release files are replaced, so a binary in use is never
+overwritten, and the service is (re)started afterwards unless `--no-start`
+is given (with `--no-start` an active service is left stopped).
 `--release` defaults to `_build/prod/rel/pi_dc_bridge` and `--config` to
 `./config.json`. The rc.d variables below can be overridden in the
 environment of the script, e.g.
