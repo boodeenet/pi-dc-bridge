@@ -56,6 +56,23 @@ defmodule PiDcBridge.MetricsTest do
     end)
   end
 
+  test "warns when bound to a non-loopback address", ctx do
+    log =
+      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        start_metrics(ctx, %{"METRICS_BIND" => "0.0.0.0"})
+      end)
+
+    assert log =~ "non-loopback"
+    assert log =~ "0.0.0.0"
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        start_metrics(ctx, %{"METRICS_BIND" => "127.0.0.1"})
+      end)
+
+    refute log =~ "non-loopback"
+  end
+
   test "metrics_port 0 disables listener", ctx do
     cfg = TestHelpers.make_config(ctx.tmp, %{"METRICS_PORT" => "0"})
     {:ok, pid} = Metrics.start_link(config: cfg, name: nil)

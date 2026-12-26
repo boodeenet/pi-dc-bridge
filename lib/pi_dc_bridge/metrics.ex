@@ -11,8 +11,9 @@ defmodule PiDcBridge.Metrics do
   """
 
   use GenServer
+  require Logger
 
-  alias PiDcBridge.Telemetry
+  alias PiDcBridge.{Config, Telemetry}
 
   @max_request_bytes 64 * 1024
   @max_drain_bytes 1024 * 1024
@@ -64,6 +65,7 @@ defmodule PiDcBridge.Metrics do
 
       case listen(config) do
         {:ok, lsock, port} ->
+          maybe_warn_non_loopback(metrics_bind(config), port)
           handler_id = {__MODULE__, self()}
           pid = self()
 
@@ -260,6 +262,18 @@ defmodule PiDcBridge.Metrics do
           {:error, reason}
       end
     end
+  end
+
+  # The metrics endpoint has no authentication; warn when it is reachable
+  # from other hosts.
+  defp maybe_warn_non_loopback(bind, port) do
+    if not Config.loopback_bind?(bind) do
+      Logger.warning(
+        "metrics endpoint listening on non-loopback address #{bind}:#{port} without authentication"
+      )
+    end
+
+    :ok
   end
 
   defp parse_bind(bind) do

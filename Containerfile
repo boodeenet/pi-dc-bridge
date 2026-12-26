@@ -23,6 +23,11 @@ FROM ${BASE_IMAGE} AS runtime
 
 ARG DC_VERSION=v2.73.0
 ARG DC_ARCH=x86_64
+# Pinned SHA-256 of deltachat-rpc-server-${DC_ARCH}-linux for DC_VERSION.
+# Default is the x86_64-linux asset; for aarch64-linux on v2.73.0 pass
+# DC_SHA256=7d963f769909003a796dcb8d2d5f30123b0c505e84db24d9bacc39ebb288bc54.
+# When overriding DC_VERSION or DC_ARCH, pass the matching DC_SHA256.
+ARG DC_SHA256=f231da493dc6aa26291042d562b16db3ad0a01d4c1aa905b7e27cb3e123f85f6
 ARG PI_VERSION=1.11.0
 ARG PI_ARCH=x64
 ARG DEBIAN_FRONTEND=noninteractive
@@ -51,6 +56,7 @@ RUN apt-get update \
 RUN curl -fsSL \
       -o /usr/local/bin/deltachat-rpc-server \
       "https://github.com/chatmail/core/releases/download/${DC_VERSION}/deltachat-rpc-server-${DC_ARCH}-linux" \
+    && echo "${DC_SHA256}  /usr/local/bin/deltachat-rpc-server" | sha256sum -c - \
     && chmod 0755 /usr/local/bin/deltachat-rpc-server
 
 RUN curl -fsSL \

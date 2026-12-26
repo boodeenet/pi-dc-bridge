@@ -1,3 +1,26 @@
+# v0.1.1
+
+- The control API rejects a non-loopback `send_control_bind` without
+  `send_control_token` as a config error, validates the `Host` header,
+  rejects paths containing a symlink or `..` on `POST /send` files, and compares
+  tokens in constant time. A non-loopback `metrics_bind` logs a warning.
+- Secret environment variables (`DC_PASSWORD`, `DC_ACCOUNT_QR`, `DC_BACKUP`,
+  `SEND_CONTROL_TOKEN`, `PI_DC_CONFIG`, `DELTACHAT_BRIDGE_*`,
+  `PI_DC_BRIDGE_*`) are no longer inherited by child `pi` and
+  `deltachat-rpc-server` processes.
+- `backup` is redacted in logs and `inspect` output, and a group- or
+  world-readable config file logs a warning at load.
+- The Podman image verifies the `deltachat-rpc-server` download with a pinned
+  SHA-256 (`DC_SHA256` build arg). Pass the matching digest when changing
+  `DC_VERSION` or `DC_ARCH`.
+- FreeBSD rc.d no longer passes `RELEASE_COOKIE` on the command line and no
+  longer creates or chowns the log file as root. `RELEASE_TMP` defaults to a
+  per-user directory, and the systemd unit adds hardening options.
+- `scripts/control_send.sh` validates its port argument and passes the token
+  to curl through a stdin config instead of argv.
+- The pi extension warns when a token would be sent over plaintext `http` to a
+  non-loopback host or when its config file is readable by other users.
+
 # v0.1.0
 
 Initial release.

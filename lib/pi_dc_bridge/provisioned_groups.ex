@@ -561,37 +561,62 @@ defmodule PiDcBridge.ProvisionedGroups do
 
     tmp = "#{path}.tmp.#{System.unique_integer([:positive])}"
 
-    try do
-      File.mkdir_p!(Path.dirname(path))
-      {:ok, fd} = File.open(tmp, [:write, :binary, :exclusive])
+    # Only remove the temp file after this process created it, so a failed
+    # exclusive open never deletes another writer's temp file.
+    case create_tmp(tmp) do
+      {:ok, fd} ->
+        case write_and_rename(tmp, path, fd, data) do
+          :ok ->
+            :ok
 
+          {:error, reason} ->
+            File.rm(tmp)
+            log_persist_failure(path, reason)
+            :error
+        end
+
+      {:error, reason} ->
+        log_persist_failure(path, reason)
+        :error
+    end
+  end
+
+  defp log_persist_failure(path, reason) when is_binary(reason) do
+    Logger.warning("could not persist provisioned groups to #{path}: #{reason}")
+  end
+
+  defp log_persist_failure(path, reason) do
+    Logger.warning("could not persist provisioned groups to #{path}: #{inspect(reason)}")
+  end
+
+  defp create_tmp(tmp) do
+    case File.mkdir_p(Path.dirname(tmp)) do
+      :ok ->
+        File.open(tmp, [:write, :binary, :exclusive])
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp write_and_rename(tmp, path, fd, data) do
+    result =
       try do
-        :ok = File.chmod(tmp, 0o600)
-        :ok = IO.binwrite(fd, Json.encode!(data) <> "\n")
+        with :ok <- File.chmod(tmp, 0o600),
+             :ok <- IO.binwrite(fd, Json.encode!(data) <> "\n") do
+          :ok
+        end
+      rescue
+        error -> {:error, Exception.message(error)}
+      catch
+        kind, reason -> {:error, {kind, reason}}
       after
         File.close(fd)
       end
 
-      File.rename!(tmp, path)
-      :ok
-    rescue
-      error ->
-        File.rm(tmp)
-
-        Logger.warning(
-          "could not persist provisioned groups to #{path}: #{Exception.message(error)}"
-        )
-
-        :error
-    catch
-      kind, reason ->
-        File.rm(tmp)
-
-        Logger.warning(
-          "could not persist provisioned groups to #{path}: #{inspect({kind, inspect(reason)})}"
-        )
-
-        :error
+    case result do
+      :ok -> File.rename(tmp, path)
+      {:error, _reason} = error -> error
     end
   end
 

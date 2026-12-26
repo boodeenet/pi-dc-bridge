@@ -114,7 +114,7 @@ defmodule PiDcBridge.SendControl do
     bind = Map.get(config, :send_control_bind, "127.0.0.1") || "127.0.0.1"
     token = Map.get(config, :send_control_token)
 
-    if not loopback_bind?(bind) and token_blank?(token) do
+    if not Config.loopback_bind?(bind) and token_blank?(token) do
       Logger.warning(
         "send control listening on non-loopback address #{bind}:#{port} without a send_control_token; anyone who can reach it can use the control API"
       )
@@ -131,19 +131,6 @@ defmodule PiDcBridge.SendControl do
   defp token_blank?(nil), do: true
   defp token_blank?(""), do: true
   defp token_blank?(_token), do: false
-
-  defp loopback_bind?(bind) when is_binary(bind) do
-    case :inet.parse_address(String.to_charlist(bind)) do
-      {:ok, {127, _a, _b, _c}} -> true
-      {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
-      {:ok, {0, 0, 0, 0, 0, 65535, hi, _lo}} -> Bitwise.band(hi, 0xFF00) == 0x7F00
-      _ -> false
-    end
-  rescue
-    _ -> false
-  end
-
-  defp loopback_bind?(_bind), do: false
 
   defp accept_loop(lsock, dc, config, inbox, pg) do
     case :gen_tcp.accept(lsock) do
@@ -165,7 +152,13 @@ defmodule PiDcBridge.SendControl do
     try do
       case read_request(sock) do
         {:ok, method, path, headers, body} ->
-          {status, response} = dispatch(method, path, headers, body, dc, config, inbox, pg)
+          {status, response} =
+            with :ok <- validate_host(headers) do
+              dispatch(method, path, headers, body, dc, config, inbox, pg)
+            else
+              {:error, status, message} -> {status, %{"ok" => false, "error" => message}}
+            end
+
           send_response(sock, status, response)
 
         {:error, status, message} ->
@@ -250,6 +243,69 @@ defmodule PiDcBridge.SendControl do
           {:error, 400, "incomplete request"}
       end
     end
+  end
+
+  # Reject requests whose Host header is a DNS name other than localhost:
+  # a browser page on another origin can otherwise reach a loopback
+  # listener via DNS rebinding. IP literals and localhost names are accepted.
+  defp validate_host(headers) do
+    case headers["host"] do
+      host when is_binary(host) ->
+        if host_allowed?(host), do: :ok, else: {:error, 403, "host not allowed"}
+
+      _ ->
+        {:error, 400, "missing host header"}
+    end
+  end
+
+  defp host_allowed?(host) do
+    host = host |> String.trim() |> String.downcase()
+
+    if Regex.match?(~r/[\x00-\x20\x7f]/, host) do
+      false
+    else
+      hostname = host_name(host)
+      hostname = String.trim_trailing(hostname, ".")
+
+      hostname != "" and not String.starts_with?(hostname, ".") and
+        (hostname == "localhost" or
+           String.ends_with?(hostname, ".localhost") or
+           ip_literal?(hostname))
+    end
+  end
+
+  # Returns the host part of a Host header value, or "" when the value is
+  # malformed (e.g. junk after a bracketed IPv6 address).
+  defp host_name(host) do
+    cond do
+      String.starts_with?(host, "[") ->
+        case String.split(host, "]", parts: 2) do
+          [name, ""] -> name <> "]"
+          [name, rest] -> if Regex.match?(~r/\A:\d+\z/, rest), do: name <> "]", else: ""
+          _ -> ""
+        end
+
+      String.contains?(host, ":") ->
+        case String.split(host, ":") do
+          [name, port] -> if Regex.match?(~r/\A\d+\z/, port), do: name, else: ""
+          # Bare IPv6 literal (multiple colons, no brackets).
+          _parts -> host
+        end
+
+      true ->
+        host
+    end
+  end
+
+  defp ip_literal?(hostname) do
+    trimmed = hostname |> String.trim_leading("[") |> String.trim_trailing("]")
+
+    case :inet.parse_address(String.to_charlist(trimmed)) do
+      {:ok, _ip} -> true
+      _ -> false
+    end
+  rescue
+    _ -> false
   end
 
   defp parse_headers(lines) do
@@ -928,9 +984,10 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
-  defp secure_compare(a, b)
-       when is_binary(a) and is_binary(b) and byte_size(a) == byte_size(b) do
-    :crypto.hash_equals(a, b)
+  # Compare fixed-length digests so neither the token length nor a mismatch
+  # position leaks through timing.
+  defp secure_compare(a, b) when is_binary(a) and is_binary(b) do
+    :crypto.hash_equals(:crypto.hash(:sha256, a), :crypto.hash(:sha256, b))
   end
 
   defp secure_compare(_, _), do: false
@@ -966,23 +1023,30 @@ defmodule PiDcBridge.SendControl do
 
   defp validate_file(file, text, config) when is_binary(file) do
     max = Map.get(config, :max_attachment_bytes) || 10 * 1024 * 1024
+    expanded = Path.expand(file)
 
     cond do
       Path.type(file) != :absolute ->
         {:error, 400, "file must be an absolute path"}
 
+      ".." in Path.split(file) ->
+        {:error, 400, "file must not contain '..': #{file}"}
+
+      symlink_in_path?(expanded) ->
+        {:error, 400, "file must not contain a symlink: #{file}"}
+
       true ->
-        case File.stat(file) do
+        case File.lstat(expanded) do
           {:ok, %File.Stat{type: :regular, size: size}} ->
             cond do
               size > max ->
                 {:error, 413, "file exceeds max_attachment_bytes"}
 
-              not readable?(file) ->
+              not readable?(expanded) ->
                 {:error, 400, "file is not readable: #{file}"}
 
               true ->
-                {:ok, text, %{path: file, filename: Path.basename(file), bytes: size}}
+                {:ok, text, %{path: expanded, filename: Path.basename(expanded), bytes: size}}
             end
 
           {:ok, _other} ->
@@ -995,6 +1059,23 @@ defmodule PiDcBridge.SendControl do
   end
 
   defp validate_file(_file, _text, _config), do: {:error, 400, "invalid file"}
+
+  # lstat every component so a symlink anywhere in the path is rejected
+  # (File.stat would follow it and could exfiltrate the link target).
+  defp symlink_in_path?(expanded) do
+    expanded
+    |> Path.split()
+    |> Enum.reduce_while("/", fn part, acc ->
+      path = Path.join(acc, part)
+
+      case File.lstat(path) do
+        {:ok, %File.Stat{type: :symlink}} -> {:halt, :symlink}
+        {:ok, _stat} -> {:cont, path}
+        {:error, _reason} -> {:halt, :done}
+      end
+    end)
+    |> Kernel.==(:symlink)
+  end
 
   defp readable?(path) do
     case File.open(path, [:read]) do
@@ -1150,6 +1231,10 @@ defmodule PiDcBridge.SendControl do
     end
   end
 
+  defp log_safe(value) when is_binary(value) do
+    String.replace(value, ~r/[\x00-\x1f\x7f]/, "_")
+  end
+
   defp send_message(dc, chat_id, text, file_info, _config) do
     with {:ok, account_id} <- current_account(dc) do
       opts =
@@ -1161,7 +1246,7 @@ defmodule PiDcBridge.SendControl do
         {:ok, msg_id} ->
           if file_info do
             Logger.info(
-              "outbound send control chat_id=#{chat_id} message_id=#{msg_id} chars=#{String.length(text)} filename=#{file_info.filename} bytes=#{bytes}"
+              "outbound send control chat_id=#{chat_id} message_id=#{msg_id} chars=#{String.length(text)} filename=#{log_safe(file_info.filename)} bytes=#{bytes}"
             )
           else
             Logger.info(
@@ -1172,7 +1257,9 @@ defmodule PiDcBridge.SendControl do
           metadata = %{chat_id: chat_id, message_id: msg_id, source: :send_control}
 
           metadata =
-            if file_info, do: Map.put(metadata, :filename, file_info.filename), else: metadata
+            if file_info,
+              do: Map.put(metadata, :filename, log_safe(file_info.filename)),
+              else: metadata
 
           Telemetry.execute(
             [:pi_dc_bridge, :send, :outbound],

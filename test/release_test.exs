@@ -4,6 +4,16 @@ defmodule PiDcBridge.ReleaseTest do
   alias PiDcBridge.MixProject
   alias PiDcBridge.TestHelpers
 
+  test "env.sh.eex uses a per-user RELEASE_TMP and rejects unsafe paths" do
+    env = File.read!(Path.expand("../rel/env.sh.eex", __DIR__))
+
+    assert env =~ "pi_dc_bridge-$(id -u)"
+    assert env =~ ~s([ -L "${tmp_candidate}" ])
+    assert env =~ ~s([ -O "${tmp_candidate}" ])
+    assert env =~ "chmod 0700"
+    refute env =~ "/tmp/pi_dc_bridge\""
+  end
+
   test "detects platform labels from OS type and architecture" do
     assert MixProject.detect_release_target({:unix, :freebsd}, ~c"amd64-portbld-freebsd15.0") ==
              "freebsd-amd64"

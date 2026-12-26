@@ -57,13 +57,13 @@ defmodule PiDcBridge.RcScriptTest do
     assert wait =~ ~s(kill -KILL "${pid}")
     assert wait =~ ~s(rm -f "${pidfile}")
 
-    # Restrictive umask is set before log directory/file setup in start.
+    # Restrictive umask is set before log paths are checked in start.
     assert start =~ "umask 077"
     umask_pos = :binary.match(start, "umask 077") |> elem(0)
-    mkdir_pos = :binary.match(start, "mkdir -p") |> elem(0)
-    assert umask_pos < mkdir_pos
+    logdir_pos = :binary.match(start, "log directory") |> elem(0)
+    assert umask_pos < logdir_pos
     symlink_pos = :binary.match(start, ~s([ -L "${pi_dc_bridge_log}" ])) |> elem(0)
-    assert symlink_pos < mkdir_pos
+    assert symlink_pos < logdir_pos
 
     # Start cleans a stale/invalid pidfile before daemon(8), but a live pid
     # is a hard stop, never removed.
@@ -86,6 +86,19 @@ defmodule PiDcBridge.RcScriptTest do
     if System.find_executable("sh") do
       assert {_, 0} = System.cmd("sh", ["-n", @script])
     end
+  end
+
+  test "exports the cookie instead of passing it in argv and never chowns the log as root" do
+    content = File.read!(@script)
+
+    assert content =~ "export RELEASE_COOKIE RELEASE_NODE"
+    refute content =~ ~r/env \\\n\t\tRELEASE_COOKIE/
+    refute content =~ ~s(touch "${pi_dc_bridge_log}")
+    refute content =~ ~s(chown "${pi_dc_bridge_user}" "${pi_dc_bridge_log}")
+    assert content =~ "log directory"
+    assert content =~ "is missing; create it owned by"
+    assert content =~ "must be owned by"
+    refute content =~ "daemon(8) and Logger create"
   end
 
   defp function_body(content, name) do

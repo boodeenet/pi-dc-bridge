@@ -11,16 +11,18 @@ defmodule PiDcBridge.ControlSendScriptTest do
     bin = Path.join(tmp, "bin")
     File.mkdir_p!(bin)
     args_file = Path.join(tmp, "curl-args.txt")
+    stdin_file = Path.join(tmp, "curl-stdin.txt")
 
     fake_curl = Path.join(bin, "curl")
 
     File.write!(fake_curl, """
     #!/bin/sh
     for a in "$@"; do printf '%s\\n' "$a" >> #{args_file}; done
+    case " $* " in *" -K - "*) cat >> #{stdin_file};; esac
     """)
 
     File.chmod!(fake_curl, 0o755)
-    {:ok, tmp: tmp, bin: bin, args_file: args_file}
+    {:ok, tmp: tmp, bin: bin, args_file: args_file, stdin_file: stdin_file}
   end
 
   defp run_script(ctx, args, token) do
@@ -40,6 +42,13 @@ defmodule PiDcBridge.ControlSendScriptTest do
 
   defp curl_args(ctx) do
     ctx.args_file |> File.read!() |> String.split("\n", trim: true)
+  end
+
+  defp curl_stdin(ctx) do
+    case File.read(ctx.stdin_file) do
+      {:ok, content} -> content
+      {:error, _} -> ""
+    end
   end
 
   defp body_arg(ctx) do
@@ -66,8 +75,11 @@ defmodule PiDcBridge.ControlSendScriptTest do
 
     args = curl_args(ctx)
     assert "content-type: application/json" in args
-    assert "authorization: Bearer tok-123" in args
     assert "http://127.0.0.1:4567/send" in args
+    # The token goes through curl's stdin config, never its argv.
+    refute Enum.any?(args, &String.contains?(&1, "tok-123"))
+    assert "-K" in args
+    assert curl_stdin(ctx) == "header = \"authorization: Bearer tok-123\"\n"
 
     decoded = Json.decode(body_arg(ctx))
     assert decoded == %{"chat_id" => 42, "text" => tricky}
@@ -86,6 +98,28 @@ defmodule PiDcBridge.ControlSendScriptTest do
     args = curl_args(ctx)
     assert "content-type: application/json" in args
     refute Enum.any?(args, &String.starts_with?(&1, "authorization:"))
+    refute "-K" in args
+    assert curl_stdin(ctx) == ""
+  end
+
+  test "token with quotes and backslashes is escaped in the curl config", ctx do
+    {_output, status} = run_script(ctx, ["4567", "42", "hi"], "tok\"back\\")
+    assert status == 0
+    args = curl_args(ctx)
+    refute Enum.any?(args, &String.contains?(&1, "back"))
+
+    assert curl_stdin(ctx) ==
+             "header = \"authorization: Bearer tok\\\"back\\\\\"\n"
+  end
+
+  test "non-numeric port exits non-zero without calling curl", ctx do
+    for bad <- ["4567x", "x4567", "-1", "45 67"] do
+      File.rm(ctx.args_file)
+      {output, status} = run_script(ctx, [bad, "42", "hello"], "tok")
+      assert status != 0, "expected failure for port #{inspect(bad)}"
+      assert output =~ "port"
+      refute File.exists?(ctx.args_file), "curl must not be called for #{inspect(bad)}"
+    end
   end
 
   test "non-numeric chat_id exits non-zero without calling curl", ctx do
