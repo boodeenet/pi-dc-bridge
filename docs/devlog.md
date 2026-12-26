@@ -145,6 +145,7 @@ Out of scope:
 - Fix chatmail QR provisioning against deltachat-rpc-server v2.73.0: read the configured address from `list_transports` (the JSON-RPC `get_config` key `configured_addr` is not exposed and fails with rpc_error -1) and delete a failed new account with `remove_account` (not `delete_account`); fake DC server and regression tests updated, including cleanup-failure logging.
 - README rework: Quick start now explains the three account-linking paths (new address/password account, unencrypted backup, DCACCOUNT:/DCLOGIN: QR) and absorbs Chatmail details; removed validation and Legacy Node sections, renamed the pi extension section with TUI-only activation wording, and preserved test-asserted deployment strings.
 - Container image: added multi-stage `Containerfile` and `.containerignore` (Debian runtime with release, `deltachat-rpc-server`, Node, `pi`, console logging, state volume, control port env), README Podman build/run section, and static Containerfile/README tests.
+- Slimmed the container image: replaced the Node base image and npm-installed `pi` with the checksum-verified standalone `pi-linux-${PI_ARCH}` release binary on pinned `debian:bookworm-slim` (`BASE_IMAGE`, new `PI_ARCH` build arg), added a build-time `pi --version` smoke check, and updated the Containerfile tests and README build arg docs.
 - Containerfile base images are fully qualified (`docker.io/...`) so hosts without unqualified-search registries can build; regression test added.
 
 ### 2026-12-22

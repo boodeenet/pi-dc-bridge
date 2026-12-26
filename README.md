@@ -481,8 +481,9 @@ Platform-specific service instructions are in
 
 ### Container image (Podman)
 
-The root `Containerfile` builds a Debian-based runtime image containing the
-release, `deltachat-rpc-server`, Node and `pi`:
+The root `Containerfile` builds a slim Debian-based runtime image containing
+the release, `deltachat-rpc-server` and the standalone `pi` binary (no Node.js
+runtime):
 
 ```sh
 podman build -t pi-dc-bridge .
@@ -528,8 +529,9 @@ podman logs -f pi-dc-bridge
 Environment variables can replace the config file entirely (for example
 `DC_ADDR`, `DC_PASSWORD`, `DC_ALLOWLIST`, or `DC_ACCOUNT_QR`). Build arguments
 override the bundled versions: `DC_VERSION` (default `v2.73.0`), `DC_ARCH`
-(default `x86_64`; use `aarch64` on arm64), `PI_VERSION`, `ELIXIR_IMAGE`, and
-`NODE_IMAGE`.
+(default `x86_64`; use `aarch64` on arm64), `PI_VERSION` (default `1.11.0`),
+`PI_ARCH` (default `x64`; use `arm64` on arm64), `ELIXIR_IMAGE`, and
+`BASE_IMAGE`.
 
 ## Development
 

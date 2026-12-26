@@ -13,9 +13,9 @@ defmodule PiDcBridge.ContainerfileTest do
     refute content =~ "/home/"
 
     assert content =~ "AS build"
-    assert content =~ ~S(FROM ${NODE_IMAGE} AS runtime)
+    assert content =~ ~S(FROM ${BASE_IMAGE} AS runtime)
     assert content =~ "ARG ELIXIR_IMAGE=docker.io/hexpm/elixir:"
-    assert content =~ "ARG NODE_IMAGE=docker.io/library/node:"
+    assert content =~ ~r/ARG BASE_IMAGE=docker\.io\/library\/debian:bookworm-\d{8}-slim/
     assert content =~ "COPY mix.exs ./"
     assert content =~ "COPY config ./config"
     assert content =~ "COPY lib ./lib"
@@ -36,7 +36,22 @@ defmodule PiDcBridge.ContainerfileTest do
     assert content =~ "apt-get install -y --no-install-recommends"
     assert content =~ "chatmail/core/releases/download"
     assert content =~ "deltachat-rpc-server-${DC_ARCH}-linux"
-    assert content =~ "@earendil-works/pi-coding-agent@${PI_VERSION}"
+    assert content =~ "ARG PI_VERSION=1.11.0"
+    assert content =~ "ARG PI_ARCH=x64"
+    assert content =~ "earendil-works/pi/releases/download/v${PI_VERSION}/pi-linux-${PI_ARCH}.tar.gz"
+    assert content =~ "earendil-works/pi/releases/download/v${PI_VERSION}/SHA256SUMS"
+    assert content =~ "sha256sum -c -"
+    assert content =~ "tar --no-same-owner --no-same-permissions"
+    assert content =~ "test -x /opt/pi/pi"
+    assert content =~ ~S|test "$(/opt/pi/pi --version)" = "${PI_VERSION}"|
+    assert content =~ "exec /opt/pi/pi"
+
+    checksum_pos = :binary.match(content, "sha256sum -c -") |> elem(0)
+    extract_pos = :binary.match(content, "tar --no-same-owner") |> elem(0)
+    assert extract_pos > checksum_pos
+    refute content =~ "@earendil-works/pi-coding-agent@"
+    refute content =~ "npm install"
+    refute content =~ "NODE_IMAGE"
 
     for needle <- [
           "HOME=/root",
@@ -89,5 +104,8 @@ defmodule PiDcBridge.ContainerfileTest do
     assert readme =~ "does not set `SEND_CONTROL_BIND=0.0.0.0`"
     assert readme =~ "whenever the control API is exposed"
     assert readme =~ "SEND_CONTROL_TOKEN"
+    assert readme =~ "PI_ARCH"
+    assert readme =~ "BASE_IMAGE"
+    refute readme =~ "NODE_IMAGE"
   end
 end

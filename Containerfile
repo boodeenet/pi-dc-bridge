@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1
 
-# Runtime image for pi-dc-bridge with deltachat-rpc-server and pi (plus Node).
+# Runtime image for pi-dc-bridge with deltachat-rpc-server and the standalone
+# pi binary (no Node.js runtime needed).
 # Build with: podman build -t pi-dc-bridge .
 
 ARG ELIXIR_IMAGE=docker.io/hexpm/elixir:1.19.5-erlang-28.5.0.1-debian-bookworm-20261123-slim
-ARG NODE_IMAGE=docker.io/library/node:24.24-bookworm-slim
+ARG BASE_IMAGE=docker.io/library/debian:bookworm-20261218-slim
 
 FROM ${ELIXIR_IMAGE} AS build
 
@@ -18,11 +19,12 @@ COPY rel ./rel
 
 RUN mix release pi_dc_bridge --overwrite
 
-FROM ${NODE_IMAGE} AS runtime
+FROM ${BASE_IMAGE} AS runtime
 
 ARG DC_VERSION=v2.73.0
 ARG DC_ARCH=x86_64
 ARG PI_VERSION=1.11.0
+ARG PI_ARCH=x64
 ARG DEBIAN_FRONTEND=noninteractive
 
 # Empty LOG_FILE keeps logs on the container console instead of writing
@@ -51,8 +53,20 @@ RUN curl -fsSL \
       "https://github.com/chatmail/core/releases/download/${DC_VERSION}/deltachat-rpc-server-${DC_ARCH}-linux" \
     && chmod 0755 /usr/local/bin/deltachat-rpc-server
 
-RUN npm install -g "@earendil-works/pi-coding-agent@${PI_VERSION}" \
-    && npm cache clean --force
+RUN curl -fsSL \
+      -o "/tmp/pi-linux-${PI_ARCH}.tar.gz" \
+      "https://github.com/earendil-works/pi/releases/download/v${PI_VERSION}/pi-linux-${PI_ARCH}.tar.gz" \
+    && curl -fsSL \
+      -o /tmp/SHA256SUMS \
+      "https://github.com/earendil-works/pi/releases/download/v${PI_VERSION}/SHA256SUMS" \
+    && grep -qF "  pi-linux-${PI_ARCH}.tar.gz" /tmp/SHA256SUMS \
+    && (cd /tmp && grep -F "  pi-linux-${PI_ARCH}.tar.gz" SHA256SUMS | sha256sum -c -) \
+    && tar --no-same-owner --no-same-permissions -xzf "/tmp/pi-linux-${PI_ARCH}.tar.gz" -C /opt \
+    && rm -f "/tmp/pi-linux-${PI_ARCH}.tar.gz" /tmp/SHA256SUMS \
+    && test -x /opt/pi/pi \
+    && test "$(/opt/pi/pi --version)" = "${PI_VERSION}" \
+    && printf '#!/bin/sh\nexec /opt/pi/pi "$@"\n' > /usr/local/bin/pi \
+    && chmod 0755 /usr/local/bin/pi
 
 COPY --from=build /src/_build/prod/rel/pi_dc_bridge /opt/pi_dc_bridge
 
