@@ -82,13 +82,18 @@ the install/home), not a missing repo binary.
 
 A symlinked log path is refused: the installer rejects it in preflight
 and the rc.d `start` warns and returns 1 if `pi_dc_bridge_log` is a
-symlink, before touching it.
+symlink. The script never creates or chowns the log as root; the log
+directory and log file must already exist and the log file must be owned
+by the service user (the installer creates both), and `start` fails with
+a warning otherwise.
 
 The rc.d script runs `bin/pi_dc_bridge start` in the foreground under
 `daemon(8)` (with `-o "${pi_dc_bridge_log}"`, so startup errors before Logger
-is configured are appended to `bridge.log` instead of being lost), exports
-`RELEASE_COOKIE` from the cookie file, and sets
-`PI_DC_CONFIG` and `LOG_FILE` so Logger writes `bridge.log`. `pi_dc_bridge_env`
+is configured are appended to `bridge.log` instead of being lost), and
+exports `RELEASE_COOKIE` from the cookie file, `RELEASE_NODE`,
+`PI_DC_CONFIG` and `LOG_FILE` so Logger writes `bridge.log`. The cookie is
+passed through the environment, never as a command-line argument. Extra
+pairs are passed through `env`. `pi_dc_bridge_env`
 is also applied to the `stop` RPC invocation (alongside `RELEASE_COOKIE` and
 `RELEASE_NODE`), so a custom `RELEASE_NODE` set via `pi_dc_bridge_env`
 resolves the same node on stop as on start. It changes

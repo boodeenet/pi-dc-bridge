@@ -14,9 +14,14 @@ When `send_control_token` is set, every route except `GET /health` requires one 
 
 Missing or wrong credentials return `401` with
 `{"ok": false, "error": "unauthorized"}`. The token is never logged or
-returned in responses. Binding a non-loopback address without a
-`send_control_token` logs a startup warning (anyone who can reach the
-port can use the control API).
+returned in responses. A non-loopback `send_control_bind` requires a
+`send_control_token`: config validation rejects the combination, and a
+listener started directly with one warns at startup.
+
+Requests must carry a `Host` header naming `localhost`, a `*.localhost`
+name, or an IP literal; other hosts are rejected with `403` (missing
+`Host` with `400`), which blocks DNS-rebinding reads against the loopback
+listener.
 
 All `POST` routes (`/inbox/register`, `/inbox/unregister`, `/sessions`,
 `/send`) additionally require `content-type: application/json`
@@ -73,7 +78,8 @@ curl -sS -H 'content-type: application/json' \
   denies (`403`). A numeric chat id explicitly in the allowlist is
   permitted directly (this override is checked first).
 - `text` is required unless a `file` is given. `file` must be an absolute,
-  readable, regular file within `max_attachment_bytes`.
+  readable, regular file within `max_attachment_bytes`, and neither the file
+  nor any directory in its path may be a symlink (`400` otherwise).
 - A legacy `session` request key, if sent by an old client, is ignored:
   it never tags the text and never appears in responses.
 - Text longer than `max_reply_chars` is truncated to that many characters
@@ -88,6 +94,7 @@ curl -sS -H 'content-type: application/json' \
   refreshes that chat id's last-activity timestamp.
 - Sends are logged with chat id, message id and character count (plus
   `filename`/`bytes`), never with the token, message body, or file contents.
+  Control characters in the filename are replaced before logging.
 - Telemetry: `[:pi_dc_bridge, :send, :outbound]` with measurements
   `%{chars, bytes}` and metadata `%{chat_id, message_id, source}` plus
   `filename` for file sends. `bytes` is `0` for text-only sends.

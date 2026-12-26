@@ -1072,12 +1072,27 @@ function resolveConfigPath(): string {
   );
 }
 
+function warnIfLooseFileMode(filePath: string, quiet: boolean): void {
+  try {
+    const stat = fs.statSync(filePath);
+    if ((stat.mode & 0o077) !== 0 && !quiet) {
+      reportDiagnostic(
+        `[deltachat-bridge] config file is accessible by other users (chmod 600 it): ${filePath}`,
+        "warning"
+      );
+    }
+  } catch {
+    // Stat failures are reported by the read below.
+  }
+}
+
 function readLocalFile(
   filePath: string,
   quiet = false
 ): Record<string, unknown> {
   try {
     if (!fs.existsSync(filePath)) return {};
+    warnIfLooseFileMode(filePath, quiet);
     const raw = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -1353,6 +1368,24 @@ function checkBridgeUrl(
   return { ok: true, url, hadCredentials };
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    host === "localhost" ||
+    host === "::1" ||
+    /^127(?:\.\d{1,3}){3}$/.test(host)
+  );
+}
+
+function isPlaintextNonLoopback(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function resolveEnabledSetting(
   file: Record<string, unknown>,
   quiet = false
@@ -1498,6 +1531,12 @@ function loadConfig(): BridgeConfig | null {
     if (urlCheck.hadCredentials) {
       reportDiagnostic(
         "[deltachat-bridge] bridge URL credentials are not supported and were removed",
+        "warning"
+      );
+    }
+    if (token && isPlaintextNonLoopback(url)) {
+      reportDiagnostic(
+        "[deltachat-bridge] bridge token will be sent over plaintext http to a non-loopback host; use https or loopback",
         "warning"
       );
     }

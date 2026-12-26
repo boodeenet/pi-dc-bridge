@@ -5,7 +5,8 @@ optional JSON config file. Precedence: CLI flags > environment variables >
 JSON config file > defaults.
 
 The config file is read from `--config` or `PI_DC_CONFIG` and must be mode
-`0600` because it may contain secrets. Secrets (`password`, `account_qr` and
+`0600` because it may contain secrets; a group- or world-accessible file logs
+a warning at load. Secrets (`password`, `account_qr`, `backup` and
 `send_control_token`) are redacted from logs and `inspect` output. Legacy Node
 bridge config aliases (nested `dc` keys and camelCase keys such as
 `projectCwd`, `piBin`, `maxReplyChars`) are accepted when the flat key is
@@ -79,8 +80,10 @@ require a restart.
 | `--metrics-port` | `METRICS_PORT` | `metrics_port` | `0` | Prometheus metrics port; `0` disables it |
 | `--metrics-bind` | `METRICS_BIND` | `metrics_bind` | `127.0.0.1` | Must be a valid IP address |
 
-Binding the control API to a non-loopback address without a token logs a
-startup warning. See [control-api.md](control-api.md) for endpoints and auth.
+A non-loopback `send_control_bind` without a `send_control_token` is a config
+validation error. A non-loopback `metrics_bind` logs a startup warning because
+the metrics endpoint has no authentication. See
+[control-api.md](control-api.md) for endpoints and auth.
 
 ## Logging and group pruning
 

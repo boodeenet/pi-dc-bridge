@@ -84,13 +84,19 @@ defmodule PiDcBridge.Attachment do
     dest
   end
 
+  # lstat so dangling symlinks count as taken: the RPC that writes the file
+  # must never be pointed at an existing path or symlink.
   defp uniquify(path) do
-    if File.exists?(path), do: find_available(path, 1), else: path
+    if path_taken?(path), do: find_available(path, 1), else: path
   end
 
   defp find_available(path, n) do
     candidate = "#{path}.#{n}"
-    if File.exists?(candidate), do: find_available(path, n + 1), else: candidate
+    if path_taken?(candidate), do: find_available(path, n + 1), else: candidate
+  end
+
+  defp path_taken?(path) do
+    match?({:ok, _}, File.lstat(path))
   end
 
   @spec store(map(), term(), term(), term(), map()) ::
@@ -123,7 +129,7 @@ defmodule PiDcBridge.Attachment do
       error -> {:error, Exception.message(error)}
     else
       _ ->
-        existed_before = File.exists?(dest)
+        existed_before = path_taken?(dest)
 
         with {:ok, _} <- DCClient.download_full_message(dc, account_id, msg_id),
              {:ok, _} <- DCClient.save_msg_file(dc, account_id, msg_id, dest) do
@@ -137,7 +143,7 @@ defmodule PiDcBridge.Attachment do
   end
 
   defp check_stored(dest, safe, message, max) do
-    case File.stat(dest) do
+    case File.lstat(dest) do
       {:ok, %File.Stat{type: :regular, size: size}} ->
         if size > max do
           File.rm(dest)

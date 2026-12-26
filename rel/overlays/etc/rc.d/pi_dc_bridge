@@ -45,7 +45,7 @@ load_rc_config $name
 
 pi_dc_bridge_start()
 {
-	local cookie pid
+	local cookie pid log_dir file_owner
 
 	umask 077
 
@@ -59,9 +59,25 @@ pi_dc_bridge_start()
 		warn "${pi_dc_bridge_log} must not be a symlink"
 		return 1
 	fi
-	mkdir -p "$(dirname "${pi_dc_bridge_log}")"
-	touch "${pi_dc_bridge_log}"
-	chown "${pi_dc_bridge_user}" "${pi_dc_bridge_log}" 2>/dev/null || true
+	# The log directory and file belong to the service user
+	# (install-freebsd.sh). Never touch or chown the log as root, and do not
+	# let root create it: a symlink swapped in after the check above could
+	# redirect daemon(8)'s root-owned open. Require both to exist and be
+	# owned by the service user.
+	log_dir="$(dirname "${pi_dc_bridge_log}")"
+	if [ ! -d "${log_dir}" ]; then
+		warn "log directory ${log_dir} is missing; create it owned by ${pi_dc_bridge_user}"
+		return 1
+	fi
+	if [ ! -f "${pi_dc_bridge_log}" ]; then
+		warn "${pi_dc_bridge_log} is missing; create it owned by ${pi_dc_bridge_user}"
+		return 1
+	fi
+	file_owner="$(stat -f '%Su' "${pi_dc_bridge_log}" 2>/dev/null || true)"
+	if [ "${file_owner}" != "${pi_dc_bridge_user}" ]; then
+		warn "${pi_dc_bridge_log} must be owned by ${pi_dc_bridge_user}"
+		return 1
+	fi
 
 	cd "${pi_dc_bridge_dir}" || return 1
 
@@ -82,13 +98,16 @@ pi_dc_bridge_start()
 		esac
 	fi
 
+	# Export the cookie instead of passing it through `env` on the command
+	# line, where other local users could read it from ps.
+	RELEASE_COOKIE="${cookie}"
+	RELEASE_NODE="${RELEASE_NODE:-pi_dc_bridge@127.0.0.1}"
+	PI_DC_CONFIG="${pi_dc_bridge_config}"
+	LOG_FILE="${pi_dc_bridge_log}"
+	export RELEASE_COOKIE RELEASE_NODE PI_DC_CONFIG LOG_FILE
+
 	${command} -o "${pi_dc_bridge_log}" -p "${pidfile}" -u "${pi_dc_bridge_user}" \
-		env \
-		RELEASE_COOKIE="${cookie}" \
-		RELEASE_NODE="${RELEASE_NODE:-pi_dc_bridge@127.0.0.1}" \
-		PI_DC_CONFIG="${pi_dc_bridge_config}" \
-		LOG_FILE="${pi_dc_bridge_log}" \
-		${pi_dc_bridge_env} \
+		env ${pi_dc_bridge_env} \
 		"${pi_dc_bridge_dir}/bin/pi_dc_bridge" start
 }
 
@@ -192,10 +211,11 @@ pi_dc_bridge_stop()
 	cd "${pi_dc_bridge_dir}" || return 1
 
 	if [ -n "${cookie}" ]; then
-		if env \
-			RELEASE_COOKIE="${cookie}" \
-			RELEASE_NODE="${RELEASE_NODE:-pi_dc_bridge@127.0.0.1}" \
-			${pi_dc_bridge_env} \
+		RELEASE_COOKIE="${cookie}"
+		RELEASE_NODE="${RELEASE_NODE:-pi_dc_bridge@127.0.0.1}"
+		export RELEASE_COOKIE RELEASE_NODE
+
+		if env ${pi_dc_bridge_env} \
 			"${pi_dc_bridge_dir}/bin/pi_dc_bridge" stop; then
 			rpc_ok=1
 		fi

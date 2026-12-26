@@ -21,6 +21,16 @@ defmodule PiDcBridge.AttachmentTest do
     {:ok, tmp: tmp, dc_log: dc_log, pi_log: pi_log, incoming: incoming}
   end
 
+  test "destination skips a path taken by a dangling symlink", %{tmp: tmp} do
+    cfg = %{data_dir: tmp}
+    dir = Path.join([tmp, "attachments", "chat_7"])
+    File.mkdir_p!(dir)
+    File.ln_s!(Path.join(dir, "missing-target"), Path.join(dir, "1_report.txt"))
+
+    dest = Attachment.destination(cfg, 7, 1, "report.txt")
+    assert String.ends_with?(dest, "1_report.txt.1")
+  end
+
   defp start_stack(tmp, overrides \\ %{}) do
     cfg = TestHelpers.make_config(tmp, overrides)
     {:ok, dc} = TestHelpers.start_dc(cfg)

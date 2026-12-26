@@ -9,6 +9,12 @@ User=pi_dc_bridge
 Group=pi_dc_bridge
 WorkingDirectory=/usr/local/pi_dc_bridge
 UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
 RuntimeDirectory=pi_dc_bridge
 RuntimeDirectoryMode=0700
 Environment=PI_DC_CONFIG=/etc/pi_dc_bridge/config.json
