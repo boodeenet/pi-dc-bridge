@@ -37,6 +37,12 @@ sudo scripts/install-linux.sh --config ~/pi-dc-bridge-config.json
 (`--overwrite` replaces an existing release directory, so rebuilds are
 idempotent.)
 
+On Linux amd64 the archive is
+`_build/prod/pi_dc_bridge-<version>-linux-amd64.tar.gz` (built with the host's
+ERTS, so build on the platform you plan to deploy to); set `RELEASE_TARGET` to
+override the detected label. The unpacked release directory remains
+`_build/prod/rel/pi_dc_bridge`.
+
 Run it as root. `sudo` strips environment variables, so pass overrides
 with `sudo env` (e.g. `sudo env pi_dc_bridge_user=svc_user scripts/install-linux.sh --config ~/pi-dc-bridge-config.json`)
 or run the script from a root shell. Run it from the repository root.
@@ -93,6 +99,9 @@ Build the release from the repository root:
 ```sh
 MIX_ENV=prod mix release pi_dc_bridge --overwrite
 ```
+
+The archive is `_build/prod/pi_dc_bridge-<version>-linux-amd64.tar.gz` on Linux
+amd64; set `RELEASE_TARGET` to override the detected label.
 
 The release includes `bin/pi_dc_bridge`, `rel/env.sh.eex` defaults for a
 named node (`RELEASE_NODE`/`RELEASE_DISTRIBUTION=name`; `rel/env.sh.eex`

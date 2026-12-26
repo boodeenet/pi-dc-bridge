@@ -445,6 +445,15 @@ MIX_ENV=prod mix release pi_dc_bridge --overwrite
 (`--overwrite` replaces an existing release directory, so rebuilds are
 idempotent.)
 
+The release archive includes the build platform in its filename:
+`_build/prod/pi_dc_bridge-<version>-<os>-<arch>.tar.gz`, for example
+`_build/prod/pi_dc_bridge-0.1.0-freebsd-amd64.tar.gz` on FreeBSD amd64 or
+`_build/prod/pi_dc_bridge-0.1.0-linux-amd64.tar.gz` on Linux amd64. The archive
+bundles ERTS for the build host, so build FreeBSD and Linux releases on their
+respective platforms. Set `RELEASE_TARGET` to override the detected label
+(letters, digits, `.`, `_` and `-`, starting and ending with a letter or digit).
+The unpacked release directory remains `_build/prod/rel/pi_dc_bridge`.
+
 Run it with the service environment:
 
 ```sh
